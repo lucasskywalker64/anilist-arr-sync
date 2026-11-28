@@ -358,37 +358,32 @@ func TestChannelIsolationAndNightlyCooldown(t *testing.T) {
 }
 
 func TestInstallationRestrictions(t *testing.T) {
-	for _, owner := range []string{"scoop", "aur", "winget", "chocolatey", "another-manager", "", "unreadable", "legacy-package", "docker"} {
-		t.Run(owner, func(t *testing.T) {
-			f := newFixture(t, newBuild, "windows", "amd64", []byte("new"))
-			e := fixtureEngine(t, f, "windows", "amd64")
-			marker := filepath.Join(filepath.Dir(e.Executable), "update-owner")
-			switch owner {
-			case "docker":
-				e.Container = func(string) bool { return true }
-			case "legacy-package":
-				cfg := e.Config()
-				cfg.UpdateMechanism = "Package"
-				e.Config = func() config.Config { return cfg }
-			case "unreadable":
-				if err := os.Mkdir(marker, 0700); err != nil {
-					t.Fatal(err)
-				}
-			default:
-				if err := os.WriteFile(marker, []byte(owner), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			status, err := e.Status(context.Background())
-			if err != nil || status.CanUpdate || status.Reason == "" {
-				t.Fatal("restriction not exposed")
-			}
-			if err := e.Apply(context.Background()); err == nil {
-				t.Fatal("restricted apply succeeded")
-			}
-			if len(f.requests) != 0 {
-				t.Fatal("restricted installation contacted releases")
-			}
-		})
-	}
+	t.Run("docker", func(t *testing.T) {
+		f := newFixture(t, newBuild, "windows", "amd64", []byte("new"))
+		e := fixtureEngine(t, f, "windows", "amd64")
+		e.Container = func(string) bool { return true }
+		status, err := e.Status(context.Background())
+		if err != nil || status.CanUpdate || status.Owner != "Docker" || status.Reason == "" {
+			t.Fatalf("docker restriction not exposed: status=%+v err=%v", status, err)
+		}
+		if err := e.Apply(context.Background()); err == nil {
+			t.Fatal("restricted apply succeeded")
+		}
+		if len(f.requests) != 0 {
+			t.Fatal("restricted installation contacted releases")
+		}
+	})
+
+	t.Run("built-in ignores legacy update-owner marker", func(t *testing.T) {
+		f := newFixture(t, newBuild, "windows", "amd64", []byte("new"))
+		e := fixtureEngine(t, f, "windows", "amd64")
+		marker := filepath.Join(filepath.Dir(e.Executable), "update-owner")
+		if err := os.WriteFile(marker, []byte("scoop"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		status, err := e.Status(context.Background())
+		if err != nil || !status.CanUpdate || status.Owner != "BuiltIn" || status.Reason != "" {
+			t.Fatalf("built-in installation blocked by legacy marker: status=%+v err=%v", status, err)
+		}
+	})
 }

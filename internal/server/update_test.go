@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -153,17 +152,12 @@ func TestUpdatesRequireRestart(t *testing.T) {
 }
 
 func TestUpdateAPIRestrictions(t *testing.T) {
-	for _, owner := range []string{"scoop", "aur", "winget", "chocolatey", "Docker", "missing verification"} {
+	for _, owner := range []string{"Docker", "missing verification"} {
 		t.Run(owner, func(t *testing.T) {
 			cfg := config.NewDefault()
 			cfg.APIKey = "fixture-api-key"
 			s := NewServer(cfg, "", nil, nil, nil)
 			exe := filepath.Join(t.TempDir(), "app")
-			if owner != "Docker" && owner != "missing verification" {
-				if err := os.WriteFile(filepath.Join(filepath.Dir(exe), "update-owner"), []byte(owner), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
 			e := &updater.Engine{Executable: exe, Current: updater.Identity{Version: "v1.0.0"},
 				Config: s.Config, Container: func(string) bool { return owner == "Docker" }}
 			s.SetUpdater(e)

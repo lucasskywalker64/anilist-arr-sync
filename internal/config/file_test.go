@@ -154,6 +154,26 @@ func TestSave_RejectsInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestLoad_NormalizesLegacyPackageUpdateMechanism(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "config.xml")
+
+	legacyXML := []byte(`<Config>
+  <UpdateMechanism>Package</UpdateMechanism>
+</Config>`)
+	if err := os.WriteFile(configPath, legacyXML, 0600); err != nil {
+		t.Fatalf("failed to write legacy config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath, nil)
+	if err != nil {
+		t.Fatalf("Load failed for legacy Package UpdateMechanism: %v", err)
+	}
+	if cfg.UpdateMechanism != "BuiltIn" {
+		t.Fatalf("UpdateMechanism = %q, want %q", cfg.UpdateMechanism, "BuiltIn")
+	}
+}
+
 func TestLoad_RejectsCorruptedFile(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "config.xml")

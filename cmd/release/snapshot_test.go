@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"debug/pe"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -47,13 +45,12 @@ func TestSnapshot(t *testing.T) {
 	t.Setenv("MINISIGN_PASSWORD", "disposable-fixture-password")
 	t.Setenv("RELEASE_MODE", "fixture")
 	t.Setenv("RELEASE_VERSION", "v0.0.1")
-	t.Setenv("PACKAGE_LICENSE", licensing.Identifier)
 	commit, err := exec.Command("git", "rev-parse", "HEAD").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("RELEASE_COMMIT", strings.TrimSpace(string(commit)))
-	for _, name := range []string{"SIGNPATH_API_TOKEN", "GITHUB_TOKEN", "SCOOP_BUCKET_TOKEN", "AUR_SSH_PRIVATE_KEY", "DOCKERHUB_TOKEN"} {
+	for _, name := range []string{"SIGNPATH_API_TOKEN", "GITHUB_TOKEN", "DOCKERHUB_TOKEN"} {
 		t.Setenv(name, "")
 	}
 	for _, mode := range []string{"nightly", "fixture"} {
@@ -73,10 +70,7 @@ func TestSnapshot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := run([]string{"config"}); err != nil {
-				t.Fatal(err)
-			}
-			command := exec.Command("goreleaser", "release", "--config", ".release-tools/goreleaser.yaml", "--snapshot", "--clean", "--skip=publish,docker", "--parallelism=1", "--timeout=8m")
+			command := exec.Command("goreleaser", "release", "--config", ".goreleaser.yaml", "--snapshot", "--clean", "--skip=publish,docker", "--parallelism=1", "--timeout=8m")
 			command.Stdout, command.Stderr = os.Stdout, os.Stderr
 			if err := command.Run(); err != nil {
 				t.Fatalf("snapshot failed: %v", err)
@@ -89,11 +83,8 @@ func TestSnapshot(t *testing.T) {
 			}
 			verifyUpdaterArtifacts(t, id, public.String())
 			verifyNativeHealth(t, id)
-			if mode == "fixture" {
-				verifyManagerReferences(t, id)
-				if os.Getenv("RELEASE_CONTAINER_TEST") == "1" {
-					verifyContainers(t, id)
-				}
+			if mode == "fixture" && os.Getenv("RELEASE_CONTAINER_TEST") == "1" {
+				verifyContainers(t, id)
 			}
 			t.Run("missing signing configuration", func(t *testing.T) {
 				t.Setenv("MINISIGN_PRIVATE_KEY", "")
@@ -222,80 +213,6 @@ func verifyUpdaterArtifacts(t *testing.T, id updater.Identity, public string) {
 					t.Fatalf("final artifact rejected: %v", err)
 				}
 			})
-		}
-	}
-}
-
-func verifyManagerReferences(t *testing.T, id updater.Identity) {
-	t.Helper()
-	command := exec.Command("python", "packaging/manifests.py", ".release/final")
-	if out, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("installer manifests: %v\n%s", err, out)
-	}
-	data, err := os.ReadFile("dist/scoop/anilist-arr-sync.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var scoop struct {
-		License      string
-		Architecture map[string]struct{ URL, Hash string }
-	}
-	if err := json.Unmarshal(data, &scoop); err != nil {
-		t.Fatal(err)
-	}
-	if scoop.License != licensing.Identifier {
-		t.Fatal("Scoop license was not rendered from public package metadata")
-	}
-	packageLicense, err := os.ReadFile(".release/chocolatey/tools/LICENSE")
-	if err != nil || string(packageLicense) != licensing.License {
-		t.Fatal("Chocolatey package must carry the complete application license")
-	}
-	aur, err := os.ReadFile("dist/aur/anilist-arr-sync-bin.pkgbuild")
-	if err != nil {
-		t.Fatal(err)
-	}
-	winget, err := os.ReadFile(".release/winget/lucasskywalker64.AniList-Arr-Sync.installer.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	choco, err := os.ReadFile(".release/chocolatey/tools/chocolateyinstall.ps1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, target := range targets {
-		name, _ := updater.ArchiveName(id.Version, target.os, target.arch)
-		data, err := os.ReadFile(filepath.Join(".release/final", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		hash := fmt.Sprintf("%x", sha256.Sum256(data))
-		if target.os == "windows" {
-			arch := "64bit"
-			if target.arch == "arm64" {
-				arch = "arm64"
-			}
-			entry := scoop.Architecture[arch]
-			want := "https://github.com/lucasskywalker64/anilist-arr-sync/releases/download/" + id.Version + "/" + name
-			if entry.URL != want || entry.Hash != hash {
-				t.Fatal("Scoop does not reference final published archive/hash")
-			}
-			installer := installerName(id.Version, target.arch)
-			data, err := os.ReadFile(filepath.Join(".release/final", installer))
-			if err != nil {
-				t.Fatal(err)
-			}
-			hash = fmt.Sprintf("%x", sha256.Sum256(data))
-			for _, recipe := range [][]byte{winget, choco} {
-				if !bytes.Contains(recipe, []byte(hash)) || !bytes.Contains(recipe, []byte(installer)) {
-					t.Fatal("installer consumer does not reference final published bytes")
-				}
-			}
-		} else {
-			resolved := strings.ReplaceAll(string(aur), "${pkgver}", strings.TrimPrefix(id.Version, "v"))
-			want := "https://github.com/lucasskywalker64/anilist-arr-sync/releases/download/" + id.Version + "/" + name
-			if !strings.Contains(resolved, want) || !bytes.Contains(aur, []byte(hash)) {
-				t.Fatal("AUR does not reference final Linux archive URL/hash")
-			}
 		}
 	}
 }

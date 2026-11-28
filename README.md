@@ -80,11 +80,8 @@ Choose the native architecture for your machine from [GitHub Releases](https://g
 | Portable archive  | Linux amd64/arm64, Windows amd64/arm64 | Extract the executable and run it directly.      |
 | Windows installer | Windows amd64/arm64                    | Choose Windows service or desktop tray mode.     |
 | Container         | Linux amd64/arm64                      | Persist application data at `/config`.         |
-| Package manager   | Scoop, AUR, WinGet, Chocolatey         | Install and update through the selected manager. |
 
 Verify direct downloads using the [code signing policy](CODE_SIGNING.md).
-Package-manager catalog acceptance and availability are controlled by each
-repository; check the selected manager's listing.
 
 ### Portable executable
 
@@ -138,7 +135,7 @@ Double-click the tray icon to open the dashboard, or use its right-click menu to
 open the dashboard or quit.
 
 Both modes retain data in `%ProgramData%\AniList-Arr-Sync` by default. Upgrades
-preserve the data location and package-manager ownership. Use Windows Installed
+preserve the data location. Use Windows Installed
 Apps or the generated uninstaller to remove an installer-based installation.
 Uninstalling preserves local application data by default, with an opt-in option
 during interactive uninstall (or `/DELETEAPPDATA` for unattended uninstall) to
@@ -177,7 +174,7 @@ tag to pin a stable release. Stop and remove the container to uninstall it;
 remove its persistent volume separately only when you intend to delete its data.
 
 For a portable installation, stop the application and delete its executable to
-remove the program. Uninstall managed installations through their package manager.
+remove the program.
 Deleting the executable does not delete configuration, database, or backups.
 
 ## Runtime and data
@@ -270,18 +267,16 @@ For SignPath Foundation-sponsored releases: Free code signing provided by
 [SignPath.io](https://about.signpath.io/), certificate by
 [SignPath Foundation](https://signpath.org/).
 
-Direct downloads and direct installer installations use the built-in updater.
+Direct downloads and Windows installer installations use the built-in updater.
 Stable is the default: `UpdateBranch=main`. Select `UpdateBranch=develop` to opt
 into nightlies. Automatic updating is a separate setting and defaults to false.
 Source builds require the trusted public-key build input to verify updates;
 missing verification configuration blocks built-in updates.
 
-Package recipes place an `update-owner` marker beside the real executable.
-Managed installations update through Scoop, AUR, WinGet, or Chocolatey; containers
-update through image replacement. Built-in executable replacement is disabled
-for these installations. Installing directly over a managed installation preserves
-its ownership. A directly launched process also needs permission to replace its
-executable, which can require elevation under Program Files.
+Containers update through image replacement, so built-in executable replacement
+is disabled in containerized deployments. A directly launched process also needs
+permission to replace its executable, which can require elevation under Program
+Files.
 
 ## Build and development
 

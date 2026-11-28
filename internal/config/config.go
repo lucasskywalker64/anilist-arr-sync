@@ -331,9 +331,9 @@ func (c *Config) Validate() error {
 	check(c.LogRotate >= 0, "LogRotate cannot be negative, got %d", c.LogRotate)
 
 	switch c.UpdateMechanism {
-	case "BuiltIn", "Docker", "Package":
+	case "BuiltIn", "Docker":
 	default:
-		check(false, "UpdateMechanism must be BuiltIn, Docker, or Package, got %q", c.UpdateMechanism)
+		check(false, "UpdateMechanism must be BuiltIn or Docker, got %q", c.UpdateMechanism)
 	}
 	check(c.UpdateBranch == "main" || c.UpdateBranch == "develop", "UpdateBranch must be main or develop, got %q", c.UpdateBranch)
 

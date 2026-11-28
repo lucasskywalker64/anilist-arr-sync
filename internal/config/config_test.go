@@ -177,7 +177,14 @@ func TestConfigValidation(t *testing.T) {
 			modify: func(c *config.Config) {
 				c.UpdateMechanism = "Apt"
 			},
-			wantError: "UpdateMechanism must be BuiltIn, Docker, or Package",
+			wantError: "UpdateMechanism must be BuiltIn or Docker",
+		},
+		{
+			name: "package update mechanism rejected",
+			modify: func(c *config.Config) {
+				c.UpdateMechanism = "Package"
+			},
+			wantError: "UpdateMechanism must be BuiltIn or Docker",
 		},
 		{
 			name: "empty database path",

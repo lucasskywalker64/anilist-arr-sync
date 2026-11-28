@@ -66,7 +66,6 @@ jobs:
     timeout-minutes: 60
     env:
       RELEASE_MODE: nightly
-      PACKAGE_LICENSE: AGPL-3.0-only
       RELEASE_VERSION: ${{ needs.guard.outputs.version }}
       RELEASE_COMMIT: ${{ needs.guard.outputs.commit }}
       RELEASE_INSTALL_TEST: '1'
@@ -100,9 +99,7 @@ jobs:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
-          go run ./cmd/release config
-          if ($LASTEXITCODE -ne 0) { throw 'Release configuration failed' }
-          goreleaser release --config .release-tools/goreleaser.yaml --snapshot --clean --fail-fast --parallelism=1 --skip=publish,docker,scoop,aur
+          goreleaser release --config .goreleaser.yaml --snapshot --clean --fail-fast --parallelism=1 --skip=publish,docker
           if ($LASTEXITCODE -ne 0) { throw 'Nightly packaging failed' }
           go run ./cmd/release export dist
           if ($LASTEXITCODE -ne 0) { throw 'Final-byte verification failed' }

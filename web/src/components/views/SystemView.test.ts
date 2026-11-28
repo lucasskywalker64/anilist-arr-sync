@@ -41,12 +41,12 @@ it('displays API backup byte counts with IEC units and creation dates in the use
   }
 });
 
-it.each(['scoop', 'aur', 'winget', 'chocolatey', 'Docker'])('explains update ownership for %s and hides installation', async (owner) => {
+it('explains update ownership for Docker and hides installation', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
     currentVersion: 'v1.0.0', latestVersion: 'v1.1.0', updateAvailable: true,
-    canUpdate: false, updateOwner: owner, reason: `Updates are managed by ${owner}.`,
+    canUpdate: false, updateOwner: 'Docker', reason: 'Updates are managed by container image replacement.',
   }), { headers: { 'content-type': 'application/json' } })));
   component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
-  await vi.waitFor(() => expect(document.body.textContent).toContain(`Updates are managed by ${owner}.`));
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Updates are managed by container image replacement.'));
   expect(document.body.textContent).not.toContain('Install Latest Update');
 });

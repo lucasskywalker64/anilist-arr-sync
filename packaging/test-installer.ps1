@@ -113,12 +113,11 @@ function StartTray {
     $script:trayError = $tray.StandardError.ReadToEndAsync()
 }
 
-function Install([string]$Owner, [string]$Type = 'service', [string]$Tasks, [string]$DataDir = $data) {
+function Install([string]$Type = 'service', [string]$Tasks, [string]$DataDir = $data) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/SERVICENAME=$service", "/DIR=`"$app`"", "/GROUP=`"$group`"")
     if ($DataDir) { $arguments += "/DATADIR=`"$DataDir`"" }
     if ($Type) { $arguments += "/TYPE=$Type" }
     if ($Tasks) { $arguments += "/TASKS=$Tasks" }
-    if ($Owner) { $arguments += "/UPDATEOWNER=$Owner" }
     InvokeInstallerProcess $Installer $arguments
 }
 
@@ -187,7 +186,7 @@ try {
     $listener.Start()
     $listener.Stop()
     $stage = 'initial service install'
-    Install ''
+    Install
     AssertInstalledArchitecture $Arch
     if (Test-Path -LiteralPath (Join-Path $app 'update-owner')) { throw 'Direct installer created an ownership marker' }
     $registered = Get-CimInstance Win32_Service -Filter "Name='$service'"
@@ -203,13 +202,11 @@ try {
     }
     Start-Service -Name $service
     WaitHealthy
-    foreach ($owner in 'winget', 'chocolatey', '') {
-        $stage = "service upgrade (owner=$owner)"
-        Install $owner
-        WaitHealthy
-        $expectedOwner = if ($owner) { $owner } else { 'chocolatey' }
-        if ((Get-Content -LiteralPath (Join-Path $app 'update-owner') -Raw).Trim() -ne $expectedOwner) { throw 'Ownership was not preserved/recreated during upgrade' }
-    }
+    Set-Content -LiteralPath (Join-Path $app 'update-owner') -Value 'winget'
+    $stage = 'service upgrade cleans up legacy ownership marker'
+    Install 'service'
+    WaitHealthy
+    if (Test-Path -LiteralPath (Join-Path $app 'update-owner')) { throw 'Upgrade retained legacy ownership marker' }
     if ($env:RELEASE_MODE -eq 'production') {
         if ($env:RELEASE_SIGN_WINDOWS -ceq 'true') {
             & "$PSScriptRoot/verify-authenticode.ps1" -Path (Join-Path $app 'anilist-arr-sync.exe')
@@ -221,7 +218,7 @@ try {
     $stage = 'prepare tray desktop'
     EnsureTrayDesktop
     $stage = 'switch to desktop installation'
-    Install '' 'desktop'
+    Install 'desktop'
     if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'Desktop mode retained the Windows service' }
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($startup)
     if ($shortcut.TargetPath -ne (Join-Path $app 'anilist-arr-sync.exe') -or !$shortcut.Arguments.Contains('--tray') -or !$shortcut.Arguments.Contains($data)) { throw 'Desktop startup shortcut lost tray/data arguments' }
@@ -230,13 +227,13 @@ try {
         throw 'Tray desktop icon lost the installed launcher, browser option, or dashboard config path'
     }
     $stage = 'switch to manual startup with no desktop icon'
-    Install '' '' 'manual'
+    Install '' 'manual'
     if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'Manual mode installed a Windows service' }
     if (Test-Path -LiteralPath @($startup, "$desktop.lnk", "$desktop.url") | Where-Object { $_ }) {
         throw 'Manual mode retained a startup or desktop shortcut'
     }
     $stage = 'restore desktop installation'
-    Install '' 'desktop'
+    Install 'desktop'
     $stage = 'tray startup'
     StartTray
     WaitHealthy
@@ -284,7 +281,7 @@ try {
     # Opted-in deletion for a custom DATADIR must stop an active tray first, resolve installation.ini
     # before it is removed, delete the custom data directory, and avoid following links outside it.
     $stage = 'reinstall for opted-in custom data deletion'
-    Install '' '' 'manual' $data
+    Install '' 'manual' $data
     New-Item -ItemType Directory -Path (Join-Path $data 'backups') -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $data 'backups\local-backup.zip') -Value 'local backup'
     New-Item -ItemType Junction -Path (Join-Path $data 'external-link') -Target $outsideLinkTarget | Out-Null
@@ -301,7 +298,7 @@ try {
 
     # Opted-in deletion must also stop and remove a running Windows service before deleting data.
     $stage = 'reinstall service for opted-in deletion'
-    Install '' 'service' '' $data
+    Install 'service' '' $data
     Start-Service -Name $service
     WaitHealthy
     $stage = 'opted-in uninstall deleting custom data directory with active service'
@@ -313,7 +310,7 @@ try {
     # Default data location (%ProgramData%\AniList-Arr-Sync): silent/default preservation, then opted-in deletion.
     $stage = 'install using default data location'
     $createdDefaultData = $true
-    Install '' '' 'manual' ''
+    Install '' 'manual' ''
     if (!(Test-Path -LiteralPath $defaultData)) { throw 'Installer did not create the default data directory' }
     New-Item -ItemType Directory -Path (Join-Path $defaultData 'backups') -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $defaultData 'config.xml') -Value '<config/>'
@@ -324,13 +321,13 @@ try {
         throw 'Silent uninstall deleted default application data without explicit opt-in'
     }
     $stage = 'reinstall for explicit preserve parameter'
-    Install '' '' 'manual' ''
+    Install '' 'manual' ''
     Uninstall @('/DELETEAPPDATA=0')
     if (!(Test-Path -LiteralPath (Join-Path $defaultData 'config.xml'))) {
         throw 'Uninstall with /DELETEAPPDATA=0 deleted default application data'
     }
     $stage = 'reinstall for missing installation.ini refusal'
-    Install '' '' 'manual' ''
+    Install '' 'manual' ''
     Remove-Item -LiteralPath (Join-Path $app 'installation.ini') -Force
     Uninstall @('/DELETEAPPDATA')
     if (!(Test-Path -LiteralPath (Join-Path $defaultData 'config.xml'))) {
@@ -341,7 +338,7 @@ try {
         throw 'Uninstall log did not report refusal when installation.ini was missing'
     }
     $stage = 'reinstall for opted-in default data deletion'
-    Install '' '' 'manual' ''
+    Install '' 'manual' ''
     $stage = 'opted-in uninstall deleting default data location'
     Uninstall @('/DELETEAPPDATA=1')
     if (Test-Path -LiteralPath $defaultData) { throw 'Opted-in uninstall left default data directory behind' }
@@ -370,7 +367,7 @@ try {
         @{ Name = 'parent junction traversal'; Path = (Join-Path $unsafeLink 'sub'); MustExist = $unsafeSubSentinel }
     )) {
         $stage = "reject unsafe deletion target ($($unsafeCase.Name))"
-        Install '' '' 'manual' $unsafeSeedData
+        Install '' 'manual' $unsafeSeedData
         if ($unsafeCase.CreateSentinel) { Set-Content -LiteralPath $appSentinel -Value 'must survive' }
         Set-Content -LiteralPath (Join-Path $app 'installation.ini') -Value "[Installation]`r`nServiceName=$service`r`nDataDir=$($unsafeCase.Path)`r`n"
         Uninstall @('/DELETEAPPDATA')
@@ -385,7 +382,7 @@ try {
     # Report deletion failures clearly, including the path left behind.
     $stage = 'report deletion failure with locked file'
     $lockedData = Join-Path $root 'locked-data'
-    Install '' '' 'manual' $lockedData
+    Install '' 'manual' $lockedData
     $lockedFile = Join-Path $lockedData 'locked.db'
     Set-Content -LiteralPath $lockedFile -Value 'locked'
     $lockStream = [IO.File]::Open($lockedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)

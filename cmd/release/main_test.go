@@ -170,8 +170,8 @@ func TestNightlyManifestSourceIntegrity(t *testing.T) {
 	}
 }
 
-func TestPortableArchiveRejectsOwnershipAndNestedExecutables(t *testing.T) {
-	for _, entries := range [][]string{{"anilist-arr-sync.exe"}, {"sub/anilist-arr-sync.exe"}, {"anilist-arr-sync.exe", "update-owner"}, {"anilist-arr-sync.exe", "anilist-arr-sync.exe"}} {
+func TestPortableArchiveRequiresSingleRootExecutable(t *testing.T) {
+	for _, entries := range [][]string{{"anilist-arr-sync.exe"}, {"sub/anilist-arr-sync.exe"}, {"anilist-arr-sync.exe", "extra.txt"}, {"anilist-arr-sync.exe", "anilist-arr-sync.exe"}} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "portable.zip")
 		file, err := os.Create(path)
