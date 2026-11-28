@@ -266,6 +266,23 @@ func TestParseXML_QualityProfileOverrides(t *testing.T) {
 	}
 }
 
+func TestParseXML_NormalizesLegacyPackageUpdateMechanism(t *testing.T) {
+	xmlData := []byte(`<Config>
+  <UpdateMechanism>Package</UpdateMechanism>
+</Config>`)
+
+	cfg, err := config.ParseXML(xmlData)
+	if err != nil {
+		t.Fatalf("unexpected error parsing legacy Package UpdateMechanism: %v", err)
+	}
+	if cfg.UpdateMechanism != "BuiltIn" {
+		t.Fatalf("UpdateMechanism = %q, want %q", cfg.UpdateMechanism, "BuiltIn")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("normalized config failed validation: %v", err)
+	}
+}
+
 func TestParseXML_InvalidXML(t *testing.T) {
 	malformed := []byte(`<Config><Port>not-a-number</Port></Config>`)
 	_, err := config.ParseXML(malformed)

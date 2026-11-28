@@ -76,15 +76,12 @@ class PublicationBoundary(unittest.TestCase):
             self.skipTest('pwsh is not available')
         flags = [
             'RELEASE_SIGN_WINDOWS', 'RELEASE_PUBLISH_GHCR', 'RELEASE_PUBLISH_DOCKERHUB',
-            'RELEASE_PUBLISH_SCOOP', 'RELEASE_PUBLISH_AUR', 'RELEASE_PUBLISH_WINGET',
-            'RELEASE_PUBLISH_CHOCOLATEY',
         ]
         fixtures = ("function git { if ($args[0] -eq 'rev-parse') { '0' * 40 }; $global:LASTEXITCODE = 0 }\n")
         base_env = {
             **os.environ,
             'TAG': 'v0.1.0',
             'PUBLIC_SOURCE': 'true',
-            'PACKAGE_LICENSE': 'AGPL-3.0-only',
             'MINISIGN_PUBLIC_KEY': 'pubkey',
             'MINISIGN_PRIVATE_KEY': 'privkey',
             'MINISIGN_PASSWORD': 'password',
@@ -93,8 +90,7 @@ class PublicationBoundary(unittest.TestCase):
         for secret in [
             'SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG',
             'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_ARTIFACT_CONFIGURATION_SLUG',
-            'SCOOP_BUCKET_TOKEN', 'SCOOP_BUCKET_REPOSITORY', 'AUR_SSH_PRIVATE_KEY',
-            'DOCKERHUB_USERNAME', 'DOCKERHUB_TOKEN', 'WINGET_TOKEN', 'CHOCOLATEY_API_KEY',
+            'DOCKERHUB_USERNAME', 'DOCKERHUB_TOKEN',
         ]:
             base_env.pop(secret, None)
 
@@ -131,14 +127,7 @@ class PublicationBoundary(unittest.TestCase):
                     'SIGNPATH_SIGNING_POLICY_SLUG': 'pol',
                     'SIGNPATH_ARTIFACT_CONFIGURATION_SLUG': 'art',
                 },
-                'RELEASE_PUBLISH_SCOOP': {
-                    'SCOOP_BUCKET_TOKEN': 'tok',
-                    'SCOOP_BUCKET_REPOSITORY': 'owner/bucket',
-                },
-                'RELEASE_PUBLISH_AUR': {'AUR_SSH_PRIVATE_KEY': 'key'},
                 'RELEASE_PUBLISH_DOCKERHUB': {'DOCKERHUB_USERNAME': 'user', 'DOCKERHUB_TOKEN': 'tok'},
-                'RELEASE_PUBLISH_WINGET': {'WINGET_TOKEN': 'tok'},
-                'RELEASE_PUBLISH_CHOCOLATEY': {'CHOCOLATEY_API_KEY': 'key'},
             }
             for flag, creds in requirements.items():
                 with self.subTest(enabled=flag):
@@ -507,11 +496,6 @@ class PublicationBoundary(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 module.render_release_notes('v1.0.0', commit, False, changelog_path=Path(temp, 'missing.md'))
-
-    def test_goreleaser_secret_templates_use_direct_env_references(self):
-        config = (Path(__file__).resolve().parents[1] / '.goreleaser.yaml').read_text(encoding='utf-8')
-        self.assertIn("token: '{{ .Env.SCOOP_BUCKET_TOKEN }}'", config)
-        self.assertIn("private_key: '{{ .Env.AUR_SSH_PRIVATE_KEY }}'", config)
 
 
 if __name__ == '__main__':

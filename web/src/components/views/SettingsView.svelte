@@ -958,9 +958,7 @@
               helpText="Automatically download and install updates. You will still be able to install from System: Updates"
               warningText={formConfig.updateMechanism === "Docker"
                 ? "Automatic updates are disabled when using Docker. Container images must be updated externally via Docker tags."
-                : formConfig.updateMechanism === "Package"
-                  ? "Automatic updates are disabled when using Package. Updates must be applied externally via your package manager."
-                  : ""}
+                : ""}
               isAdvanced={true}
               isDirty={isFieldDirty("updateAutomatically")}
             >
@@ -973,7 +971,7 @@
 
             <FormGroup
               label="Mechanism"
-              helpText="Method used to apply updates (Built-in, Docker, or Package)."
+              helpText="Method used to apply updates (Built-in or Docker)."
               isAdvanced={true}
               isDirty={isFieldDirty("updateMechanism")}
             >
@@ -989,7 +987,6 @@
               >
                 <option value="BuiltIn">Built-in</option>
                 <option value="Docker">Docker</option>
-                <option value="Package">Package</option>
               </select>
             </FormGroup>
           </FieldSet>

@@ -61,7 +61,7 @@ After signing (when enabled), packaging, and installer verification, SHA256 hash
 archives, installers, and `release.json`. Minisign signs the exact `checksums.txt`
 bytes. Artifact bytes are not changed after hashing. Uploaded assets are verified
 before nightly promotion; production signing (when enabled) and final-byte checks precede release
-publication and downstream package or container publication.
+publication and downstream container publication.
 
 Missing or invalid feature-flag configuration, missing signing credentials when
 enabled, failed or rejected signing, approval timeout, invalid signatures, failed
@@ -122,9 +122,9 @@ replacement process's version and commit. It never downloads a replacement
 verification key from the release it is checking. Missing verification
 configuration blocks updates.
 
-Direct installations use the selected stable or nightly channel. Package-manager
-installations delegate updates to their manager; containers update by image
-replacement. Key changes require an authenticated maintainer trust decision.
+Direct installations use the selected stable or nightly channel; containers
+update by image replacement. Key changes require an authenticated maintainer
+trust decision.
 
 Release notes, the application's **License and source** link, and `--license`
 identify the corresponding source for the exact build. See [SOURCE.md](SOURCE.md)

@@ -192,6 +192,9 @@ func ParseXML(data []byte) (*Config, error) {
 	if err := xml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config XML: %w", err)
 	}
+	if cfg.UpdateMechanism == "Package" {
+		cfg.UpdateMechanism = "BuiltIn"
+	}
 
 	return cfg, nil
 }

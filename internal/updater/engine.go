@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,31 +45,18 @@ type Status struct {
 	LastCheckedAt   time.Time `json:"lastCheckedAt"`
 }
 
-// Ownership uses an installation marker, never the presence of package tools.
-func Ownership(exe, mechanism string, container bool) (string, string) {
+// Ownership reports whether updates are managed by container image replacement
+// or by the built-in updater.
+func Ownership(container bool) (string, string) {
 	if container {
 		return "Docker", "Updates are managed by container image replacement."
-	}
-	b, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "update-owner"))
-	if err == nil {
-		owner := strings.TrimSpace(string(b))
-		if owner == "" {
-			return "Package", "Invalid update-owner marker; built-in updates are disabled."
-		}
-		return owner, "Updates are managed by " + owner + "."
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "Package", "Cannot read update-owner marker; built-in updates are disabled."
-	}
-	if mechanism == "Package" {
-		return "Package", "Updates are managed by the installation's package manager."
 	}
 	return "BuiltIn", ""
 }
 
 func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	cfg := e.Config()
-	owner, reason := Ownership(e.Executable, cfg.UpdateMechanism, e.Container(cfg.UpdateMechanism))
+	owner, reason := Ownership(e.Container(cfg.UpdateMechanism))
 	s := Status{CurrentVersion: e.Current.Version, LatestVersion: e.Current.Version, Commit: e.Current.Commit,
 		Owner: owner, Reason: reason, LastCheckedAt: time.Now().UTC()}
 	if reason != "" {

@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('windows-resources', 'installer', 'installer-process-test', 'installer-test', 'chocolatey-test', 'release-snapshot')][string]$Task,
+    [Parameter(Mandatory)][ValidateSet('windows-resources', 'installer', 'installer-process-test', 'installer-test', 'release-snapshot')][string]$Task,
     [string]$Arch = 'amd64',
     [string]$ReleaseVersion = 'v0.0.0-local',
     [string]$ReleaseCommit = '',
@@ -52,9 +52,6 @@ switch ($Task) {
         $env:RELEASE_COMMIT = $ReleaseCommit
         $env:RELEASE_MODE = 'fixture'
         & "$PSScriptRoot/test-installer.ps1" -Installer $InstallerPath -Arch $Arch
-    }
-    'chocolatey-test' {
-        & "$PSScriptRoot/test-chocolatey.ps1" -ExpectedArchitecture $Arch
     }
     'release-snapshot' {
         Add-LocalToolsToPath @('.release-tools/inno', '.release-tools/goreleaser', '.release-tools/bin')
