@@ -298,6 +298,10 @@
       try {
         const payload: Partial<AppConfig> = { ...submittedEffective };
         delete payload.wizardCompleted;
+        delete payload.updateMechanism;
+        if (!isBuiltInUpdateMechanism) {
+          payload.updateAutomatically = false;
+        }
         if (submittedPassword) {
           payload.password = submittedPassword;
         }
@@ -523,13 +527,10 @@
     }
   }
 
-  $: if (
-    formConfig.updateMechanism &&
-    formConfig.updateMechanism !== "BuiltIn" &&
-    formConfig.updateAutomatically
-  ) {
-    formConfig.updateAutomatically = false;
-  }
+  $: effectiveUpdateMechanism = savedConfig?.updateMechanism || "BuiltIn";
+  $: isBuiltInUpdateMechanism = effectiveUpdateMechanism === "BuiltIn";
+  $: isDockerUpdateMechanism = effectiveUpdateMechanism === "Docker";
+  $: updateMechanismLabel = isDockerUpdateMechanism ? "Docker" : "Built-in";
 
   onMount(() => {
     loadConfig();
@@ -956,38 +957,35 @@
             <FormGroup
               label="Automatic"
               helpText="Automatically download and install updates. You will still be able to install from System: Updates"
-              warningText={formConfig.updateMechanism === "Docker"
+              warningText={isDockerUpdateMechanism
                 ? "Automatic updates are disabled when using Docker. Container images must be updated externally via Docker tags."
                 : ""}
               isAdvanced={true}
               isDirty={isFieldDirty("updateAutomatically")}
             >
               <CheckInput
-                checked={!!formConfig.updateAutomatically}
-                disabled={formConfig.updateMechanism !== "BuiltIn"}
-                on:change={(e) => (formConfig.updateAutomatically = e.detail)}
+                checked={isBuiltInUpdateMechanism && !!formConfig.updateAutomatically}
+                disabled={!isBuiltInUpdateMechanism}
+                on:change={(e) => {
+                  if (isBuiltInUpdateMechanism) {
+                    formConfig.updateAutomatically = e.detail;
+                  }
+                }}
               />
             </FormGroup>
 
             <FormGroup
               label="Mechanism"
-              helpText="Method used to apply updates (Built-in or Docker)."
+              helpText="Method used to apply updates (detected from deployment environment)."
               isAdvanced={true}
-              isDirty={isFieldDirty("updateMechanism")}
             >
-              <select
+              <input
+                type="text"
                 class="formInput"
-                value={formConfig.updateMechanism || "BuiltIn"}
-                on:change={(e) => {
-                  formConfig.updateMechanism = e.currentTarget.value;
-                  if (formConfig.updateMechanism !== "BuiltIn") {
-                    formConfig.updateAutomatically = false;
-                  }
-                }}
-              >
-                <option value="BuiltIn">Built-in</option>
-                <option value="Docker">Docker</option>
-              </select>
+                value={updateMechanismLabel}
+                readonly
+                disabled
+              />
             </FormGroup>
           </FieldSet>
 

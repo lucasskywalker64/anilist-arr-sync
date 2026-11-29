@@ -251,7 +251,7 @@ func (s *Server) requiresRestart(next config.Config) bool {
 // handleGetConfig returns the sanitized runtime configuration.
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RLock()
-	sanitized := *s.cfg.Clone()
+	sanitized := s.cfg.Clone().EffectiveUpdateConfig()
 	restartRequired := s.requiresRestart(sanitized)
 	s.cfgMu.RUnlock()
 	if sanitized.RadarrAPIKey != "" {
@@ -372,6 +372,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	defer s.cfgMu.Unlock()
 
 	next := *s.cfg.Clone()
+	effectiveMechanism := config.EffectiveUpdateMechanism(next.UpdateMechanism)
 	completingSetup := false
 
 	// Apply known fields to copy
@@ -482,11 +483,17 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		case "updateautomatically":
 			if b, ok := v.(bool); ok {
+				if b && effectiveMechanism != config.UpdateMechanismBuiltIn {
+					s.writeJSONError(w, http.StatusBadRequest, "automatic updates cannot be enabled when update mechanism is Docker")
+					return
+				}
 				next.UpdateAutomatically = b
 			}
 		case "updatemechanism":
-			if str, ok := v.(string); ok {
-				next.UpdateMechanism = str
+			str, ok := v.(string)
+			if !ok || !strings.EqualFold(str, effectiveMechanism) {
+				s.writeJSONError(w, http.StatusBadRequest, "update mechanism is determined by the deployment environment and cannot be changed")
+				return
 			}
 		case "backupfolder":
 			if str, ok := v.(string); ok {
@@ -629,6 +636,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if effectiveMechanism != config.UpdateMechanismBuiltIn {
+		next.UpdateAutomatically = false
+	}
+
 	if completingSetup {
 		if err := validateOnboardingConfig(next); err != nil {
 			s.writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -756,7 +767,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.scheduler != nil {
-		s.scheduler.UpdateConfig(next)
+		s.scheduler.UpdateConfig(next.EffectiveUpdateConfig())
 	}
 
 	w.Header().Set("Content-Type", "application/json")

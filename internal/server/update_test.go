@@ -193,3 +193,135 @@ func TestUpdateAPIRestrictions(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigAPIEnforcesUpdateMechanismAndAutomaticUpdates(t *testing.T) {
+	doRequest := func(s *Server, method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/v1/config", strings.NewReader(body))
+		req.Header.Set("X-Api-Key", "fixture-api-key")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("detected container overrides GET and blocks automatic updates", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, key, val string
+		}{
+			{"IN_DOCKER", "IN_DOCKER", "1"},
+			{"lowercase container", "container", "podman"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(tc.key, tc.val)
+				cfg := config.NewDefault()
+				cfg.APIKey = "fixture-api-key"
+				cfg.UpdateMechanism = "BuiltIn"
+				cfg.UpdateAutomatically = true
+				s := NewServer(cfg, "", nil, nil, nil)
+
+				rec := doRequest(s, http.MethodGet, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET /api/v1/config: %d %s", rec.Code, rec.Body.String())
+				}
+				var got map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got["updateMechanism"] != "Docker" {
+					t.Fatalf("GET updateMechanism = %v, want Docker", got["updateMechanism"])
+				}
+				if got["updateAutomatically"] != false {
+					t.Fatalf("GET updateAutomatically = %v, want false", got["updateAutomatically"])
+				}
+
+				if rec := doRequest(s, http.MethodPut, `{"updateAutomatically":true}`); rec.Code != http.StatusBadRequest {
+					t.Fatalf("enabling updateAutomatically in container: %d %s, want 400", rec.Code, rec.Body.String())
+				}
+				if rec := doRequest(s, http.MethodPut, `{"updateMechanism":"BuiltIn"}`); rec.Code != http.StatusBadRequest {
+					t.Fatalf("mutating updateMechanism in container: %d %s, want 400", rec.Code, rec.Body.String())
+				}
+
+				// Unrelated save or echoing effective values succeeds and keeps UpdateAutomatically false.
+				if rec := doRequest(s, http.MethodPut, `{"instanceName":"Container Node","updateMechanism":"Docker","updateAutomatically":false}`); rec.Code != http.StatusOK {
+					t.Fatalf("unrelated save in container: %d %s", rec.Code, rec.Body.String())
+				}
+				if s.Config().UpdateMechanism != "Docker" || s.Config().UpdateAutomatically {
+					t.Fatalf("unexpected effective config after save: mechanism=%q automatic=%v", s.Config().UpdateMechanism, s.Config().UpdateAutomatically)
+				}
+			})
+		}
+	})
+
+	t.Run("configured Docker fallback blocks automatic updates and mechanism mutation", func(t *testing.T) {
+		cfg := config.NewDefault()
+		cfg.APIKey = "fixture-api-key"
+		cfg.UpdateMechanism = "Docker"
+		cfg.UpdateAutomatically = true
+		s := NewServer(cfg, "", nil, nil, nil)
+
+		rec := doRequest(s, http.MethodGet, "")
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["updateMechanism"] != "Docker" || got["updateAutomatically"] != false {
+			t.Fatalf("GET config = mechanism:%v automatic:%v, want Docker/false", got["updateMechanism"], got["updateAutomatically"])
+		}
+
+		if rec := doRequest(s, http.MethodPut, `{"updateAutomatically":true}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("enabling updateAutomatically with Docker mechanism: %d %s, want 400", rec.Code, rec.Body.String())
+		}
+		if rec := doRequest(s, http.MethodPut, `{"updateMechanism":"BuiltIn"}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("mutating updateMechanism from Docker: %d %s, want 400", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("direct install rejects updateMechanism mutation and allows toggling automatic updates", func(t *testing.T) {
+		cfg := config.NewDefault()
+		cfg.APIKey = "fixture-api-key"
+		s := NewServer(cfg, "", nil, nil, nil)
+
+		if rec := doRequest(s, http.MethodPut, `{"updateMechanism":"Docker"}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("mutating updateMechanism on direct install: %d %s, want 400", rec.Code, rec.Body.String())
+		}
+		if s.Config().UpdateMechanism != "BuiltIn" {
+			t.Fatalf("UpdateMechanism = %q, want BuiltIn", s.Config().UpdateMechanism)
+		}
+
+		if rec := doRequest(s, http.MethodPut, `{"updateAutomatically":true}`); rec.Code != http.StatusOK {
+			t.Fatalf("enabling updateAutomatically on direct install: %d %s", rec.Code, rec.Body.String())
+		}
+		if !s.Config().UpdateAutomatically {
+			t.Fatal("UpdateAutomatically was not enabled on direct install")
+		}
+
+		if rec := doRequest(s, http.MethodPut, `{"updateMechanism":"BuiltIn","updateAutomatically":false}`); rec.Code != http.StatusOK {
+			t.Fatalf("echoing BuiltIn and disabling updateAutomatically: %d %s", rec.Code, rec.Body.String())
+		}
+		if s.Config().UpdateAutomatically {
+			t.Fatal("UpdateAutomatically was not disabled on direct install")
+		}
+	})
+
+	t.Run("AutomaticUpdate is a no-op when effective mechanism is Docker", func(t *testing.T) {
+		t.Setenv("IN_DOCKER", "1")
+		cfg := config.NewDefault()
+		cfg.APIKey = "fixture-api-key"
+		cfg.UpdateAutomatically = true
+		s := NewServer(cfg, "", nil, nil, nil)
+		called := false
+		s.SetUpdater(&updater.Engine{
+			Executable: filepath.Join(t.TempDir(), "app"),
+			Config:     s.Config,
+			Container: func(string) bool {
+				called = true
+				return false
+			},
+		})
+		if err := s.AutomaticUpdate(context.Background()); err != nil {
+			t.Fatalf("AutomaticUpdate returned error in container: %v", err)
+		}
+		if called {
+			t.Fatal("AutomaticUpdate queried updater in container")
+		}
+	})
+}

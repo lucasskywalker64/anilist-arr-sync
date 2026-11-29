@@ -93,7 +93,7 @@ func (s *Server) SetScheduler(scheduled *scheduler.Scheduler) {
 	defer s.cfgMu.Unlock()
 	s.scheduler = scheduled
 	if scheduled != nil {
-		scheduled.UpdateConfig(*s.cfg)
+		scheduled.UpdateConfig(s.cfg.Clone().EffectiveUpdateConfig())
 	}
 }
 
@@ -200,7 +200,7 @@ func (s *Server) Errors() <-chan error {
 func (s *Server) Config() config.Config {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
-	return *s.cfg.Clone()
+	return s.cfg.Clone().EffectiveUpdateConfig()
 }
 
 func (s *Server) getAPIKey() string {
