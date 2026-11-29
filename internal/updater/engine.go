@@ -75,11 +75,7 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 		return s, nil, err
 	}
 	s.LatestVersion, s.LatestCommit, s.ReleaseNotes = c.Version, c.Commit, c.notes
-	if cfg.UpdateBranch == "main" {
-		s.UpdateAvailable = !semver.IsValid(e.Current.Version) || semver.Compare(c.Version, e.Current.Version) > 0
-	} else {
-		s.UpdateAvailable = c.Version != e.Current.Version || c.Commit != e.Current.Commit
-	}
+	s.UpdateAvailable = !semver.IsValid(e.Current.Version) || semver.Compare(c.Version, e.Current.Version) > 0
 	blocked, err := Blocked(ctx, e.DB, c.Identity, time.Now())
 	if err != nil {
 		s.Reason = err.Error()
@@ -192,7 +188,7 @@ func (e *Engine) Apply(ctx context.Context) error {
 	return nil
 }
 
-// Blocked queries the exact identity, including the source commit of a nightly.
+// Blocked queries the exact build identity in cooldown history.
 func Blocked(ctx context.Context, db *storage.DB, id Identity, now time.Time) (bool, error) {
 	if db == nil {
 		return false, errors.New("update database is unavailable")

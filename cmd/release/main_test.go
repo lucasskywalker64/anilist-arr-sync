@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/zip"
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -47,7 +46,7 @@ func TestReleaseSourcesMustMatchCleanCommit(t *testing.T) {
 		t.Fatal("fixture key generation failed")
 	}
 	t.Setenv("MINISIGN_PUBLIC_KEY", public.String())
-	for _, mode := range []string{"production", "nightly"} {
+	for _, mode := range []string{"production", "prerelease"} {
 		for _, snapshot := range []string{"", "1"} {
 			t.Run(mode+"/snapshot="+snapshot, func(t *testing.T) {
 				t.Setenv("RELEASE_MODE", mode)
@@ -57,8 +56,8 @@ func TestReleaseSourcesMustMatchCleanCommit(t *testing.T) {
 				t.Setenv("RELEASE_SNAPSHOT_TEST", snapshot)
 				setIdentity := func(commit string) {
 					version := "v1.2.3"
-					if mode == "nightly" {
-						version += "-nightly.20261116.123"
+					if mode == "prerelease" {
+						version += "-rc.1"
 					}
 					t.Setenv("RELEASE_VERSION", version)
 					t.Setenv("RELEASE_COMMIT", commit)
@@ -141,33 +140,56 @@ func TestFinalArtifactsFailClosed(t *testing.T) {
 	}
 }
 
-func TestNightlyManifestSourceIntegrity(t *testing.T) {
-	public, private, err := minisign.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("MINISIGN_PUBLIC_KEY", public.String())
-	commit := strings.Repeat("a", 40)
-	dir := t.TempDir()
-	manifest, _ := json.Marshal(updater.Identity{Version: "v1.2.3-nightly.20261116.123", Commit: commit, Channel: "develop"})
-	checksums := []byte(fmt.Sprintf("%x  release.json\n", sha256.Sum256(manifest)))
-	for name, data := range map[string][]byte{
-		"release.json": manifest, "checksums.txt": checksums,
-		"checksums.txt.minisig": minisign.Sign(private, checksums),
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+func TestPrereleaseIdentityAndRemovedNightlySubcommand(t *testing.T) {
+	t.Setenv("RELEASE_COMMIT", strings.Repeat("a", 40))
+
+	t.Run("accepts semver rc tags on develop channel", func(t *testing.T) {
+		for _, version := range []string{"v0.1.0-rc.1", "v1.2.3-rc.12"} {
+			t.Setenv("RELEASE_MODE", "prerelease")
+			t.Setenv("RELEASE_VERSION", version)
+			id, err := identity()
+			if err != nil {
+				t.Fatalf("identity(%s) failed: %v", version, err)
+			}
+			if id.Version != version || id.Channel != "develop" {
+				t.Fatalf("unexpected identity for %s: %+v", version, id)
+			}
+		}
+	})
+
+	t.Run("rejects invalid prerelease versions", func(t *testing.T) {
+		for _, version := range []string{"v1.2.3", "v1.2.3-rc.0", "v1.2.3-rc.01", "v1.2.3-beta.1", "v1.2.3-nightly.20261116.123", "v01.2.3-rc.1"} {
+			t.Setenv("RELEASE_MODE", "prerelease")
+			t.Setenv("RELEASE_VERSION", version)
+			if _, err := identity(); err == nil {
+				t.Fatalf("accepted invalid prerelease version %s", version)
+			}
+		}
+	})
+
+	t.Run("rejects removed nightly mode", func(t *testing.T) {
+		t.Setenv("RELEASE_MODE", "nightly")
+		t.Setenv("RELEASE_VERSION", "v1.2.3-nightly.20261116.123")
+		if _, err := identity(); err == nil {
+			t.Fatal("nightly mode should no longer be accepted")
+		}
+	})
+
+	t.Run("rejects removed nightly subcommands at command dispatch", func(t *testing.T) {
+		public, _, err := minisign.GenerateKey(rand.Reader)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := run([]string{"verify-nightly", dir}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "release.json"), bytes.ReplaceAll(manifest, []byte(commit), []byte(strings.Repeat("b", 40))), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := run([]string{"verify-nightly", dir}); err == nil {
-		t.Fatal("accepted a source commit changed after signing")
-	}
+		t.Setenv("MINISIGN_PUBLIC_KEY", public.String())
+		t.Setenv("RELEASE_MODE", "prerelease")
+		t.Setenv("RELEASE_VERSION", "v1.2.3-rc.1")
+		for _, args := range [][]string{{"verify-nightly", t.TempDir()}, {"check-key"}} {
+			err := run(args)
+			if err == nil || !strings.Contains(err.Error(), "unknown release operation") {
+				t.Fatalf("run(%v) = %v, want unknown release operation", args, err)
+			}
+		}
+	})
 }
 
 func TestPortableArchiveRequiresSingleRootExecutable(t *testing.T) {
@@ -217,7 +239,7 @@ func TestProductionWindowsSigningFlagAndRemovedBootstrapMode(t *testing.T) {
 		{name: "production false", mode: "production", value: "false", want: false},
 		{name: "production unset", mode: "production", value: "", fail: true},
 		{name: "production invalid", mode: "production", value: "yes", fail: true},
-		{name: "nightly ignores unset", mode: "nightly", value: "", want: false},
+		{name: "prerelease ignores unset", mode: "prerelease", value: "", want: false},
 		{name: "fixture ignores unset", mode: "fixture", value: "", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -26,7 +26,7 @@ import (
 
 var targets = []struct{ os, arch string }{{"linux", "amd64"}, {"linux", "arm64"}, {"windows", "amd64"}, {"windows", "arm64"}}
 var stable = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
-var nightly = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[1-9][0-9]*$`)
+var prerelease = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$`)
 var sha = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func main() {
@@ -42,9 +42,9 @@ func identity() (updater.Identity, error) {
 	switch os.Getenv("RELEASE_MODE") {
 	case "production":
 		valid = stable.MatchString(id.Version)
-	case "nightly":
+	case "prerelease":
 		id.Channel = "develop"
-		valid = nightly.MatchString(id.Version)
+		valid = prerelease.MatchString(id.Version)
 	case "fixture":
 		valid = stable.MatchString(id.Version)
 	}
@@ -256,13 +256,6 @@ func run(args []string) error {
 	if len(args) == 0 {
 		return errors.New("expected prepare, sign, verify, or export")
 	}
-	if args[0] == "verify-nightly" && len(args) == 2 {
-		return verifyNightly(args[1])
-	}
-	if args[0] == "check-key" && len(args) == 1 {
-		_, err := publicKey()
-		return err
-	}
 	id, err := identity()
 	if err != nil {
 		return err
@@ -329,7 +322,7 @@ func run(args []string) error {
 		if err := verifyBinaries(dir, id); err != nil {
 			return err
 		}
-		if os.Getenv("RELEASE_MODE") == "production" {
+		if os.Getenv("RELEASE_MODE") == "production" || (os.Getenv("RELEASE_MODE") == "prerelease" && os.Getenv("RELEASE_INSTALL_TEST") == "1") {
 			for _, arch := range []string{"amd64", "arm64"} {
 				if signWindows {
 					command := exec.Command("pwsh", "-NoProfile", "-File", "packaging/verify-authenticode.ps1", "-Path", filepath.Join(dir, installerName(id.Version, arch)))
@@ -407,37 +400,6 @@ func run(args []string) error {
 	default:
 		return errors.New("unknown release operation")
 	}
-}
-
-func verifyNightly(dir string) error {
-	key, err := publicKey()
-	if err != nil {
-		return err
-	}
-	sums, err := os.ReadFile(filepath.Join(dir, "checksums.txt"))
-	if err != nil {
-		return err
-	}
-	sig, err := os.ReadFile(filepath.Join(dir, "checksums.txt.minisig"))
-	if err != nil || !minisign.Verify(key, sums, sig) {
-		return errors.New("previous nightly signature is missing or invalid")
-	}
-	entries, err := checksumEntries(sums)
-	if err != nil {
-		return err
-	}
-	manifest, err := os.ReadFile(filepath.Join(dir, "release.json"))
-	if err != nil {
-		return err
-	}
-	if fmt.Sprintf("%x", sha256.Sum256(manifest)) != entries["release.json"] {
-		return errors.New("previous nightly manifest checksum mismatch")
-	}
-	var id updater.Identity
-	if json.Unmarshal(manifest, &id) != nil || !nightly.MatchString(id.Version) || !sha.MatchString(id.Commit) || id.Channel != "develop" {
-		return errors.New("invalid previous nightly identity")
-	}
-	return nil
 }
 
 func copyExtras(dir string) error {

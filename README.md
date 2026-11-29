@@ -1,6 +1,6 @@
 # AniList-Arr-Sync
 
-[![Latest stable release](https://img.shields.io/github/v/release/lucasskywalker64/anilist-arr-sync?label=stable)](https://github.com/lucasskywalker64/anilist-arr-sync/releases/latest)    [![CI](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)    [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)    [![Platforms: Windows and Linux](<https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue>)](#install-and-run)
+[![Latest stable release](https://img.shields.io/github/v/release/lucasskywalker64/anilist-arr-sync?label=stable)](https://github.com/lucasskywalker64/anilist-arr-sync/releases/latest)    [![CI (main)](https://img.shields.io/github/actions/workflow/status/lucasskywalker64/anilist-arr-sync/ci.yml?branch=main&event=push&label=CI%20%28main%29)](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)    [![Latest pre-release](https://img.shields.io/github/v/release/lucasskywalker64/anilist-arr-sync?include_prereleases&sort=semver&label=pre-release)](https://github.com/lucasskywalker64/anilist-arr-sync/releases)    [![CI (develop)](https://img.shields.io/github/actions/workflow/status/lucasskywalker64/anilist-arr-sync/ci.yml?branch=develop&event=push&label=CI%20%28develop%29)](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml?query=branch%3Adevelop+event%3Apush)    [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)    [![Platforms: Windows and Linux](<https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue>)](#install-and-run)
 
 **Keep your anime library in sync with AniList.**
 
@@ -169,8 +169,8 @@ volumes:
 
 The image runs as uid 65532. Named volumes retain configuration, database, and
 backups; bind mounts must allow that uid to write to `/config`. Replace the
-container image to update. Use `:develop` to select nightly builds, or a version
-tag to pin a stable release. Stop and remove the container to uninstall it;
+container image to update. Use `:develop` to track pre-releases, or a version
+tag to pin a specific release. Stop and remove the container to uninstall it;
 remove its persistent volume separately only when you intend to delete its data.
 
 For a portable installation, stop the application and delete its executable to
@@ -257,7 +257,7 @@ configured outside that directory.
 | Channel | Identity and signing                                                                                       |
 | ------- | ---------------------------------------------------------------------------------------------------------- |
 | Stable  | Semantic version from `main`; Windows Authenticode signatures apply when enabled for the release (see release notes). |
-| Nightly | Distinct version and exact `develop` commit; Windows executables omit Authenticode signing.              |
+| Pre-release | Semantic version `-rc.N` tag from `develop`; Windows executables omit Authenticode signing. |
 
 Both channels require final SHA256 checksums and a Minisign signature of
 `checksums.txt`. The [code signing policy](CODE_SIGNING.md) defines verification
@@ -269,7 +269,7 @@ For SignPath Foundation-sponsored releases: Free code signing provided by
 
 Direct downloads and Windows installer installations use the built-in updater.
 Stable is the default: `UpdateBranch=main`. Select `UpdateBranch=develop` to opt
-into nightlies. Automatic updating is a separate setting and defaults to false.
+into pre-releases. Automatic updating is a separate setting and defaults to false.
 Source builds require the trusted public-key build input to verify updates;
 missing verification configuration blocks built-in updates.
 
