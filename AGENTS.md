@@ -12,6 +12,14 @@ Standard five-label vocabulary. See `docs/agents/triage-labels.md`.
 
 Single-context layout. See `docs/agents/domain.md`.
 
+### Build and test entrypoints
+
+Run Go builds, lint, and tests through `make` targets (`make build`, `make lint`, `make test`, `make go-test`) so `web/dist` is built before Go embeds it.
+
+### Git worktrees
+
+When working in a Git worktree, starting live dev servers, or running Windows installer or Docker targets, see `docs/agents/worktrees.md`.
+
 ### Local scratch notes
 
 Place any temporary local notes, plans, or scratch research in `docs/scratch/` (gitignored).
