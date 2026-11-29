@@ -167,14 +167,27 @@ func TestPrereleaseIdentityAndRemovedNightlySubcommand(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects removed nightly mode and verify-nightly command", func(t *testing.T) {
+	t.Run("rejects removed nightly mode", func(t *testing.T) {
 		t.Setenv("RELEASE_MODE", "nightly")
 		t.Setenv("RELEASE_VERSION", "v1.2.3-nightly.20261116.123")
 		if _, err := identity(); err == nil {
 			t.Fatal("nightly mode should no longer be accepted")
 		}
-		if err := run([]string{"verify-nightly", t.TempDir()}); err == nil {
-			t.Fatal("verify-nightly subcommand should no longer be accepted")
+	})
+
+	t.Run("rejects removed nightly subcommands at command dispatch", func(t *testing.T) {
+		public, _, err := minisign.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MINISIGN_PUBLIC_KEY", public.String())
+		t.Setenv("RELEASE_MODE", "prerelease")
+		t.Setenv("RELEASE_VERSION", "v1.2.3-rc.1")
+		for _, args := range [][]string{{"verify-nightly", t.TempDir()}, {"check-key"}} {
+			err := run(args)
+			if err == nil || !strings.Contains(err.Error(), "unknown release operation") {
+				t.Fatalf("run(%v) = %v, want unknown release operation", args, err)
+			}
 		}
 	})
 }

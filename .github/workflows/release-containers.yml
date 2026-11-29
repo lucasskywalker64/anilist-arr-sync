@@ -79,13 +79,27 @@ jobs:
             echo 'Container publication requires production or prerelease mode' >&2
             exit 1
           fi
+          move_channel=$(git ls-remote --tags --refs origin 'refs/tags/v*' | python3 packaging/release.py check-channel-tag)
+          if [ "$move_channel" != true ] && [ "$move_channel" != false ]; then
+            echo "Unexpected channel tag decision: $move_channel" >&2
+            exit 1
+          fi
           tags=()
           if [ "$PUBLISH_GHCR" = true ]; then
-            tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$RELEASE_VERSION" --tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$channel_tag")
+            tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$RELEASE_VERSION")
+            if [ "$move_channel" = true ]; then
+              tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$channel_tag")
+            fi
           fi
           if [ "$PUBLISH_DOCKERHUB" = true ]; then
             test -n "$DOCKERHUB_USERNAME" || { echo 'DOCKERHUB_USERNAME is required' >&2; exit 1; }
-            tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$RELEASE_VERSION" --tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$channel_tag")
+            tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$RELEASE_VERSION")
+            if [ "$move_channel" = true ]; then
+              tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$channel_tag")
+            fi
+          fi
+          if [ "$move_channel" = false ]; then
+            echo "Skipping :$channel_tag update because a newer release tag exists; publishing :$RELEASE_VERSION only."
           fi
           if [ "${#tags[@]}" -eq 0 ]; then
             echo 'At least one container registry must be enabled' >&2

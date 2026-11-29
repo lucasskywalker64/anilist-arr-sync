@@ -269,7 +269,7 @@ For SignPath Foundation-sponsored releases: Free code signing provided by
 
 Direct downloads and Windows installer installations use the built-in updater.
 Stable is the default: `UpdateBranch=main`. Select `UpdateBranch=develop` to opt
-into nightlies. Automatic updating is a separate setting and defaults to false.
+into pre-releases. Automatic updating is a separate setting and defaults to false.
 Source builds require the trusted public-key build input to verify updates;
 missing verification configuration blocks built-in updates.
 

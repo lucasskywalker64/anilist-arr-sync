@@ -153,7 +153,7 @@ func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error
 			return nil, errors.New("release is outside selected channel")
 		}
 	case "develop":
-		b, err := fetch(ctx, e.Client, e.APIBase+"/releases?per_page=100", 2<<20)
+		b, err := fetch(ctx, e.Client, e.APIBase+"/releases?per_page=100", 16<<20)
 		if err != nil {
 			return nil, err
 		}

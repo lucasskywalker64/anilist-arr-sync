@@ -74,7 +74,9 @@ class ReleaseAutomation(unittest.TestCase):
                 result = run_case({'TAG': valid_tag})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f'version={valid_tag}\n', output.read_text(encoding='utf-8'))
-                self.assertIn('RELEASE_MODE=prerelease\n', environment.read_text(encoding='utf-8'))
+                env_text = environment.read_text(encoding='utf-8')
+                self.assertIn('RELEASE_MODE=prerelease\n', env_text)
+                self.assertIn(f'GORELEASER_CURRENT_TAG={valid_tag}\n', env_text)
 
         for bad_tag in ['v1.1.0', 'v1.1.0-rc.0', 'v1.1.0-rc.01', 'v1.1.0-RC.1', 'v1.1.0-beta.1', 'v1.1.0-nightly.20261116.1']:
             with self.subTest(bad_tag=bad_tag):
@@ -218,7 +220,7 @@ class ReleaseAutomation(unittest.TestCase):
         calls = []
 
         def runner(args, **kwargs):
-            calls.append(args)
+            calls.append((args, kwargs))
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'name': 'v1.1.0-rc.1', 'body': generated}))
 
         with tempfile.TemporaryDirectory() as temp:
@@ -228,12 +230,15 @@ class ReleaseAutomation(unittest.TestCase):
                 module.write_prerelease_notes(output_path=output, command=runner)
             rendered = output.read_text(encoding='utf-8')
 
-        self.assertEqual(calls, [[
-            'gh', 'api', '--method', 'POST',
-            f'repos/{module.REPOSITORY}/releases/generate-notes',
-            '-f', 'tag_name=v1.1.0-rc.1',
-            '-f', f'target_commitish={commit}',
-        ]])
+        self.assertEqual(calls, [(
+            [
+                'gh', 'api', '--method', 'POST',
+                f'repos/{module.REPOSITORY}/releases/generate-notes',
+                '-f', 'tag_name=v1.1.0-rc.1',
+                '-f', f'target_commitish={commit}',
+            ],
+            {'stdout': subprocess.PIPE},
+        )])
         self.assertTrue(rendered.startswith("## What's Changed\n* fix: example by @user in #10\n\n---\n\n"))
         self.assertIn('Windows artifacts omit Authenticode signatures for this release.', rendered)
         self.assertIn(f'/archive/{commit}.tar.gz', rendered)
@@ -256,6 +261,33 @@ class ReleaseAutomation(unittest.TestCase):
 
         with self.assertRaises(subprocess.CalledProcessError):
             module.generate_prerelease_notes('v1.1.0-rc.1', commit, command=failing_runner)
+
+    def test_channel_tag_guard_blocks_moving_channel_tag_to_older_releases(self):
+        module = self.module()
+        ls_remote = textwrap.dedent("""\
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v1.0.1
+            bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/v1.1.0-rc.1
+            cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.1.0-rc.9
+            dddddddddddddddddddddddddddddddddddddddd\trefs/tags/v1.1.0-rc.10
+            eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\trefs/tags/v9.9.9-beta.1
+        """)
+        tags = module.parse_ls_remote_tags(ls_remote)
+        self.assertTrue(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.10', tags))
+        self.assertFalse(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.9', tags))
+        self.assertFalse(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.1', tags))
+        # Stable v1.1.0 supersedes v1.1.0-rc.10 on develop.
+        self.assertFalse(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.10', [*tags, 'v1.1.0']))
+        # Production ignores prereleases when deciding :latest.
+        self.assertTrue(module.is_latest_channel_version('production', 'v1.0.1', tags))
+        self.assertFalse(module.is_latest_channel_version('production', 'v1.0.1', [*tags, 'v1.1.0']))
+        self.assertTrue(module.is_latest_channel_version('production', 'v1.1.0', [*tags, 'v1.1.0', 'v1.2.0-rc.1']))
+
+        with self.assertRaises(ValueError):
+            module.is_latest_channel_version('prerelease', 'v1.1.0', tags)
+        with self.assertRaises(ValueError):
+            module.is_latest_channel_version('production', 'v1.1.0-rc.1', tags)
+        with self.assertRaises(ValueError):
+            module.is_latest_channel_version('nightly', 'v1.1.0-rc.1', tags)
 
 
 if __name__ == '__main__':

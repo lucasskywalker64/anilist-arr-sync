@@ -7,14 +7,13 @@ permissions:
 concurrency:
   group: prerelease
   cancel-in-progress: false
+  queue: max
 jobs:
-  release:
+  build:
     # ARM Windows executes arm64 natively and amd64 through Windows emulation.
     # Both installer lifecycles must pass inside post-build hooks, before hashes.
     runs-on: windows-11-arm
     timeout-minutes: 60
-    permissions:
-      contents: write
     outputs:
       version: ${{ steps.identity.outputs.version }}
       commit: ${{ steps.identity.outputs.commit }}
@@ -66,7 +65,7 @@ jobs:
           foreach ($name in $required) {
             if (![Environment]::GetEnvironmentVariable($name)) { throw "Missing $name" }
           }
-          foreach ($line in @('RELEASE_MODE=prerelease', "RELEASE_VERSION=$env:TAG", "RELEASE_COMMIT=$commit")) {
+          foreach ($line in @('RELEASE_MODE=prerelease', "RELEASE_VERSION=$env:TAG", "RELEASE_COMMIT=$commit", "GORELEASER_CURRENT_TAG=$env:TAG")) {
             $line | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           }
           foreach ($line in @(
@@ -78,22 +77,13 @@ jobs:
             $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
       - uses: ./.github/actions/release-tools
-      - name: Write pre-release notes
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python packaging/release.py prerelease-notes
-          if ($LASTEXITCODE -ne 0) { throw 'Pre-release notes generation failed' }
-      - name: Build once, test installers, hash, and publish
+      - name: Build once, test installers, hash, and export final artifacts
         shell: pwsh
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_TOKEN: ${{ github.token }}
         run: |
-          goreleaser release --config .goreleaser.yaml --clean --fail-fast --parallelism=1 --timeout=30m --skip=docker --release-notes .release/notes.md
+          goreleaser release --config .goreleaser.yaml --clean --fail-fast --parallelism=1 --timeout=30m --skip=publish,docker
           if ($LASTEXITCODE -ne 0) { throw 'Pre-release packaging failed' }
           go run ./cmd/release export dist
           if ($LASTEXITCODE -ne 0) { throw 'Final-byte verification failed' }
@@ -104,17 +94,51 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   containers:
-    needs: release
-    if: needs.release.outputs.publish_ghcr == 'true' || needs.release.outputs.publish_dockerhub == 'true'
+    needs: build
+    if: needs.build.outputs.publish_ghcr == 'true' || needs.build.outputs.publish_dockerhub == 'true'
     uses: ./.github/workflows/release-containers.yml
     permissions:
       contents: read
       packages: write
     with:
       mode: prerelease
-      version: ${{ needs.release.outputs.version }}
-      commit: ${{ needs.release.outputs.commit }}
+      version: ${{ needs.build.outputs.version }}
+      commit: ${{ needs.build.outputs.commit }}
       artifact: prerelease-final
-      publish_ghcr: ${{ needs.release.outputs.publish_ghcr == 'true' }}
-      publish_dockerhub: ${{ needs.release.outputs.publish_dockerhub == 'true' }}
+      publish_ghcr: ${{ needs.build.outputs.publish_ghcr == 'true' }}
+      publish_dockerhub: ${{ needs.build.outputs.publish_dockerhub == 'true' }}
     secrets: inherit
+  publish:
+    needs: [build, containers]
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (needs.containers.result == 'success' || needs.containers.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_MODE: prerelease
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+      MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          name: prerelease-final
+          path: .release/final
+      - name: Verify final artifacts, generate notes, and publish immutable pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./cmd/release verify .release/final
+          python3 packaging/release.py prerelease-notes
+          gh release create "$RELEASE_VERSION" --prerelease --latest=false --verify-tag --title "$RELEASE_VERSION" --notes-file .release/notes.md .release/final/*

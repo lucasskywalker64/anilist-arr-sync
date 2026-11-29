@@ -5,9 +5,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 REPOSITORY = 'lucasskywalker64/anilist-arr-sync'
+STABLE_TAG = re.compile(r'^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')
+PRERELEASE_TAG = re.compile(r'^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.([1-9][0-9]*)$')
 
 
 def run(args, **kwargs):
@@ -87,7 +90,7 @@ def generate_prerelease_notes(version, commit, command=run):
             '-f', f'tag_name={version}',
             '-f', f'target_commitish={commit}',
         ],
-        capture_output=True,
+        stdout=subprocess.PIPE,
     )
     body = json.loads(result.stdout).get('body', '').strip()
     if not body:
@@ -105,14 +108,56 @@ def write_prerelease_notes(output_path=Path('.release/notes.md'), command=run):
     output_path.write_text(notes, encoding='utf-8')
 
 
+def parse_release_version(tag):
+    stable = STABLE_TAG.fullmatch(tag)
+    if stable:
+        return (int(stable.group(1)), int(stable.group(2)), int(stable.group(3)), 1, 0)
+    prerelease = PRERELEASE_TAG.fullmatch(tag)
+    if prerelease:
+        return (int(prerelease.group(1)), int(prerelease.group(2)), int(prerelease.group(3)), 0, int(prerelease.group(4)))
+    return None
+
+
+def parse_ls_remote_tags(text):
+    tags = []
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        ref = parts[-1]
+        if ref.startswith('refs/tags/'):
+            ref = ref.removeprefix('refs/tags/')
+        tags.append(ref)
+    return tags
+
+
+def is_latest_channel_version(mode, version, tags):
+    current = parse_release_version(version)
+    if mode == 'production':
+        if current is None or current[3] != 1:
+            raise ValueError(f'Invalid production version: {version}')
+        candidates = [parsed for tag in tags if (parsed := parse_release_version(tag)) is not None and parsed[3] == 1]
+    elif mode == 'prerelease':
+        if current is None or current[3] != 0:
+            raise ValueError(f'Invalid prerelease version: {version}')
+        candidates = [parsed for tag in tags if (parsed := parse_release_version(tag)) is not None]
+    else:
+        raise ValueError(f'Unsupported release mode: {mode}')
+    return all(parsed <= current for parsed in candidates)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('operation', choices=['release-notes', 'prerelease-notes'])
+    parser.add_argument('operation', choices=['release-notes', 'prerelease-notes', 'check-channel-tag'])
     args = parser.parse_args()
     if args.operation == 'release-notes':
         write_release_notes()
-    else:
+    elif args.operation == 'prerelease-notes':
         write_prerelease_notes()
+    else:
+        tags = parse_ls_remote_tags(sys.stdin.read())
+        latest = is_latest_channel_version(os.environ['RELEASE_MODE'], os.environ['RELEASE_VERSION'], tags)
+        print('true' if latest else 'false')
 
 
 if __name__ == '__main__':

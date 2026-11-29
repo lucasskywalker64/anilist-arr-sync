@@ -404,6 +404,25 @@ func TestChannelIsolationAndPrereleaseDiscovery(t *testing.T) {
 		t.Fatal("accepted non-prerelease with develop channel manifest")
 	}
 
+	// Large /releases?per_page=100 payloads exceeding 2 MiB still succeed on develop.
+	fLarge := newFixture(t, rc2, "linux", "amd64", []byte("large"))
+	padding := strings.Repeat("x", 32*1024)
+	fLarge.releases = make([]release, 0, 80)
+	for i := 1; i <= 79; i++ {
+		fLarge.releases = append(fLarge.releases, release{
+			Tag:        fmt.Sprintf("v1.0.0-rc.%d", i),
+			Prerelease: true,
+			Body:       padding,
+			Assets:     fLarge.release.Assets,
+		})
+	}
+	fLarge.releases = append(fLarge.releases, fLarge.release)
+	eLarge := fixtureEngine(t, fLarge, "linux", "amd64")
+	status, err = eLarge.Status(context.Background())
+	if err != nil || !status.CanUpdate || status.LatestVersion != rc2.Version {
+		t.Fatalf("large develop releases payload failed: status=%+v err=%v", status, err)
+	}
+
 	// Main channel remains isolated to /releases/latest and rejects prereleases and rc tags.
 	cfg := e.Config()
 	cfg.UpdateBranch = "main"
