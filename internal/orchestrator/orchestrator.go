@@ -181,6 +181,10 @@ func (o *Orchestrator) acquireSync(ctx context.Context, trigger TriggerType) err
 		o.workMu.Lock()
 		switch o.workOwner {
 		case workNone:
+			if err := ctx.Err(); err != nil {
+				o.workMu.Unlock()
+				return err
+			}
 			o.claimWorkLocked(workSync)
 			o.workMu.Unlock()
 			return nil

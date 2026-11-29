@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
@@ -16,6 +19,10 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 )
+
+type concurrencyTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f concurrencyTransportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSyncRejectsConcurrentTriggers(t *testing.T) {
 	for _, active := range []orchestrator.TriggerType{
@@ -193,7 +200,13 @@ func TestMaintainReviewPreparationsSkipsLockAndWriteWhenIdle(t *testing.T) {
 				return nil
 			})
 		}()
-		<-held
+		select {
+		case <-held:
+		case err := <-done:
+			t.Fatalf("%s: writer hold failed before acquiring lock: %v", label, err)
+		case <-ctx.Done():
+			t.Fatalf("%s: timed out waiting for writer hold: %v", label, ctx.Err())
+		}
 		defer func() {
 			close(release)
 			if err := <-done; err != nil {
@@ -250,104 +263,148 @@ func TestMaintainReviewPreparationsSkipsLockAndWriteWhenIdle(t *testing.T) {
 }
 
 func TestScheduledSyncWaitsForMaintenanceAndHonorsCancellation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	db := setupTestDB(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		db := setupTestDB(t)
 
-	maintEntered, releaseMaint := make(chan struct{}), make(chan struct{})
-	var releaseMaintOnce sync.Once
-	stopMaint := func() { releaseMaintOnce.Do(func() { close(releaseMaint) }) }
-	defer stopMaint()
+		maintEntered, releaseMaint := make(chan struct{}), make(chan struct{})
+		var enterMaintOnce, releaseMaintOnce sync.Once
+		stopMaint := func() { releaseMaintOnce.Do(func() { close(releaseMaint) }) }
+		defer stopMaint()
 
-	sonarrRemote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v3/series/10" {
-			close(maintEntered)
-			select {
-			case <-releaseMaint:
-				http.NotFound(w, r)
-			case <-r.Context().Done():
+		sonarrClient, err := servarr.NewSonarrClient("http://sonarr.example", "key", servarr.WithHTTPClient(&http.Client{
+			Transport: concurrencyTransportFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/v3/series/10" {
+					enterMaintOnce.Do(func() { close(maintEntered) })
+					select {
+					case <-releaseMaint:
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{}`)),
+						}, nil
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`[]`)),
+				}, nil
+			}),
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		anilistClient := anilist.NewClient("", anilist.WithHTTPClient(&http.Client{
+			Transport: concurrencyTransportFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"data":{"MediaListCollection":{"lists":[],"hasNextChunk":false}}}`)),
+				}, nil
+			}),
+		}))
+
+		if err := db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO review_queue(id,anilist_id,media_type,title_romaji,candidates_json,reason,status) VALUES(1,100,'SERIES','Cancelled Anime','[]','UNMAPPED','PENDING')`); err != nil {
+				return err
 			}
-			return
-		}
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	t.Cleanup(sonarrRemote.Close)
-
-	anilistRemote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"lists":[],"hasNextChunk":false}}}`))
-	}))
-	t.Cleanup(anilistRemote.Close)
-
-	sonarrClient, err := servarr.NewSonarrClient(sonarrRemote.URL, "key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_queue(id,anilist_id,media_type,title_romaji,candidates_json,reason,status) VALUES(1,100,'SERIES','Cancelled Anime','[]','UNMAPPED','PENDING')`); err != nil {
+			_, err := tx.ExecContext(ctx, `INSERT INTO review_preparations(review_id,endpoint,tvdb_id,series_id,token,created,cancelled,confirmed) VALUES(1,?,123,10,'tok',1,1,0)`, sonarrClient.BaseURL())
 			return err
+		}); err != nil {
+			t.Fatal(err)
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO review_preparations(review_id,endpoint,tvdb_id,series_id,token,created,cancelled,confirmed) VALUES(1,?,123,10,'tok',1,1,0)`, sonarrClient.BaseURL())
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
 
-	cfg := config.NewDefault()
-	cfg.AniListUsername = "testuser"
-	cfg.SonarrURL, cfg.SonarrAPIKey = sonarrRemote.URL, "key"
-	o := orchestrator.New(db, cfg, anilist.NewClient(anilistRemote.URL), sonarrClient, nil)
+		cfg := config.NewDefault()
+		cfg.AniListUsername = "testuser"
+		cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr.example", "key"
+		o := orchestrator.New(db, cfg, anilistClient, sonarrClient, nil)
 
-	maintDone := make(chan error, 1)
-	go func() { maintDone <- o.MaintainReviewPreparations(ctx) }()
-	select {
-	case <-maintEntered:
-	case err := <-maintDone:
-		t.Fatalf("maintenance ended before reaching Sonarr: %v", err)
-	case <-ctx.Done():
-		t.Fatal("maintenance never reached Sonarr")
-	}
+		maintDone := make(chan error, 1)
+		go func() { maintDone <- o.MaintainReviewPreparations(ctx) }()
+		select {
+		case <-maintEntered:
+		case err := <-maintDone:
+			t.Fatalf("maintenance ended before reaching Sonarr: %v", err)
+		case <-ctx.Done():
+			t.Fatal("maintenance never reached Sonarr")
+		}
 
-	// Cancelled scheduled sync stops waiting immediately with context.Canceled.
-	cancelled, stopCancelled := context.WithCancel(ctx)
-	stopCancelled()
-	if _, err := o.StartSync(cancelled, orchestrator.TriggerScheduled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled scheduled sync during maintenance: expected context.Canceled, got %v", err)
-	}
+		// Pre-cancelled scheduled sync returns context.Canceled immediately without blocking.
+		cancelled, stopCancelled := context.WithCancel(ctx)
+		stopCancelled()
+		if _, err := o.StartSync(cancelled, orchestrator.TriggerScheduled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-cancelled scheduled sync during maintenance: expected context.Canceled, got %v", err)
+		}
 
-	// Manual web sync does not block waiting on maintenance.
-	if _, err := o.StartSync(ctx, orchestrator.TriggerManualWeb); !errors.Is(err, orchestrator.ErrSyncInProgress) {
-		t.Fatalf("manual web sync during maintenance: expected ErrSyncInProgress, got %v", err)
-	}
+		// Live scheduled sync blocked in acquireSync unblocks with context.Canceled when cancelled mid-wait.
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		defer cancelWait()
+		waitErr := make(chan error, 1)
+		go func() {
+			_, err := o.StartSync(waitCtx, orchestrator.TriggerScheduled)
+			waitErr <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waiting scheduled sync returned before cancellation: %v", err)
+		default:
+		}
+		cancelWait()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled live scheduled sync during maintenance: expected context.Canceled, got %v", err)
+			}
+		default:
+			t.Fatal("waiting scheduled sync did not unblock after cancellation")
+		}
 
-	// Live scheduled sync waits for maintenance to finish, then runs and completes.
-	type startOutcome struct {
-		res <-chan orchestrator.SyncResult
-		err error
-	}
-	started := make(chan startOutcome, 1)
-	go func() {
-		res, err := o.StartSync(ctx, orchestrator.TriggerScheduled)
-		started <- startOutcome{res: res, err: err}
-	}()
+		// Manual web sync does not block waiting on maintenance.
+		if _, err := o.StartSync(ctx, orchestrator.TriggerManualWeb); !errors.Is(err, orchestrator.ErrSyncInProgress) {
+			t.Fatalf("manual web sync during maintenance: expected ErrSyncInProgress, got %v", err)
+		}
 
-	// Give StartSync a moment to enter the wait; it must not fail early with ErrSyncInProgress.
-	select {
-	case out := <-started:
-		t.Fatalf("scheduled sync returned before maintenance finished: err=%v", out.err)
-	case <-time.After(50 * time.Millisecond):
-	}
+		// Live scheduled sync waits until maintenance finishes, then runs and completes.
+		type startOutcome struct {
+			res <-chan orchestrator.SyncResult
+			err error
+		}
+		started := make(chan startOutcome, 1)
+		go func() {
+			res, err := o.StartSync(ctx, orchestrator.TriggerScheduled)
+			started <- startOutcome{res: res, err: err}
+		}()
+		synctest.Wait()
+		select {
+		case out := <-started:
+			t.Fatalf("scheduled sync returned before maintenance finished: err=%v", out.err)
+		default:
+		}
 
-	stopMaint()
-	if err := <-maintDone; err != nil {
-		t.Fatalf("maintenance failed: %v", err)
-	}
+		stopMaint()
+		if err := <-maintDone; err != nil {
+			t.Fatalf("maintenance failed: %v", err)
+		}
 
-	out := <-started
-	if out.err != nil {
-		t.Fatalf("scheduled sync failed after maintenance released: %v", out.err)
-	}
-	res := <-out.res
-	if res.Err != nil || res.Report == nil || res.Report.Status != orchestrator.SyncStatusSuccess {
-		t.Fatalf("scheduled sync result: report=%+v err=%v", res.Report, res.Err)
-	}
+		out := <-started
+		if out.err != nil {
+			t.Fatalf("scheduled sync failed after maintenance released: %v", out.err)
+		}
+		res := <-out.res
+		if res.Err != nil || res.Report == nil || res.Report.Status != orchestrator.SyncStatusSuccess {
+			t.Fatalf("scheduled sync result: report=%+v err=%v", res.Report, res.Err)
+		}
+
+		// A pre-cancelled scheduled sync when idle must not claim work or start a doomed run.
+		if _, err := o.StartSync(cancelled, orchestrator.TriggerScheduled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-cancelled scheduled sync when idle: expected context.Canceled, got %v", err)
+		}
+	})
 }
