@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -138,8 +139,10 @@ func TestUpdatesRequireRestart(t *testing.T) {
 	if rec := request("POST", "/api/v1/update/apply", ""); rec.Code != 409 || !strings.Contains(rec.Body.String(), "restart") {
 		t.Fatalf("manual update: %d %s", rec.Code, rec.Body.String())
 	}
-	if err := s.AutomaticUpdate(context.Background()); err == nil || !strings.Contains(err.Error(), "restart") {
-		t.Fatalf("automatic update: %v", err)
+	if !config.DetectContainerEnv(os.Environ()) {
+		if err := s.AutomaticUpdate(context.Background()); err == nil || !strings.Contains(err.Error(), "restart") {
+			t.Fatalf("automatic update: %v", err)
+		}
 	}
 	var status updater.Status
 	rec := request("GET", "/api/v1/update/status", "")
@@ -276,6 +279,12 @@ func TestConfigAPIEnforcesUpdateMechanismAndAutomaticUpdates(t *testing.T) {
 	})
 
 	t.Run("direct install rejects updateMechanism mutation and allows toggling automatic updates", func(t *testing.T) {
+		for _, key := range []string{"IN_DOCKER", "CONTAINER", "container"} {
+			t.Setenv(key, "")
+		}
+		if config.DetectContainerEnv(nil) {
+			t.Skip("host has container marker files")
+		}
 		cfg := config.NewDefault()
 		cfg.APIKey = "fixture-api-key"
 		s := NewServer(cfg, "", nil, nil, nil)

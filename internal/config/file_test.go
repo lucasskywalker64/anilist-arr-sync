@@ -296,6 +296,9 @@ func TestLoad_ContainerDetectionDefaultsAndOverrides(t *testing.T) {
 	})
 
 	t.Run("direct install preserves BuiltIn and UpdateAutomatically", func(t *testing.T) {
+		if config.DetectContainerEnv(nil) {
+			t.Skip("host has container marker files")
+		}
 		configPath := filepath.Join(t.TempDir(), "config.xml")
 		initialXML := []byte(`<Config>
   <UpdateMechanism>BuiltIn</UpdateMechanism>
