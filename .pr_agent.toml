@@ -1,15 +1,17 @@
 [config]
-model = "vertex_ai/gemini-4-argon"
+model = "vertex_ai/gemini-4-neon"
 ai_timeout = 900
-reasoning_effort = "medium"
-additional_reasoning_effort_models = ["vertex_ai/gemini-4-argon", "gemini-4-argon"]
-no_temperature_models = ["vertex_ai/gemini-4-argon", "gemini-4-argon"]
+reasoning_effort = "high"
+additional_reasoning_effort_models = ["vertex_ai/gemini-4-neon", "gemini-4-neon"]
+no_temperature_models = ["vertex_ai/gemini-4-neon", "gemini-4-neon"]
 max_model_tokens = 256000
+custom_model_max_tokens = 256000
+max_output_tokens = 65536
 verbosity_level = 2
 output_run_details = true
 
-patch_extra_lines_before = 20
-patch_extra_lines_after = 15
+patch_extra_lines_before = 10
+patch_extra_lines_after = 10
 max_extra_lines_before_dynamic_context = 60
 
 [ignore]
@@ -117,7 +119,7 @@ num_code_suggestions_per_chunk = 4
 focus_only_on_problems = false
 
 # --- Quality & Noise Filtering ---
-suggestions_score_threshold = 7
+suggestions_score_threshold = 4
 
 # --- GitHub Integration & Thread Cleanliness ---
 committable_code_suggestions = true
@@ -125,17 +127,18 @@ persistent_comment = true
 
 # --- Review & Go Guidelines ---
 extra_instructions = """
-Review all changed files in the PR (including Go, frontend/TypeScript, scripts, installers, Dockerfiles, and CI workflows). Provide concrete, minimal, and committable code fixes for bugs, security risks, workflow/packaging errors, concurrency flaws, and regressions.
+Review all changed files in the PR (including Go, frontend/TypeScript, scripts, installers, Dockerfiles, and CI workflows). Provide concrete, minimal, and committable code fixes for bugs, edge-case flaws, security risks, workflow/packaging errors, concurrency and cancellation races, regressions, and test-reliability or assertion gaps.
 
 ## Operating Principles
-1. Actionable & Minimal: Provide exact code replacements for real defects. Avoid large aesthetic rewrites; change only the lines needed to fix the defect.
+1. Actionable & Minimal: Provide exact code replacements for concrete bugs, edge cases, and test flaws. Avoid large aesthetic rewrites; change only the lines needed to fix the issue.
 2. Zero Style Nitpicking: Do not generate suggestions for formatting, comment punctuation, or variable renames unless they resolve shadowing (`err := ...`) or severe ambiguity.
 3. Language & Workflow Correctness: Ensure replacement code is syntactically valid and preserves existing error handling conventions. For Go changes, also apply the Technical Audit Checklist below.
 
 ## Technical Audit Checklist
 ### 1. Concurrency & Goroutine Safety
 - Goroutine Leaks: Ensure all goroutines have a guaranteed exit path via `context.Context`, closed channels, or bounded termination conditions.
-- Race Conditions: Check for shared mutable state accessed without synchronization (`sync.Mutex`, `sync.RWMutex`, atomic operations). Watch for pointer sharing across goroutines.
+- Race Conditions: Check for shared mutable state accessed without synchronization (`sync.Mutex`, `sync.RWMutex`, atomic operations). Watch for pointer sharing across goroutines and check-then-act (TOCTOU) gaps where state can change before acquiring a lock.
+- Select & Cancellation Races: When a `select` waits on both a readiness/completion channel and `ctx.Done()`, check `ctx.Err()` before claiming work or proceeding after waking, since Go picks randomly when both cases are ready.
 - Channels: Ensure channels have appropriate buffer sizes; avoid unbuffered channel deadlocks; ensure channel closure is owned by the sender, not the receiver.
 - WaitGroups: Ensure `wg.Add()` is called before launching a goroutine, not inside it.
 - sync.Pool / sync.Map: Verify instances are not copied by value after first use.
@@ -167,4 +170,6 @@ Review all changed files in the PR (including Go, frontend/TypeScript, scripts, 
 
 ### 6. Testing & Concurrency in Tests
 - Test Goroutines: Do not call `t.Fatal` or `t.Fatalf` inside goroutines, background workers, or HTTP test handlers (`httptest.Server`, `http.HandlerFunc`). Calling `FailNow` only stops the running goroutine via `runtime.Goexit`, leaving the test hanging or failing with broken connection errors. Call `t.Error`/`t.Errorf` and return instead.
+- Synchronization & Timing: Flag `time.Sleep` barriers or missing synchronization signals that let a test pass without proving a concurrent contender actually entered the blocking or waiting path.
+- Failure & Cancellation Paths: Flag test helpers that block on a setup signal without also selecting on the worker's error/done channel or `ctx.Done()` (risking hangs on setup failure), and tests that cancel a context before the blocking wait starts instead of cancelling a live waiter.
 """
