@@ -12,6 +12,7 @@ import (
 // If the configuration file does not exist, Load creates it with default values
 // and permissions locked to POSIX 0600 on Unix systems.
 func Load(path string, environ []string) (*Config, error) {
+	detectedContainer := DetectContainerEnv(environ)
 	prepare := func(cfg *Config) (*Config, error) {
 		if err := cfg.ApplyEnv(environ); err != nil {
 			return nil, err
@@ -19,15 +20,20 @@ func Load(path string, environ []string) (*Config, error) {
 		if err := cfg.Validate(); err != nil {
 			return nil, err
 		}
+		cfg.applyUpdatePolicy(detectedContainer)
 		return cfg, nil
 	}
 
 	_, err := os.Stat(path)
 	if os.IsNotExist(err) {
-		if err := Save(path, NewDefault()); err != nil {
+		defaults := NewDefault()
+		if detectedContainer {
+			defaults.UpdateMechanism = UpdateMechanismDocker
+		}
+		if err := Save(path, defaults); err != nil {
 			return nil, err
 		}
-		return prepare(NewDefault())
+		return prepare(defaults.Clone())
 	} else if err != nil {
 		return nil, fmt.Errorf("failed to inspect config file %s: %w", path, err)
 	}

@@ -82,10 +82,7 @@ func New(cfg config.Config, orch *orchestrator.Orchestrator, backups *backup.Eng
 			},
 		}
 	}
-	s.tasks[2] = task{name: "update check", run: checkUpdates}
-	if cfg.UpdateAutomatically {
-		s.tasks[2].interval = 24 * time.Hour
-	}
+	s.tasks[2] = task{name: "update check", interval: updateInterval(cfg), run: checkUpdates}
 	return s
 }
 
@@ -94,6 +91,13 @@ func syncInterval(cfg config.Config) time.Duration {
 		return 0
 	}
 	return time.Duration(cfg.SyncIntervalHours) * time.Hour
+}
+
+func updateInterval(cfg config.Config) time.Duration {
+	if !cfg.EffectiveUpdateConfig().UpdateAutomatically {
+		return 0
+	}
+	return 24 * time.Hour
 }
 
 // SetSyncPreparation installs the sync prerequisite before scheduling starts.
@@ -109,9 +113,7 @@ func (s *Scheduler) UpdateConfig(cfg config.Config) {
 	intervals := [3]time.Duration{
 		syncInterval(cfg),
 		time.Duration(cfg.BackupInterval) * 24 * time.Hour,
-	}
-	if cfg.UpdateAutomatically {
-		intervals[2] = 24 * time.Hour
+		updateInterval(cfg),
 	}
 	for i, interval := range intervals {
 		t := &s.tasks[i]
