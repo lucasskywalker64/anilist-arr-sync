@@ -27,11 +27,11 @@ To help reproduce and assess a report, include:
 | Release channel | Security fixes |
 | --- | --- |
 | Latest stable release (`main`) | Supported |
-| Nightly builds (`develop`) | Reports welcome |
+| Pre-releases (`develop`) | Reports welcome |
 | Older stable releases | No promised backports |
 
 Security fixes target the latest stable release. Reports affecting current
-nightly builds on `develop` are welcome so issues can be fixed before the next
+pre-releases on `develop` are welcome so issues can be fixed before the next
 stable release.
 
 ## Deployment assumptions and trust boundaries

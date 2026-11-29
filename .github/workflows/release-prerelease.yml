@@ -1,0 +1,120 @@
+name: Pre-release
+on:
+  push:
+    tags: ['v*.*.*-rc.*']
+permissions:
+  contents: read
+concurrency:
+  group: prerelease
+  cancel-in-progress: false
+jobs:
+  release:
+    # ARM Windows executes arm64 natively and amd64 through Windows emulation.
+    # Both installer lifecycles must pass inside post-build hooks, before hashes.
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      commit: ${{ steps.identity.outputs.commit }}
+      publish_ghcr: ${{ steps.identity.outputs.publish_ghcr }}
+      publish_dockerhub: ${{ steps.identity.outputs.publish_dockerhub }}
+    env:
+      MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+      RELEASE_PUBLISH_GHCR: ${{ vars.RELEASE_PUBLISH_GHCR }}
+      RELEASE_PUBLISH_DOCKERHUB: ${{ vars.RELEASE_PUBLISH_DOCKERHUB }}
+      RELEASE_INSTALL_TEST: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate pre-release identity, feature flags, and credentials
+        id: identity
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          PUBLIC_SOURCE: ${{ !github.event.repository.private }}
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PUBLIC_SOURCE -ne 'true') { throw 'Release source must remain publicly accessible' }
+          if ($env:TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$') {
+            throw 'Pre-release requires a semantic version release candidate tag (vMAJOR.MINOR.PATCH-rc.N)'
+          }
+          git merge-base --is-ancestor HEAD origin/develop
+          if ($LASTEXITCODE -ne 0) { throw 'Pre-release commit must belong to develop' }
+          $commit = (git rev-parse HEAD).Trim()
+          foreach ($flag in @(
+            'RELEASE_PUBLISH_GHCR',
+            'RELEASE_PUBLISH_DOCKERHUB'
+          )) {
+            $value = [Environment]::GetEnvironmentVariable($flag)
+            if ($value -cne 'true' -and $value -cne 'false') {
+              throw "$flag must be explicitly set to 'true' or 'false'"
+            }
+          }
+          $required = [System.Collections.Generic.List[string]]@('MINISIGN_PUBLIC_KEY', 'MINISIGN_PRIVATE_KEY', 'MINISIGN_PASSWORD')
+          if ($env:RELEASE_PUBLISH_DOCKERHUB -ceq 'true') {
+            $required.AddRange([string[]]@('DOCKERHUB_USERNAME', 'DOCKERHUB_TOKEN'))
+          }
+          foreach ($name in $required) {
+            if (![Environment]::GetEnvironmentVariable($name)) { throw "Missing $name" }
+          }
+          foreach ($line in @('RELEASE_MODE=prerelease', "RELEASE_VERSION=$env:TAG", "RELEASE_COMMIT=$commit")) {
+            $line | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          foreach ($line in @(
+            "version=$env:TAG",
+            "commit=$commit",
+            "publish_ghcr=$env:RELEASE_PUBLISH_GHCR",
+            "publish_dockerhub=$env:RELEASE_PUBLISH_DOCKERHUB"
+          )) {
+            $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+      - uses: ./.github/actions/release-tools
+      - name: Write pre-release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python packaging/release.py prerelease-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Pre-release notes generation failed' }
+      - name: Build once, test installers, hash, and publish
+        shell: pwsh
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          goreleaser release --config .goreleaser.yaml --clean --fail-fast --parallelism=1 --timeout=30m --skip=docker --release-notes .release/notes.md
+          if ($LASTEXITCODE -ne 0) { throw 'Pre-release packaging failed' }
+          go run ./cmd/release export dist
+          if ($LASTEXITCODE -ne 0) { throw 'Final-byte verification failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prerelease-final
+          path: .release/final/*
+          if-no-files-found: error
+          retention-days: 3
+  containers:
+    needs: release
+    if: needs.release.outputs.publish_ghcr == 'true' || needs.release.outputs.publish_dockerhub == 'true'
+    uses: ./.github/workflows/release-containers.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      mode: prerelease
+      version: ${{ needs.release.outputs.version }}
+      commit: ${{ needs.release.outputs.commit }}
+      artifact: prerelease-final
+      publish_ghcr: ${{ needs.release.outputs.publish_ghcr == 'true' }}
+      publish_dockerhub: ${{ needs.release.outputs.publish_dockerhub == 'true' }}
+    secrets: inherit

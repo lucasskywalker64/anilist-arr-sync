@@ -169,8 +169,8 @@ volumes:
 
 The image runs as uid 65532. Named volumes retain configuration, database, and
 backups; bind mounts must allow that uid to write to `/config`. Replace the
-container image to update. Use `:develop` to select nightly builds, or a version
-tag to pin a stable release. Stop and remove the container to uninstall it;
+container image to update. Use `:develop` to track pre-releases, or a version
+tag to pin a specific release. Stop and remove the container to uninstall it;
 remove its persistent volume separately only when you intend to delete its data.
 
 For a portable installation, stop the application and delete its executable to
@@ -257,7 +257,7 @@ configured outside that directory.
 | Channel | Identity and signing                                                                                       |
 | ------- | ---------------------------------------------------------------------------------------------------------- |
 | Stable  | Semantic version from `main`; Windows Authenticode signatures apply when enabled for the release (see release notes). |
-| Nightly | Distinct version and exact `develop` commit; Windows executables omit Authenticode signing.              |
+| Pre-release | Semantic version `-rc.N` tag from `develop`; Windows executables omit Authenticode signing. |
 
 Both channels require final SHA256 checksums and a Minisign signature of
 `checksums.txt`. The [code signing policy](CODE_SIGNING.md) defines verification

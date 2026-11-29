@@ -71,26 +71,21 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           set -euo pipefail
-          tags=()
-          if [ "$RELEASE_MODE" = nightly ]; then
-            if [ "$PUBLISH_GHCR" = true ]; then
-              tags+=(--tag ghcr.io/lucasskywalker64/anilist-arr-sync:develop)
-            fi
-            if [ "$PUBLISH_DOCKERHUB" = true ]; then
-              test -n "$DOCKERHUB_USERNAME" || { echo 'DOCKERHUB_USERNAME is required' >&2; exit 1; }
-              tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:develop")
-            fi
+          if [ "$RELEASE_MODE" = prerelease ]; then
+            channel_tag=develop
           elif [ "$RELEASE_MODE" = production ]; then
-            if [ "$PUBLISH_GHCR" = true ]; then
-              tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$RELEASE_VERSION" --tag ghcr.io/lucasskywalker64/anilist-arr-sync:latest)
-            fi
-            if [ "$PUBLISH_DOCKERHUB" = true ]; then
-              test -n "$DOCKERHUB_USERNAME" || { echo 'DOCKERHUB_USERNAME is required' >&2; exit 1; }
-              tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$RELEASE_VERSION" --tag "$DOCKERHUB_USERNAME/anilist-arr-sync:latest")
-            fi
+            channel_tag=latest
           else
-            echo 'Container publication requires production or nightly mode' >&2
+            echo 'Container publication requires production or prerelease mode' >&2
             exit 1
+          fi
+          tags=()
+          if [ "$PUBLISH_GHCR" = true ]; then
+            tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$RELEASE_VERSION" --tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$channel_tag")
+          fi
+          if [ "$PUBLISH_DOCKERHUB" = true ]; then
+            test -n "$DOCKERHUB_USERNAME" || { echo 'DOCKERHUB_USERNAME is required' >&2; exit 1; }
+            tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$RELEASE_VERSION" --tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$channel_tag")
           fi
           if [ "${#tags[@]}" -eq 0 ]; then
             echo 'At least one container registry must be enabled' >&2

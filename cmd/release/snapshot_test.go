@@ -53,7 +53,7 @@ func TestSnapshot(t *testing.T) {
 	for _, name := range []string{"SIGNPATH_API_TOKEN", "GITHUB_TOKEN", "DOCKERHUB_TOKEN"} {
 		t.Setenv(name, "")
 	}
-	for _, mode := range []string{"nightly", "fixture"} {
+	for _, mode := range []string{"prerelease", "fixture"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("RELEASE_MODE", mode)
 			// Installer behavior is shared across these modes. Exercise its full
@@ -62,8 +62,8 @@ func TestSnapshot(t *testing.T) {
 				t.Setenv("RELEASE_INSTALL_TEST", "")
 			}
 			version := "v0.0.1"
-			if mode == "nightly" {
-				version += "-nightly.20261116.123"
+			if mode == "prerelease" {
+				version += "-rc.1"
 			}
 			t.Setenv("RELEASE_VERSION", version)
 			id, err := identity()
@@ -116,17 +116,17 @@ func verifyUpdaterArtifacts(t *testing.T, id updater.Identity, public string) {
 	}
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/releases/") {
+		if r.URL.Path == "/releases" || strings.HasPrefix(r.URL.Path, "/releases/") {
 			assets := []map[string]string{}
 			for _, name := range append(expectedFiles(id, true), "checksums.txt", "checksums.txt.minisig") {
 				assets = append(assets, map[string]string{"name": name, "browser_download_url": server.URL + "/" + name})
 			}
-			tag := id.Version
-			prerelease := strings.Contains(id.Version, "-")
-			if id.Channel == "develop" {
-				tag = "nightly"
+			entry := map[string]any{"tag_name": id.Version, "prerelease": strings.Contains(id.Version, "-"), "assets": assets}
+			if r.URL.Path == "/releases" {
+				_ = json.NewEncoder(w).Encode([]map[string]any{entry})
+			} else {
+				_ = json.NewEncoder(w).Encode(entry)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "prerelease": prerelease, "assets": assets})
 			return
 		}
 		http.ServeFile(w, r, filepath.Join(targetDir, filepath.Base(r.URL.Path)))

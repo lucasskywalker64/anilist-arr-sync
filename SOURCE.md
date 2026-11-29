@@ -14,7 +14,7 @@ See the [code signing policy](CODE_SIGNING.md) for release verification and the
 The application's **License and source** link and `anilist-arr-sync --license`
 provide a source download pinned to its full build commit, plus these instructions
 at that same commit. Release notes provide the same links beside the downloads.
-Use that commit rather than a moving branch or the rolling `nightly` tag.
+Use that commit rather than a moving branch.
 
 For a full commit `COMMIT`, the application source is available without charge at:
 
@@ -110,7 +110,7 @@ archives. `--license` works before configuration or startup, and `/legal`,
 `/legal/license`, and `/legal/notices` are accessible without authentication under
 the configured URL base. This preserves the updater's single-executable archive
 format. The repository owner must retain public access to release commits and
-their source instructions, including old nightly commits.
+their source instructions, including old pre-release commits.
 
 When adding dependencies, audit their licenses, add required source locations and
 notices, update `packaging/licenses.py`, and regenerate the notices. CI rejects

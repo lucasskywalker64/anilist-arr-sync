@@ -10,7 +10,7 @@ establish its authenticity.
 | Channel | Windows Authenticode | Checksums and publication |
 | --- | --- | --- |
 | Stable | When Windows signing is enabled for the release (`RELEASE_SIGN_WINDOWS=true`), approved, timestamped SignPath signatures are required for the application, installer, uninstaller, and temporary setup copies. When disabled (`RELEASE_SIGN_WINDOWS=false`), release notes state that Authenticode signing is omitted. | Final SHA256 checksums are Minisign-signed before publication and downstream distribution. |
-| Nightly | Omitted for development builds. | Final checksums remain Minisign-signed. The rolling prerelease records a distinct version and full source commit. |
+| Pre-release | Omitted for pre-release builds. | Final checksums remain Minisign-signed. Each pre-release uses an immutable `-rc.N` tag recording its version and full source commit. |
 
 ## Signing service and responsibilities
 
@@ -46,8 +46,9 @@ generation, provisioning, rotation, and recovery belong to the maintainer.
 ## Build and signing process
 
 Releases are built on GitHub-hosted runners from public source. Stable releases
-use semantic version tags belonging to `main`; nightlies pin an exact `develop`
-commit. Release sources must match the embedded commit and a clean checkout.
+use semantic version tags belonging to `main`; pre-releases use `-rc.N` tags
+belonging to `develop`. Release sources must match the embedded commit and a
+clean checkout.
 The frontend is built before Go compilation, and each application target is built
 once per release.
 
@@ -59,9 +60,9 @@ worker use the same application executable, preserving its signature.
 
 After signing (when enabled), packaging, and installer verification, SHA256 hashes cover the final
 archives, installers, and `release.json`. Minisign signs the exact `checksums.txt`
-bytes. Artifact bytes are not changed after hashing. Uploaded assets are verified
-before nightly promotion; production signing (when enabled) and final-byte checks precede release
-publication and downstream container publication.
+bytes. Artifact bytes are not changed after hashing. Production signing (when
+enabled) and final-byte checks precede release publication and downstream
+container publication.
 
 Missing or invalid feature-flag configuration, missing signing credentials when
 enabled, failed or rejected signing, approval timeout, invalid signatures, failed
@@ -110,7 +111,7 @@ Get-AuthenticodeSignature -LiteralPath .\FILE_NAME.exe |
 
 Require a valid signature and timestamp, and verify the certificate identity
 against the expected release publisher information. A valid signature from an
-unrelated publisher is not sufficient. Nightly Windows files and stable releases
+unrelated publisher is not sufficient. Pre-release Windows files and stable releases
 built with `RELEASE_SIGN_WINDOWS=false` omit Authenticode signing; their checksum
 verification still applies.
 
@@ -122,7 +123,7 @@ replacement process's version and commit. It never downloads a replacement
 verification key from the release it is checking. Missing verification
 configuration blocks updates.
 
-Direct installations use the selected stable or nightly channel; containers
+Direct installations use the selected stable or pre-release channel; containers
 update by image replacement. Key changes require an authenticated maintainer
 trust decision.
 

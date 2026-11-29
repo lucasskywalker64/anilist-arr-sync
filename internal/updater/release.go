@@ -21,7 +21,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// Identity identifies the actual build, independently of a rolling release tag.
+// Identity identifies the exact published build.
 type Identity struct {
 	Version string `json:"version"`
 	Commit  string `json:"commit"`
@@ -33,7 +33,7 @@ func (i Identity) Key() string { return i.Channel + ":" + i.Version + ":" + i.Co
 
 var stableVersion = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
-var nightlyVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[1-9][0-9]*$`)
+var prereleaseVersion = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$`)
 
 // ArchiveName defines the filenames shared with the release producer.
 func ArchiveName(version, platform, arch string) (string, error) {
@@ -114,28 +114,60 @@ func verifyChecksum(data []byte, name string, sums map[string]string) error {
 	return nil
 }
 
+func selectDevelopRelease(releases []release) (release, bool) {
+	var best release
+	found := false
+	for _, item := range releases {
+		if item.Draft {
+			continue
+		}
+		eligible := (item.Prerelease && prereleaseVersion.MatchString(item.Tag)) ||
+			(!item.Prerelease && stableVersion.MatchString(item.Tag))
+		if !eligible || !semver.IsValid(item.Tag) {
+			continue
+		}
+		if !found || semver.Compare(item.Tag, best.Tag) > 0 {
+			best = item
+			found = true
+		}
+	}
+	return best, found
+}
+
 func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error) {
 	var key minisign.PublicKey
 	if err := key.UnmarshalText([]byte(e.PublicKey)); err != nil {
 		return nil, errors.New("trusted Minisign public key is missing or invalid")
 	}
-	endpoint := "/releases/latest"
-	if branch == "develop" {
-		endpoint = "/releases/tags/nightly"
-	} else if branch != "main" {
-		return nil, errors.New("unsupported update branch")
-	}
-	b, err := fetch(ctx, e.Client, e.APIBase+endpoint, 2<<20)
-	if err != nil {
-		return nil, err
-	}
 	var r release
-	if err := json.Unmarshal(b, &r); err != nil {
-		return nil, err
-	}
-	if r.Draft || (branch == "main" && (r.Prerelease || !stableVersion.MatchString(r.Tag))) ||
-		(branch == "develop" && (!r.Prerelease || r.Tag != "nightly")) {
-		return nil, errors.New("release is outside selected channel")
+	switch branch {
+	case "main":
+		b, err := fetch(ctx, e.Client, e.APIBase+"/releases/latest", 2<<20)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return nil, err
+		}
+		if r.Draft || r.Prerelease || !stableVersion.MatchString(r.Tag) {
+			return nil, errors.New("release is outside selected channel")
+		}
+	case "develop":
+		b, err := fetch(ctx, e.Client, e.APIBase+"/releases?per_page=100", 2<<20)
+		if err != nil {
+			return nil, err
+		}
+		var releases []release
+		if err := json.Unmarshal(b, &releases); err != nil {
+			return nil, err
+		}
+		selected, ok := selectDevelopRelease(releases)
+		if !ok {
+			return nil, errors.New("release is outside selected channel")
+		}
+		r = selected
+	default:
+		return nil, errors.New("unsupported update branch")
 	}
 	assets := make(map[string]string)
 	for _, a := range r.Assets {
@@ -165,7 +197,7 @@ func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error
 	if err != nil {
 		return nil, err
 	}
-	b, err = get("release.json")
+	b, err := get("release.json")
 	if err != nil {
 		return nil, err
 	}
@@ -176,9 +208,11 @@ func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error
 	if err := json.Unmarshal(b, &id); err != nil {
 		return nil, err
 	}
-	if id.Channel != branch || !commitSHA.MatchString(id.Commit) ||
-		(branch == "main" && id.Version != r.Tag) ||
-		(branch == "develop" && (!nightlyVersion.MatchString(id.Version) || !semver.IsValid(id.Version))) {
+	expectedChannel := "main"
+	if r.Prerelease {
+		expectedChannel = "develop"
+	}
+	if id.Channel != expectedChannel || !commitSHA.MatchString(id.Commit) || id.Version != r.Tag || !semver.IsValid(id.Version) {
 		return nil, errors.New("invalid signed release identity")
 	}
 	name, err := ArchiveName(id.Version, e.Platform, e.Arch)
