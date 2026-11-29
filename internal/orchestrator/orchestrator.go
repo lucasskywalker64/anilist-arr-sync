@@ -75,18 +75,30 @@ type Notifier interface {
 	Dispatch(event notification.SyncEvent)
 }
 
+type workKind uint8
+
+const (
+	workNone workKind = iota
+	workSync
+	workStaged
+	workReview
+	workMaintenance
+)
+
 // Orchestrator coordinates the end-to-end synchronization workflow.
 type Orchestrator struct {
-	stateMu  sync.RWMutex
-	workMu   sync.Mutex
-	running  atomic.Bool
-	db       *storage.DB
-	cfg      *config.Config
-	al       *anilist.Client
-	sonarr   *servarr.SonarrClient
-	radarr   *servarr.RadarrClient
-	resolver *resolver.Resolver
-	notifier Notifier
+	stateMu   sync.RWMutex
+	workMu    sync.Mutex
+	workOwner workKind
+	workDone  chan struct{}
+	running   atomic.Bool
+	db        *storage.DB
+	cfg       *config.Config
+	al        *anilist.Client
+	sonarr    *servarr.SonarrClient
+	radarr    *servarr.RadarrClient
+	resolver  *resolver.Resolver
+	notifier  Notifier
 }
 
 // ErrSyncInProgress indicates that a sync or staged apply already owns Servarr work.
@@ -140,12 +152,79 @@ func New(
 	}
 }
 
+func (o *Orchestrator) claimWorkLocked(kind workKind) {
+	o.workOwner = kind
+	o.workDone = make(chan struct{})
+	if kind == workSync {
+		o.running.Store(true)
+	}
+}
+
+func (o *Orchestrator) tryAcquireWork(kind workKind) bool {
+	o.workMu.Lock()
+	defer o.workMu.Unlock()
+	if o.workOwner != workNone {
+		return false
+	}
+	o.claimWorkLocked(kind)
+	return true
+}
+
+func (o *Orchestrator) acquireSync(ctx context.Context, trigger TriggerType) error {
+	if trigger != TriggerScheduled {
+		if !o.tryAcquireWork(workSync) {
+			return ErrSyncInProgress
+		}
+		return nil
+	}
+	for {
+		o.workMu.Lock()
+		switch o.workOwner {
+		case workNone:
+			if err := ctx.Err(); err != nil {
+				o.workMu.Unlock()
+				return err
+			}
+			o.claimWorkLocked(workSync)
+			o.workMu.Unlock()
+			return nil
+		case workMaintenance, workReview:
+			done := o.workDone
+			o.workMu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		default:
+			o.workMu.Unlock()
+			return ErrSyncInProgress
+		}
+	}
+}
+
+func (o *Orchestrator) releaseWork() {
+	o.workMu.Lock()
+	done := o.workDone
+	if o.workOwner == workSync {
+		o.running.Store(false)
+	}
+	o.workOwner = workNone
+	o.workDone = nil
+	o.workMu.Unlock()
+	if done != nil {
+		close(done)
+	}
+}
+
 // Sync executes the core synchronization loop following the four-step sequence.
 func (o *Orchestrator) Sync(ctx context.Context, trigger TriggerType) (*SyncReport, error) {
-	if !o.workMu.TryLock() {
-		return nil, ErrSyncInProgress
+	if err := o.acquireSync(ctx, trigger); err != nil {
+		return nil, err
 	}
-	o.running.Store(true)
 	return o.runSync(ctx, trigger, false)
 }
 
@@ -167,10 +246,9 @@ func (o *Orchestrator) StartDryRun(ctx context.Context, trigger TriggerType) (<-
 }
 
 func (o *Orchestrator) startSync(ctx context.Context, trigger TriggerType, dryRun bool) (<-chan SyncResult, error) {
-	if !o.workMu.TryLock() {
-		return nil, ErrSyncInProgress
+	if err := o.acquireSync(ctx, trigger); err != nil {
+		return nil, err
 	}
-	o.running.Store(true)
 	result := make(chan SyncResult, 1)
 	go func() {
 		defer close(result)
@@ -186,8 +264,7 @@ func (o *Orchestrator) IsSyncing() bool {
 }
 
 func (o *Orchestrator) runSync(ctx context.Context, trigger TriggerType, dryRun bool) (*SyncReport, error) {
-	defer o.workMu.Unlock()
-	defer o.running.Store(false)
+	defer o.releaseWork()
 	run := o.snapshot()
 	if dryRun {
 		cfg := run.cfg.Clone()

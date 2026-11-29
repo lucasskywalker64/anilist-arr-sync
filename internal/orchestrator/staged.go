@@ -288,10 +288,10 @@ func (o *Orchestrator) ApplyStagedActions(ctx context.Context, ids []int) ([]int
 		}
 		seen[id] = struct{}{}
 	}
-	if !o.workMu.TryLock() {
+	if !o.tryAcquireWork(workStaged) {
 		return applied, ErrSyncInProgress
 	}
-	defer o.workMu.Unlock()
+	defer o.releaseWork()
 	run := o.snapshot()
 	for _, id := range ids {
 		if err := run.applyStagedAction(ctx, id); err != nil {
@@ -768,10 +768,10 @@ func (o *Orchestrator) RejectStagedAction(ctx context.Context, id int) error {
 
 // RejectStagedActions rejects a batch atomically while reserving Servarr work.
 func (o *Orchestrator) RejectStagedActions(ctx context.Context, ids []int) ([]int, error) {
-	if !o.workMu.TryLock() {
+	if !o.tryAcquireWork(workStaged) {
 		return nil, ErrSyncInProgress
 	}
-	defer o.workMu.Unlock()
+	defer o.releaseWork()
 	err := o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, id := range ids {
 			if err := rejectStagedAction(ctx, tx, id); err != nil {

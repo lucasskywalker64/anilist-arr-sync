@@ -51,10 +51,10 @@ func (o *Orchestrator) writeReview(ctx context.Context, query string, args ...an
 
 // PrepareReview reuses a library series or creates an unmonitored, owned preparation.
 func (o *Orchestrator) PrepareReview(ctx context.Context, id, tvdbID int) (*ReviewPreparation, error) {
-	if !o.workMu.TryLock() {
+	if !o.tryAcquireWork(workReview) {
 		return nil, ErrSyncInProgress
 	}
-	defer o.workMu.Unlock()
+	defer o.releaseWork()
 	run := o.snapshot()
 	if run.sonarr == nil {
 		return nil, errors.New("sonarr is not configured")
@@ -384,10 +384,10 @@ func (o *Orchestrator) reviewOwnsTag(ctx context.Context, p reviewLease) (bool, 
 
 // PollReview updates a preparation and renews its browser-independent lease.
 func (o *Orchestrator) PollReview(ctx context.Context, id int) (*ReviewPreparation, error) {
-	if !o.workMu.TryLock() {
+	if !o.tryAcquireWork(workReview) {
 		return nil, ErrSyncInProgress
 	}
-	defer o.workMu.Unlock()
+	defer o.releaseWork()
 	run := o.snapshot()
 	p, err := run.reviewLease(ctx, id)
 	if err != nil {
@@ -404,10 +404,10 @@ func (o *Orchestrator) CancelReview(ctx context.Context, id int) (*ReviewPrepara
 	if err := o.writeReview(ctx, `UPDATE review_preparations SET cancelled=1 WHERE review_id=? AND confirmed=0`, id); err != nil {
 		return nil, err
 	}
-	if !o.workMu.TryLock() {
+	if !o.tryAcquireWork(workReview) {
 		return &ReviewPreparation{Status: "CANCELLING"}, nil
 	}
-	defer o.workMu.Unlock()
+	defer o.releaseWork()
 	run := o.snapshot()
 	p, err := run.reviewLease(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -427,10 +427,10 @@ func (o *Orchestrator) CancelReview(ctx context.Context, id int) (*ReviewPrepara
 
 // ConfirmReviewMapping atomically saves a mapping and releases preparation ownership.
 func (o *Orchestrator) ConfirmReviewMapping(ctx context.Context, id, tvdbID, season int, numbers []int, required bool, save func(context.Context, *sql.Tx) error) error {
-	if !o.workMu.TryLock() {
+	if !o.tryAcquireWork(workReview) {
 		return ErrSyncInProgress
 	}
-	defer o.workMu.Unlock()
+	defer o.releaseWork()
 	run := o.snapshot()
 	p, err := run.reviewLease(ctx, id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -488,14 +488,25 @@ func (o *Orchestrator) ConfirmReviewMapping(ctx context.Context, id, tvdbID, sea
 	return nil
 }
 
+const reviewExpiryWindow = "-30 minutes"
+
 // MaintainReviewPreparations retries cancellation/confirmation cleanup and expires abandoned reviews.
 func (o *Orchestrator) MaintainReviewPreparations(ctx context.Context) error {
-	if !o.workMu.TryLock() {
+	var hasWork bool
+	if err := o.db.Read(ctx, func(ctx context.Context, q storage.Querier) error {
+		return q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_preparations WHERE cancelled=1 OR confirmed=1 OR updated_at < datetime('now',?))`, reviewExpiryWindow).Scan(&hasWork)
+	}); err != nil {
+		return err
+	}
+	if !hasWork {
+		return nil
+	}
+	if !o.tryAcquireWork(workMaintenance) {
 		return ErrSyncInProgress
 	}
-	defer o.workMu.Unlock()
+	defer o.releaseWork()
 	run := o.snapshot()
-	if err := run.writeReview(ctx, `UPDATE review_preparations SET cancelled=1 WHERE confirmed=0 AND updated_at < datetime('now','-30 minutes')`); err != nil {
+	if err := run.writeReview(ctx, `UPDATE review_preparations SET cancelled=1 WHERE confirmed=0 AND cancelled=0 AND updated_at < datetime('now',?)`, reviewExpiryWindow); err != nil {
 		return err
 	}
 	var ids []int
