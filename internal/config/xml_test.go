@@ -27,6 +27,7 @@ func TestParseXML_DocumentedDefaults(t *testing.T) {
 	check("SyncIntervalHours", cfg.SyncIntervalHours, 4)
 	check("RadarrMonitorOnAdd", cfg.RadarrMonitorOnAdd, true)
 	check("ConfidenceThreshold", cfg.ConfidenceThreshold, 0.60)
+	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 60)
 }
 
 func TestParseXML_ServarrSample(t *testing.T) {
@@ -76,6 +77,7 @@ func TestParseXML_ServarrSample(t *testing.T) {
   <DeleteCompleted>True</DeleteCompleted>
   <UnmonitorWatched>True</UnmonitorWatched>
   <DeleteWatched>True</DeleteWatched>
+  <DeleteGraceMinutes>30</DeleteGraceMinutes>
   <FirstRunDryRun>False</FirstRunDryRun>
 </Config>`)
 
@@ -98,6 +100,7 @@ func TestParseXML_ServarrSample(t *testing.T) {
 	check("DeleteCompleted", cfg.DeleteCompleted, true)
 	check("UnmonitorWatched", cfg.UnmonitorWatched, true)
 	check("DeleteWatched", cfg.DeleteWatched, true)
+	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 30)
 	check("FirstRunDryRun", cfg.FirstRunDryRun, false)
 
 	if err := cfg.Validate(); err != nil {
@@ -201,6 +204,7 @@ func TestToXML_FullRoundTrip_AllFields(t *testing.T) {
 		DeleteCompleted:               true,
 		UnmonitorWatched:              true,
 		DeleteWatched:                 true,
+		DeleteGraceMinutes:            45,
 		FirstRunDryRun:                true,
 	}
 

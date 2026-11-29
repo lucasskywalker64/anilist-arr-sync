@@ -291,6 +291,12 @@ func (c *Config) applyField(origKey, subKey, val string) error {
 			return err
 		}
 		c.DeleteWatched = v
+	case "SYNC__DELETEGRACEMINUTES":
+		v, err := parseInt()
+		if err != nil {
+			return err
+		}
+		c.DeleteGraceMinutes = v
 	case "SYNC__FIRSTRUNDRYRUN":
 		v, err := parseBool()
 		if err != nil {

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"sort"
@@ -87,6 +88,7 @@ type Orchestrator struct {
 	radarr   *servarr.RadarrClient
 	resolver *resolver.Resolver
 	notifier Notifier
+	now      func() time.Time
 }
 
 // ErrSyncInProgress indicates that a sync or staged apply already owns Servarr work.
@@ -118,7 +120,7 @@ func (o *Orchestrator) snapshot() *Orchestrator {
 	defer o.stateMu.RUnlock()
 	return &Orchestrator{
 		db: o.db, cfg: o.cfg, al: o.al, sonarr: o.sonarr, radarr: o.radarr,
-		resolver: o.resolver, notifier: o.notifier,
+		resolver: o.resolver, notifier: o.notifier, now: o.now,
 	}
 }
 
@@ -276,7 +278,7 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 			status = anilist.StatusCurrent
 		}
 		selected := slices.Contains(allowedStatuses, status)
-		if !selected && !o.isCleanupStatus(status) {
+		if !selected && !o.isCleanupStatus(status, decision) {
 			continue
 		}
 
@@ -470,7 +472,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 							report.Errors = append(report.Errors, fmt.Sprintf("stage delete movie file %d: %v", movie.MovieFileID, err))
 							return dispatchOutcome{shouldUpsert: false}
 						}
-					} else {
+					} else if !o.shouldDeferDeletion(entry, "Radarr movie file", title) {
 						if delErr := o.radarr.DeleteMovieFile(ctx, movie.MovieFileID); delErr != nil && !errors.Is(delErr, servarr.ErrNotFound) {
 							report.Errors = append(report.Errors, fmt.Sprintf("delete movie file %d: %v", movie.MovieFileID, delErr))
 						}
@@ -802,12 +804,14 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 	if len(overrideEpisodeIDs) > 0 {
 		sliceEpisodeIDs, isSplitCour = overrideEpisodeIDs, true
 	}
-	hasManagedTag := false
-	needsManagedTag := searchAfterPruning ||
-		(entry.Status == anilist.StatusCompleted && (o.cfg.UnmonitorCompleted || o.cfg.DeleteCompleted)) ||
+	watchedPruningStatus := entry.Status == "" || entry.Status == anilist.StatusCurrent || entry.Status == anilist.StatusCompleted
+	watchedPruningActive := watchedPruningStatus && entry.Progress > 0 && (o.cfg.UnmonitorWatched || o.cfg.DeleteWatched)
+	hasActiveCleanup := (entry.Status == anilist.StatusCompleted && (o.cfg.UnmonitorCompleted || o.cfg.DeleteCompleted)) ||
 		(entry.Status == anilist.StatusDropped && (o.cfg.UnmonitorDropped || o.cfg.DeleteDropped)) ||
-		((entry.Status == "" || entry.Status == anilist.StatusCurrent) && entry.Progress > 0 && (o.cfg.UnmonitorWatched || o.cfg.DeleteWatched))
-	if needsManagedTag {
+		watchedPruningActive
+
+	hasManagedTag := false
+	if searchAfterPruning || hasActiveCleanup {
 		var tagErr error
 		hasManagedTag, tagErr = o.hasManagedTag(ctx, o.sonarr.Client, series.Tags)
 		if tagErr != nil {
@@ -815,13 +819,20 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 			return dispatchOutcome{shouldUpsert: false}
 		}
 	}
-	if hasManagedTag && !res.WholeSeason && !isSplitCour && (subSeasonNum > 0 || hasMidseasonBoundary(episodes, targetSeason)) &&
-		((entry.Status == anilist.StatusCompleted && (o.cfg.UnmonitorCompleted || o.cfg.DeleteCompleted)) ||
-			(entry.Status == anilist.StatusDropped && (o.cfg.UnmonitorDropped || o.cfg.DeleteDropped)) ||
-			((entry.Status == "" || entry.Status == anilist.StatusCurrent) && entry.Progress > 0 && (o.cfg.UnmonitorWatched || o.cfg.DeleteWatched))) {
+	if hasManagedTag && !res.WholeSeason && !isSplitCour && (subSeasonNum > 0 || hasMidseasonBoundary(episodes, targetSeason)) && hasActiveCleanup {
 		report.Errors = append(report.Errors, fmt.Sprintf("unresolved cour boundary for series %d season %d", series.ID, targetSeason))
 		return dispatchOutcome{shouldUpsert: false}
 	}
+
+	var candidateEpisodes []servarr.Episode
+	for _, ep := range episodes {
+		if (isSplitCour && containsInt(sliceEpisodeIDs, ep.ID)) || (!isSplitCour && ep.SeasonNumber == targetSeason) {
+			candidateEpisodes = append(candidateEpisodes, ep)
+		}
+	}
+	sort.Slice(candidateEpisodes, func(i, j int) bool {
+		return candidateEpisodes[i].EpisodeNumber < candidateEpisodes[j].EpisodeNumber
+	})
 
 	isDropped := entry.Status == anilist.StatusDropped
 	isCompleted := entry.Status == anilist.StatusCompleted
@@ -829,6 +840,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 	if isDropped || isCompleted {
 		unmonitorEnabled := (isDropped && o.cfg.UnmonitorDropped) || (isCompleted && o.cfg.UnmonitorCompleted)
 		deleteEnabled := (isDropped && o.cfg.DeleteDropped) || (isCompleted && o.cfg.DeleteCompleted)
+		watchedEpisodes := watchedEpisodeSlice(candidateEpisodes, entry.Progress)
 
 		if hasManagedTag {
 			// Step 1: Unmonitor if enabled
@@ -904,6 +916,21 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 						}
 					}
 				}
+			} else if isCompleted && o.cfg.UnmonitorWatched && len(watchedEpisodes) > 0 {
+				scope := watchedCleanupScope{
+					dryRun:          dryRun,
+					series:          series,
+					episodes:        episodes,
+					watchedEpisodes: watchedEpisodes,
+					entry:           entry,
+					title:           title,
+					targetSeason:    targetSeason,
+					episodeOverride: episodeOverride,
+					report:          report,
+				}
+				if !o.unmonitorWatchedEpisodes(ctx, scope) {
+					return dispatchOutcome{shouldUpsert: false}
+				}
 			}
 
 			// Step 2: Delete files if enabled (executed after unmonitoring)
@@ -939,7 +966,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 							report.Errors = append(report.Errors, fmt.Sprintf("stage delete episode files series %d: %v", series.ID, err))
 							return dispatchOutcome{shouldUpsert: false}
 						}
-					} else {
+					} else if !o.shouldDeferDeletion(entry, "Sonarr episode file", title) {
 						for _, fid := range targetFileIDs {
 							if delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil && !errors.Is(delErr, servarr.ErrNotFound) {
 								report.Errors = append(report.Errors, fmt.Sprintf("delete episode file %d: %v", fid, delErr))
@@ -947,6 +974,19 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 						}
 					}
 				}
+			} else if isCompleted && o.cfg.DeleteWatched && len(watchedEpisodes) > 0 {
+				scope := watchedCleanupScope{
+					dryRun:          dryRun,
+					series:          series,
+					episodes:        episodes,
+					watchedEpisodes: watchedEpisodes,
+					entry:           entry,
+					title:           title,
+					targetSeason:    targetSeason,
+					episodeOverride: episodeOverride,
+					report:          report,
+				}
+				o.deleteWatchedEpisodes(ctx, scope, o.cfg.UnmonitorWatched || o.cfg.UnmonitorCompleted)
 			}
 
 			// Untagged series do not undergo unmonitoring or deletion
@@ -957,6 +997,13 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		if isSplitCour && len(sliceEpisodeIDs) > 0 {
 			for _, ep := range episodes {
 				if containsInt(sliceEpisodeIDs, ep.ID) && ep.Monitored {
+					isMon = true
+					break
+				}
+			}
+		} else if isCompleted && !unmonitorEnabled && o.cfg.UnmonitorWatched && len(candidateEpisodes) > 0 {
+			for _, ep := range episodes {
+				if ep.SeasonNumber == targetSeason && ep.Monitored {
 					isMon = true
 					break
 				}
@@ -978,15 +1025,6 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 
 	// Watched episode unmonitoring and file deletion (pruning)
 	var watchedCount int
-	var candidateEpisodes []servarr.Episode
-	for _, ep := range episodes {
-		if (isSplitCour && containsInt(sliceEpisodeIDs, ep.ID)) || (!isSplitCour && ep.SeasonNumber == targetSeason) {
-			candidateEpisodes = append(candidateEpisodes, ep)
-		}
-	}
-	sort.Slice(candidateEpisodes, func(i, j int) bool {
-		return candidateEpisodes[i].EpisodeNumber < candidateEpisodes[j].EpisodeNumber
-	})
 	if searchAfterPruning && len(candidateEpisodes) == 0 {
 		return dispatchOutcome{}
 	}
@@ -995,77 +1033,32 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		return dispatchOutcome{shouldUpsert: false}
 	}
 	if hasManagedTag && (entry.Status == "" || entry.Status == anilist.StatusCurrent) && entry.Progress > 0 && (o.cfg.UnmonitorWatched || o.cfg.DeleteWatched) {
-
-		watchedCount = entry.Progress
-		if watchedCount > len(candidateEpisodes) {
-			watchedCount = len(candidateEpisodes)
-		}
+		watchedEpisodes := watchedEpisodeSlice(candidateEpisodes, entry.Progress)
+		watchedCount = len(watchedEpisodes)
 
 		if watchedCount > 0 {
-			watchedEpisodes := candidateEpisodes[:watchedCount]
+			scope := watchedCleanupScope{
+				dryRun:          dryRun,
+				series:          series,
+				episodes:        episodes,
+				watchedEpisodes: watchedEpisodes,
+				entry:           entry,
+				title:           title,
+				targetSeason:    targetSeason,
+				episodeOverride: episodeOverride,
+				report:          report,
+			}
 
 			// Step 1: Unmonitor watched episodes if enabled
 			if o.cfg.UnmonitorWatched {
-				var epIDsToUnmonitor []int
-				for _, ep := range watchedEpisodes {
-					if ep.Monitored {
-						epIDsToUnmonitor = append(epIDsToUnmonitor, ep.ID)
-					}
-				}
-
-				if len(epIDsToUnmonitor) > 0 {
-					if dryRun {
-						if err := o.stageAction(ctx, ActionUnmonitorEpisode, "SERIES", title, "SONARR", UnmonitorEpisodePayload{
-							SeriesID:        series.ID,
-							EpisodeIDs:      epIDsToUnmonitor,
-							EpisodeNumbers:  selectedEpisodeNumbers(episodes, epIDsToUnmonitor),
-							EpisodeSeason:   targetSeason,
-							EpisodeOverride: episodeOverride,
-							Title:           series.Title,
-						}); err != nil {
-							report.Errors = append(report.Errors, fmt.Sprintf("stage unmonitor watched episodes series %d: %v", series.ID, err))
-							return dispatchOutcome{shouldUpsert: false}
-						}
-					} else {
-						if monErr := o.sonarr.MonitorEpisodes(ctx, epIDsToUnmonitor, false); monErr != nil {
-							report.Errors = append(report.Errors, fmt.Sprintf("unmonitor watched episodes series %d: %v", series.ID, monErr))
-							return dispatchOutcome{shouldUpsert: false}
-						}
-						report.UnmonitoredSonarr++
-					}
+				if !o.unmonitorWatchedEpisodes(ctx, scope) {
+					return dispatchOutcome{shouldUpsert: false}
 				}
 			}
 
 			// Step 2: Delete episode files if enabled (after unmonitoring)
 			if o.cfg.DeleteWatched {
-				var watchedEpisodeIDs []int
-				for _, ep := range watchedEpisodes {
-					watchedEpisodeIDs = append(watchedEpisodeIDs, ep.ID)
-				}
-				fileIDsToDelete := scopedEpisodeFileIDs(episodes, watchedEpisodeIDs)
-
-				if len(fileIDsToDelete) > 0 {
-					if dryRun {
-						if err := o.stageAction(ctx, ActionDeleteEpisodeFile, "SERIES", title, "SONARR", DeleteEpisodeFilePayload{
-							SeriesID:           series.ID,
-							EpisodeFileIDs:     fileIDsToDelete,
-							Title:              series.Title,
-							EpisodeIDs:         watchedEpisodeIDs,
-							EpisodeNumbers:     selectedEpisodeNumbers(episodes, watchedEpisodeIDs),
-							EpisodeSeason:      targetSeason,
-							EpisodeOverride:    episodeOverride,
-							RequireUnmonitored: &o.cfg.UnmonitorWatched,
-						}); err != nil {
-							report.Errors = append(report.Errors, fmt.Sprintf("stage delete watched episode files series %d: %v", series.ID, err))
-						}
-					} else {
-						for _, fid := range fileIDsToDelete {
-							if delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil && !errors.Is(delErr, servarr.ErrNotFound) {
-								report.Errors = append(report.Errors, fmt.Sprintf("delete watched episode file %d: %v", fid, delErr))
-							}
-						}
-					}
-				}
+				o.deleteWatchedEpisodes(ctx, scope, o.cfg.UnmonitorWatched)
 			}
 		}
 	}
@@ -1421,15 +1414,140 @@ func (o *Orchestrator) reconcileWatchlistStatus(ctx context.Context) error {
 	})
 }
 
-func (o *Orchestrator) isCleanupStatus(status anilist.MediaListStatus) bool {
-	return (status == anilist.StatusDropped && (o.cfg.UnmonitorDropped || o.cfg.DeleteDropped)) ||
-		(status == anilist.StatusCompleted && (o.cfg.UnmonitorCompleted || o.cfg.DeleteCompleted))
+func watchedEpisodeSlice(candidateEpisodes []servarr.Episode, progress int) []servarr.Episode {
+	if progress <= 0 || len(candidateEpisodes) == 0 {
+		return nil
+	}
+	if progress > len(candidateEpisodes) {
+		progress = len(candidateEpisodes)
+	}
+	return candidateEpisodes[:progress]
+}
+
+type watchedCleanupScope struct {
+	dryRun          bool
+	series          *servarr.Series
+	episodes        []servarr.Episode
+	watchedEpisodes []servarr.Episode
+	entry           anilist.MediaListEntry
+	title           string
+	targetSeason    int
+	episodeOverride *EpisodeOverrideScope
+	report          *SyncReport
+}
+
+func (o *Orchestrator) unmonitorWatchedEpisodes(ctx context.Context, s watchedCleanupScope) bool {
+	var epIDsToUnmonitor []int
+	for _, ep := range s.watchedEpisodes {
+		if ep.Monitored {
+			epIDsToUnmonitor = append(epIDsToUnmonitor, ep.ID)
+		}
+	}
+	if len(epIDsToUnmonitor) == 0 {
+		return true
+	}
+	if s.dryRun {
+		if err := o.stageAction(ctx, ActionUnmonitorEpisode, "SERIES", s.title, "SONARR", UnmonitorEpisodePayload{
+			SeriesID:        s.series.ID,
+			EpisodeIDs:      epIDsToUnmonitor,
+			EpisodeNumbers:  selectedEpisodeNumbers(s.episodes, epIDsToUnmonitor),
+			EpisodeSeason:   s.targetSeason,
+			EpisodeOverride: s.episodeOverride,
+			Title:           s.series.Title,
+		}); err != nil {
+			s.report.Errors = append(s.report.Errors, fmt.Sprintf("stage unmonitor watched episodes series %d: %v", s.series.ID, err))
+			return false
+		}
+		return true
+	}
+	if monErr := o.sonarr.MonitorEpisodes(ctx, epIDsToUnmonitor, false); monErr != nil {
+		s.report.Errors = append(s.report.Errors, fmt.Sprintf("unmonitor watched episodes series %d: %v", s.series.ID, monErr))
+		return false
+	}
+	s.report.UnmonitoredSonarr++
+	for i := range s.episodes {
+		if containsInt(epIDsToUnmonitor, s.episodes[i].ID) {
+			s.episodes[i].Monitored = false
+		}
+	}
+	return true
+}
+
+func (o *Orchestrator) deleteWatchedEpisodes(ctx context.Context, s watchedCleanupScope, requireUnmonitored bool) {
+	var watchedEpisodeIDs []int
+	for _, ep := range s.watchedEpisodes {
+		watchedEpisodeIDs = append(watchedEpisodeIDs, ep.ID)
+	}
+	fileIDsToDelete := scopedEpisodeFileIDs(s.episodes, watchedEpisodeIDs)
+	if len(fileIDsToDelete) == 0 {
+		return
+	}
+	if s.dryRun {
+		if err := o.stageAction(ctx, ActionDeleteEpisodeFile, "SERIES", s.title, "SONARR", DeleteEpisodeFilePayload{
+			SeriesID:           s.series.ID,
+			EpisodeFileIDs:     fileIDsToDelete,
+			Title:              s.series.Title,
+			EpisodeIDs:         watchedEpisodeIDs,
+			EpisodeNumbers:     selectedEpisodeNumbers(s.episodes, watchedEpisodeIDs),
+			EpisodeSeason:      s.targetSeason,
+			EpisodeOverride:    s.episodeOverride,
+			RequireUnmonitored: &requireUnmonitored,
+		}); err != nil {
+			s.report.Errors = append(s.report.Errors, fmt.Sprintf("stage delete watched episode files series %d: %v", s.series.ID, err))
+		}
+		return
+	}
+	if o.shouldDeferDeletion(s.entry, "Sonarr watched episode file", s.title) {
+		return
+	}
+	for _, fid := range fileIDsToDelete {
+		if delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil && !errors.Is(delErr, servarr.ErrNotFound) {
+			s.report.Errors = append(s.report.Errors, fmt.Sprintf("delete watched episode file %d: %v", fid, delErr))
+		}
+	}
+}
+
+func (o *Orchestrator) currentTime() time.Time {
+	if o.now != nil {
+		return o.now()
+	}
+	return time.Now()
+}
+
+func (o *Orchestrator) shouldDeferDeletion(entry anilist.MediaListEntry, target, title string) bool {
+	if o.cfg.DeleteGraceMinutes <= 0 || entry.UpdatedAt <= 0 {
+		return false
+	}
+	grace := time.Duration(o.cfg.DeleteGraceMinutes) * time.Minute
+	elapsed := o.currentTime().Sub(time.Unix(entry.UpdatedAt, 0))
+	if elapsed >= grace {
+		return false
+	}
+	if elapsed < 0 {
+		log.Printf("deferring %s deletion for %q (AniList %d): updatedAt is ahead of local clock", target, title, entry.Media.ID)
+	} else {
+		log.Printf("deferring %s deletion for %q (AniList %d): grace period has %s remaining", target, title, entry.Media.ID, (grace - elapsed).Round(time.Second))
+	}
+	return true
+}
+
+func (o *Orchestrator) isCleanupStatus(status anilist.MediaListStatus, decision router.RouteDecision) bool {
+	if status == anilist.StatusDropped {
+		return o.cfg.UnmonitorDropped || o.cfg.DeleteDropped
+	}
+	if status == anilist.StatusCompleted {
+		if o.cfg.UnmonitorCompleted || o.cfg.DeleteCompleted {
+			return true
+		}
+		return decision == router.RouteSonarr && (o.cfg.UnmonitorWatched || o.cfg.DeleteWatched)
+	}
+	return false
 }
 
 func (o *Orchestrator) configuredStatuses(series, movies []anilist.MediaListStatus) []anilist.MediaListStatus {
 	statuses := slices.Concat(series, movies)
 	for _, status := range []anilist.MediaListStatus{anilist.StatusDropped, anilist.StatusCompleted} {
-		if o.isCleanupStatus(status) {
+		if o.isCleanupStatus(status, router.RouteSonarr) || o.isCleanupStatus(status, router.RouteRadarr) {
 			statuses = append(statuses, status)
 		}
 	}

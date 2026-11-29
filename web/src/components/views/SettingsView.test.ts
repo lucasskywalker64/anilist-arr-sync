@@ -42,6 +42,7 @@ function baseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     dateToleranceDays: 14,
     confidenceThreshold: 0.6,
     unmonitorDropped: false,
+    deleteGraceMinutes: 60,
     firstRunDryRun: false,
     sonarrUrl: 'http://localhost:8989',
     sonarrApiKey: '******',
@@ -568,6 +569,44 @@ it('sends Http when Proxy is enabled over a stored empty proxyType and stays cle
     expect.objectContaining({
       useProxy: true,
       proxyType: 'Http',
+    }),
+  );
+});
+
+it('shows Delete Grace Period (Minutes) behind Advanced toggle and saves updates', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ deleteGraceMinutes: 60 }));
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'sync' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input').value).toBe('4'),
+  );
+
+  // Hidden until Advanced is toggled on
+  expect(
+    [...document.querySelectorAll('.formGroup')].some((g) =>
+      g.textContent?.includes('Delete Grace Period (Minutes)'),
+    ),
+  ).toBe(false);
+
+  const advancedBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Advanced'),
+  )!;
+  advancedBtn.click();
+  await tick();
+
+  const graceInput = findGroupControl<HTMLInputElement>('Delete Grace Period (Minutes)', 'input');
+  expect(graceInput.value).toBe('60');
+
+  graceInput.value = '90';
+  graceInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(component.hasUnsavedChanges()).toBe(true);
+
+  await expect(component.saveConfig()).resolves.toBe(true);
+  expect(api.updateConfig).toHaveBeenCalledWith(
+    expect.objectContaining({
+      deleteGraceMinutes: 90,
     }),
   );
 });

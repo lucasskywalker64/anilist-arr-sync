@@ -342,6 +342,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"deleteCompleted":               sanitized.DeleteCompleted,
 		"unmonitorWatched":              sanitized.UnmonitorWatched,
 		"deleteWatched":                 sanitized.DeleteWatched,
+		"deleteGraceMinutes":            sanitized.DeleteGraceMinutes,
 		"firstRunDryRun":                sanitized.FirstRunDryRun,
 	}
 
@@ -539,6 +540,13 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			if b, ok := v.(bool); ok {
 				next.DeleteWatched = b
 			}
+		case "deletegraceminutes":
+			num, ok := v.(float64)
+			if !ok || float64(int(num)) != num {
+				s.writeJSONError(w, http.StatusBadRequest, "delete grace period must be a whole number of minutes")
+				return
+			}
+			next.DeleteGraceMinutes = int(num)
 		case "firstrundryrun":
 			if b, ok := v.(bool); ok {
 				next.FirstRunDryRun = b

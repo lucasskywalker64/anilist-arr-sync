@@ -55,6 +55,7 @@ func TestNewDefault(t *testing.T) {
 	check("DeleteCompleted", cfg.DeleteCompleted, false)
 	check("UnmonitorWatched", cfg.UnmonitorWatched, false)
 	check("DeleteWatched", cfg.DeleteWatched, false)
+	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 60)
 	check("FirstRunDryRun", cfg.FirstRunDryRun, true)
 
 	if err := cfg.Validate(); err != nil {
@@ -213,6 +214,20 @@ func TestConfigValidation(t *testing.T) {
 				c.DateToleranceDays = -1
 			},
 			wantError: "DateToleranceDays cannot be negative",
+		},
+		{
+			name: "negative delete grace minutes",
+			modify: func(c *config.Config) {
+				c.DeleteGraceMinutes = -1
+			},
+			wantError: "DeleteGraceMinutes cannot be negative",
+		},
+		{
+			name: "delete grace minutes duration overflow",
+			modify: func(c *config.Config) {
+				c.DeleteGraceMinutes = math.MaxInt
+			},
+			wantError: "DeleteGraceMinutes exceeds maximum duration",
 		},
 		{
 			name: "confidence threshold above 1",

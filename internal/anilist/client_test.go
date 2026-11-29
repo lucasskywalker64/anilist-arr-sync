@@ -1206,3 +1206,75 @@ func TestFetchWatchlist_CountryOfOrigin(t *testing.T) {
 		t.Errorf("entries[2].Media.CountryOfOrigin = %q, want empty string", entries[2].Media.CountryOfOrigin)
 	}
 }
+
+func TestFetchWatchlist_UnmarshalsUpdatedAt(t *testing.T) {
+	var capturedQuery string
+	const wantUpdatedAt int64 = 1735689600
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		capturedQuery, _ = req["query"].(string)
+
+		resp := map[string]any{
+			"data": map[string]any{
+				"MediaListCollection": map[string]any{
+					"hasNextChunk": false,
+					"lists": []map[string]any{
+						{
+							"name":   "Watching",
+							"status": "CURRENT",
+							"entries": []map[string]any{
+								{
+									"id":        1,
+									"status":    "CURRENT",
+									"progress":  5,
+									"updatedAt": wantUpdatedAt,
+									"media": map[string]any{
+										"id":     101,
+										"format": "TV",
+										"status": "RELEASING",
+										"title":  map[string]any{"romaji": "Timed Anime"},
+									},
+								},
+								{
+									"id":       2,
+									"status":   "COMPLETED",
+									"progress": 12,
+									"media": map[string]any{
+										"id":     102,
+										"format": "TV",
+										"status": "FINISHED",
+										"title":  map[string]any{"romaji": "No Timestamp Anime"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000))
+	entries, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(capturedQuery, "updatedAt") {
+		t.Errorf("expected GraphQL query to select updatedAt, got:\n%s", capturedQuery)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(entries))
+	}
+	if entries[0].UpdatedAt != wantUpdatedAt {
+		t.Errorf("entries[0].UpdatedAt = %d, want %d", entries[0].UpdatedAt, wantUpdatedAt)
+	}
+	if entries[1].UpdatedAt != 0 {
+		t.Errorf("entries[1].UpdatedAt = %d, want 0", entries[1].UpdatedAt)
+	}
+}

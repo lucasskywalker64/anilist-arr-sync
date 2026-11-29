@@ -130,10 +130,11 @@ func (m Media) CoverImageURL() string {
 
 // MediaListEntry represents an individual entry in a user's AniList media collection.
 type MediaListEntry struct {
-	ID       int             `json:"id"`
-	Status   MediaListStatus `json:"status"`
-	Progress int             `json:"progress"`
-	Media    Media           `json:"media"`
+	ID        int             `json:"id"`
+	Status    MediaListStatus `json:"status"`
+	Progress  int             `json:"progress"`
+	UpdatedAt int64           `json:"updatedAt"`
+	Media     Media           `json:"media"`
 }
 
 // MediaListOverviewEntry represents minimal user watchlist status and progress.
@@ -378,6 +379,7 @@ query ($userName: String, $type: MediaType, $statusIn: [MediaListStatus], $chunk
         id
         status
         progress
+        updatedAt
         media {
           id
           idMal
