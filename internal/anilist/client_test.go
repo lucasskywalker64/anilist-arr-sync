@@ -1265,6 +1265,7 @@ func TestFetchWatchlist_UnmarshalsUpdatedAt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	server.Close()
 	if !strings.Contains(capturedQuery, "updatedAt") {
 		t.Errorf("expected GraphQL query to select updatedAt, got:\n%s", capturedQuery)
 	}

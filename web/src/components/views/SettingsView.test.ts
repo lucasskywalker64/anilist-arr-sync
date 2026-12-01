@@ -584,7 +584,7 @@ it('shows Delete Grace Period (Minutes) behind Advanced toggle and saves updates
 
   // Hidden until Advanced is toggled on
   expect(
-    [...document.querySelectorAll('.formGroup')].some((g) =>
+    [...document.querySelectorAll('.group')].some((g) =>
       g.textContent?.includes('Delete Grace Period (Minutes)'),
     ),
   ).toBe(false);
