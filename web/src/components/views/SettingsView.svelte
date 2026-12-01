@@ -1189,6 +1189,23 @@
             />
           </FormGroup>
 
+          {#if showAdvanced}
+            <FormGroup
+              label="Delete Grace Period (Minutes)"
+              helpText="Wait this many minutes after an AniList update before deleting files in Sonarr/Radarr (0 disables deferral)"
+              isAdvanced={true}
+              isDirty={isFieldDirty("deleteGraceMinutes")}
+            >
+              <input
+                type="number"
+                class="formInput"
+                min="0"
+                step="1"
+                bind:value={formConfig.deleteGraceMinutes}
+              />
+            </FormGroup>
+          {/if}
+
           <FormGroup
             label="First Run Dry Run"
             helpText="Stage all actions for approval on the first sync cycle instead of applying immediately"

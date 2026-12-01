@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
@@ -703,4 +704,395 @@ func TestCleanup_DelayedEpisodesRetainSearch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanup_WatchedRulesOnCompleted(t *testing.T) {
+	newSync := func(t *testing.T, entries []anilist.MediaListEntry) (*Orchestrator, *cleanupLibrary) {
+		t.Helper()
+		o, lib := newCleanupTest(t)
+		o.cfg.AniListUsername = "user"
+		o.cfg.AniListTvStatus = "CURRENT"
+		o.cfg.AniListMovieStatus = "CURRENT"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+				"lists":        []any{map[string]any{"status": "COMPLETED", "entries": entries}},
+				"hasNextChunk": false,
+			}}})
+		}))
+		t.Cleanup(srv.Close)
+		o.al = anilist.NewClient(srv.URL)
+		if err := o.db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (100, 'SERIES', 10, '1')`); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tmdb_id) VALUES (200, 'MOVIE', 20)`)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return o, lib
+	}
+
+	completedSeries := anilist.MediaListEntry{
+		Status:   anilist.StatusCompleted,
+		Progress: 2,
+		Media:    anilist.Media{ID: 100, Format: "TV", Title: anilist.MediaTitle{Romaji: "Anime"}},
+	}
+	completedMovie := anilist.MediaListEntry{
+		Status:   anilist.StatusCompleted,
+		Progress: 1,
+		Media:    anilist.Media{ID: 200, Format: "MOVIE", Title: anilist.MediaTitle{Romaji: "Movie"}},
+	}
+
+	t.Run("DeleteWatched deletes final episode on COMPLETED without touching Radarr movie", func(t *testing.T) {
+		o, lib := newSync(t, []anilist.MediaListEntry{completedSeries, completedMovie})
+		o.cfg.DeleteWatched = true
+		lib.episodes[0].HasFile, lib.episodes[0].EpisodeFileID = false, 0
+
+		report, err := o.Sync(context.Background(), TriggerManualWeb)
+		if err != nil || len(report.Errors) != 0 {
+			t.Fatalf("sync failed: report=%+v err=%v", report, err)
+		}
+		want := []string{"DELETE /api/v3/episodefile/102"}
+		if !reflect.DeepEqual(lib.calls, want) {
+			t.Fatalf("calls = %v, want %v", lib.calls, want)
+		}
+		if !lib.movie.Monitored {
+			t.Fatal("Radarr movie should remain monitored")
+		}
+	})
+
+	t.Run("UnmonitorWatched unmonitors final episode on COMPLETED without touching Radarr movie", func(t *testing.T) {
+		o, lib := newSync(t, []anilist.MediaListEntry{completedSeries, completedMovie})
+		o.cfg.UnmonitorWatched = true
+		lib.episodes[0].Monitored = false
+
+		report, err := o.Sync(context.Background(), TriggerManualWeb)
+		if err != nil || len(report.Errors) != 0 {
+			t.Fatalf("sync failed: report=%+v err=%v", report, err)
+		}
+		want := []string{"PUT /api/v3/episode/monitor"}
+		if !reflect.DeepEqual(lib.calls, want) {
+			t.Fatalf("calls = %v, want %v", lib.calls, want)
+		}
+		if lib.episodes[1].Monitored {
+			t.Fatal("final episode should be unmonitored on COMPLETED")
+		}
+		if !lib.movie.Monitored {
+			t.Fatal("Radarr movie should remain monitored")
+		}
+	})
+
+	t.Run("UnmonitorCompleted with DeleteWatched unmonitors season and deletes watched files", func(t *testing.T) {
+		o, lib := newSync(t, []anilist.MediaListEntry{completedSeries})
+		o.cfg.UnmonitorCompleted = true
+		o.cfg.DeleteWatched = true
+
+		report, err := o.Sync(context.Background(), TriggerManualWeb)
+		if err != nil || len(report.Errors) != 0 {
+			t.Fatalf("sync failed: report=%+v err=%v", report, err)
+		}
+		want := []string{"PUT /api/v3/series", "DELETE /api/v3/episodefile/101", "DELETE /api/v3/episodefile/102"}
+		if !reflect.DeepEqual(lib.calls, want) {
+			t.Fatalf("calls = %v, want %v", lib.calls, want)
+		}
+	})
+
+	t.Run("Completed and watched rules together do not duplicate calls", func(t *testing.T) {
+		o, lib := newSync(t, []anilist.MediaListEntry{completedSeries})
+		o.cfg.UnmonitorCompleted, o.cfg.DeleteCompleted = true, true
+		o.cfg.UnmonitorWatched, o.cfg.DeleteWatched = true, true
+
+		report, err := o.Sync(context.Background(), TriggerManualWeb)
+		if err != nil || len(report.Errors) != 0 {
+			t.Fatalf("sync failed: report=%+v err=%v", report, err)
+		}
+		want := []string{"PUT /api/v3/series", "DELETE /api/v3/episodefile/101", "DELETE /api/v3/episodefile/102"}
+		if !reflect.DeepEqual(lib.calls, want) {
+			t.Fatalf("calls = %v, want %v", lib.calls, want)
+		}
+	})
+
+	t.Run("Mapped COMPLETED series absent from Sonarr is not added when only watched rules are enabled", func(t *testing.T) {
+		o, lib := newSync(t, []anilist.MediaListEntry{completedSeries})
+		o.cfg.UnmonitorWatched, o.cfg.DeleteWatched = true, true
+		lib.newSeries = true
+
+		report, err := o.Sync(context.Background(), TriggerManualWeb)
+		if err != nil || len(report.Errors) != 0 || len(lib.calls) != 0 {
+			t.Fatalf("missing completed series should not be added: report=%+v calls=%v err=%v", report, lib.calls, err)
+		}
+	})
+}
+
+func TestCleanup_HistoricalUnmappedCompletedWithWatchedOnly(t *testing.T) {
+	o, lib := newCleanupTest(t)
+	o.cfg.AniListUsername = "user"
+	o.cfg.AniListTvStatus = "CURRENT"
+	o.cfg.UnmonitorWatched = true
+	o.cfg.DeleteWatched = true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+			"lists":        []any{map[string]any{"status": "COMPLETED", "entries": []anilist.MediaListEntry{cleanupEntry(anilist.StatusCompleted)}}},
+			"hasNextChunk": false,
+		}}})
+	}))
+	defer srv.Close()
+	o.al = anilist.NewClient(srv.URL)
+
+	report, err := o.Sync(context.Background(), TriggerManualWeb)
+	if err != nil || report.QueuedReview != 0 || len(lib.calls) != 0 {
+		t.Fatalf("historical completed entry added or queued: report=%+v calls=%v err=%v", report, lib.calls, err)
+	}
+	if err := o.db.Read(context.Background(), func(ctx context.Context, q storage.Querier) error {
+		var count int
+		if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM review_queue").Scan(&count); err != nil {
+			return err
+		}
+		if count != 0 {
+			t.Errorf("historical completed title persisted in review_queue")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanup_DeletionGracePeriod(t *testing.T) {
+	baseNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("defers deletion within grace window across all paths then deletes after grace elapses", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			status          anilist.MediaListStatus
+			format          string
+			progress        int
+			configure       func(*config.Config)
+			wantFirstCalls  []string
+			wantSecondCalls []string
+		}{
+			{
+				name:     "Sonarr DeleteWatched on CURRENT",
+				status:   anilist.StatusCurrent,
+				format:   "TV",
+				progress: 1,
+				configure: func(c *config.Config) {
+					c.UnmonitorWatched = true
+					c.DeleteWatched = true
+				},
+				wantFirstCalls:  []string{"PUT /api/v3/episode/monitor"},
+				wantSecondCalls: []string{"DELETE /api/v3/episodefile/101"},
+			},
+			{
+				name:     "Sonarr DeleteWatched on COMPLETED",
+				status:   anilist.StatusCompleted,
+				format:   "TV",
+				progress: 2,
+				configure: func(c *config.Config) {
+					c.UnmonitorWatched = true
+					c.DeleteWatched = true
+				},
+				wantFirstCalls:  []string{"PUT /api/v3/episode/monitor"},
+				wantSecondCalls: []string{"DELETE /api/v3/episodefile/101", "DELETE /api/v3/episodefile/102"},
+			},
+			{
+				name:     "Sonarr DeleteCompleted",
+				status:   anilist.StatusCompleted,
+				format:   "TV",
+				progress: 2,
+				configure: func(c *config.Config) {
+					c.UnmonitorCompleted = true
+					c.DeleteCompleted = true
+				},
+				wantFirstCalls:  []string{"PUT /api/v3/series"},
+				wantSecondCalls: []string{"DELETE /api/v3/episodefile/101", "DELETE /api/v3/episodefile/102"},
+			},
+			{
+				name:     "Sonarr DeleteDropped",
+				status:   anilist.StatusDropped,
+				format:   "TV",
+				progress: 1,
+				configure: func(c *config.Config) {
+					c.UnmonitorDropped = true
+					c.DeleteDropped = true
+				},
+				wantFirstCalls:  []string{"PUT /api/v3/series"},
+				wantSecondCalls: []string{"DELETE /api/v3/episodefile/101", "DELETE /api/v3/episodefile/102"},
+			},
+			{
+				name:     "Radarr DeleteCompleted",
+				status:   anilist.StatusCompleted,
+				format:   "MOVIE",
+				progress: 1,
+				configure: func(c *config.Config) {
+					c.UnmonitorCompleted = true
+					c.DeleteCompleted = true
+				},
+				wantFirstCalls:  []string{"PUT /api/v3/movie"},
+				wantSecondCalls: []string{"DELETE /api/v3/moviefile/200"},
+			},
+			{
+				name:     "Radarr DeleteDropped",
+				status:   anilist.StatusDropped,
+				format:   "MOVIE",
+				progress: 1,
+				configure: func(c *config.Config) {
+					c.UnmonitorDropped = true
+					c.DeleteDropped = true
+				},
+				wantFirstCalls:  []string{"PUT /api/v3/movie"},
+				wantSecondCalls: []string{"DELETE /api/v3/moviefile/200"},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				o, lib := newCleanupTest(t)
+				now := baseNow
+				o.now = func() time.Time { return now }
+				o.cfg.AniListUsername = "user"
+				o.cfg.DeleteGraceMinutes = 60
+				tc.configure(o.cfg)
+
+				entry := anilist.MediaListEntry{
+					Status:    tc.status,
+					Progress:  tc.progress,
+					UpdatedAt: baseNow.Add(-10 * time.Minute).Unix(),
+					Media:     anilist.Media{ID: 100, Format: tc.format, Title: anilist.MediaTitle{Romaji: "Grace Title"}},
+				}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+						"lists":        []any{map[string]any{"status": string(tc.status), "entries": []anilist.MediaListEntry{entry}}},
+						"hasNextChunk": false,
+					}}})
+				}))
+				defer srv.Close()
+				o.al = anilist.NewClient(srv.URL)
+				if err := o.db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+					if tc.format == "MOVIE" {
+						_, err := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tmdb_id) VALUES (100, 'MOVIE', 20)`)
+						return err
+					}
+					_, err := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (100, 'SERIES', 10, '1')`)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				// First sync: 10m after updatedAt (within 60m grace window)
+				report, err := o.Sync(context.Background(), TriggerScheduled)
+				if err != nil || len(report.Errors) != 0 {
+					t.Fatalf("first sync failed: report=%+v err=%v", report, err)
+				}
+				if !reflect.DeepEqual(lib.calls, tc.wantFirstCalls) {
+					t.Fatalf("within grace window: calls = %v, want %v", lib.calls, tc.wantFirstCalls)
+				}
+
+				// Second sync: exactly 60m after updatedAt (grace elapsed)
+				lib.calls = nil
+				now = baseNow.Add(50 * time.Minute)
+				report, err = o.Sync(context.Background(), TriggerScheduled)
+				if err != nil || len(report.Errors) != 0 {
+					t.Fatalf("second sync failed: report=%+v err=%v", report, err)
+				}
+				if !reflect.DeepEqual(lib.calls, tc.wantSecondCalls) {
+					t.Fatalf("after grace elapsed: calls = %v, want %v", lib.calls, tc.wantSecondCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("zero grace minutes and missing updatedAt delete immediately", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			grace     int
+			updatedAt int64
+		}{
+			{name: "grace disabled", grace: 0, updatedAt: baseNow.Add(-1 * time.Minute).Unix()},
+			{name: "missing updatedAt", grace: 60, updatedAt: 0},
+			{name: "negative updatedAt", grace: 60, updatedAt: -1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				o, lib := newCleanupTest(t)
+				o.now = func() time.Time { return baseNow }
+				o.cfg.DeleteGraceMinutes = tc.grace
+				o.cfg.DeleteWatched = true
+				entry := cleanupEntry(anilist.StatusCurrent)
+				entry.UpdatedAt = tc.updatedAt
+
+				report := &SyncReport{}
+				o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+				want := []string{"DELETE /api/v3/episodefile/101"}
+				if !reflect.DeepEqual(lib.calls, want) || len(report.Errors) != 0 {
+					t.Fatalf("calls = %v errors = %v, want %v", lib.calls, report.Errors, want)
+				}
+			})
+		}
+	})
+
+	t.Run("future updatedAt clock skew defers safely", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			updatedAt int64
+		}{
+			{name: "near future", updatedAt: baseNow.Add(15 * time.Minute).Unix()},
+			{name: "extreme future overflow guard", updatedAt: baseNow.UnixMilli()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				o, lib := newCleanupTest(t)
+				o.now = func() time.Time { return baseNow }
+				o.cfg.DeleteGraceMinutes = 60
+				o.cfg.DeleteCompleted = true
+				entry := cleanupEntry(anilist.StatusCompleted)
+				entry.UpdatedAt = tc.updatedAt
+
+				report := &SyncReport{}
+				o.dispatchRadarr(context.Background(), entry, &resolver.Result{TargetID: 20}, report)
+				if len(lib.calls) != 0 || len(report.Errors) != 0 {
+					t.Fatalf("future updatedAt was not deferred: calls=%v errors=%v", lib.calls, report.Errors)
+				}
+			})
+		}
+	})
+
+	t.Run("dry run stages deletions within grace window and staged apply is not blocked", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.now = func() time.Time { return baseNow }
+		o.cfg.FirstRunDryRun = true
+		o.cfg.DeleteGraceMinutes = 60
+		o.cfg.UnmonitorWatched, o.cfg.DeleteWatched = true, true
+		o.cfg.UnmonitorCompleted, o.cfg.DeleteCompleted = true, true
+
+		seriesEntry := cleanupEntry(anilist.StatusCurrent)
+		seriesEntry.UpdatedAt = baseNow.Add(-5 * time.Minute).Unix()
+		movieEntry := cleanupEntry(anilist.StatusCompleted)
+		movieEntry.Media.ID = 200
+		movieEntry.Media.Format = "MOVIE"
+		movieEntry.UpdatedAt = baseNow.Add(-5 * time.Minute).Unix()
+
+		o.dispatchSonarr(context.Background(), seriesEntry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, &SyncReport{})
+		o.dispatchRadarr(context.Background(), movieEntry, &resolver.Result{TargetID: 20}, &SyncReport{})
+
+		actions, err := o.GetStagedActions(context.Background(), StagedStatusPending)
+		if err != nil || len(actions) != 4 {
+			t.Fatalf("expected 4 staged actions (unmonitor+delete for sonarr and radarr), got %d err=%v", len(actions), err)
+		}
+		for _, act := range actions {
+			if err := o.ApplyStagedAction(context.Background(), act.ID); err != nil {
+				t.Fatalf("ApplyStagedAction(%d %s) blocked or failed: %v", act.ID, act.ActionType, err)
+			}
+		}
+		want := []string{
+			"PUT /api/v3/episode/monitor",
+			"DELETE /api/v3/episodefile/101",
+			"PUT /api/v3/movie",
+			"DELETE /api/v3/moviefile/200",
+		}
+		if !reflect.DeepEqual(lib.calls, want) {
+			t.Fatalf("staged apply calls = %v, want %v", lib.calls, want)
+		}
+	})
 }

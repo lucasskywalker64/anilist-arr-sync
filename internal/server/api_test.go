@@ -257,6 +257,9 @@ func TestConfigEndpoints(t *testing.T) {
 			t.Errorf("expected GET /api/v1/config to include field %s", field)
 		}
 	}
+	if returnedCfg["deleteGraceMinutes"] != float64(60) {
+		t.Errorf("expected deleteGraceMinutes to default to 60, got %v", returnedCfg["deleteGraceMinutes"])
+	}
 	for _, field := range []string{"sonarrSearchOnAdd", "radarrSearchOnAdd"} {
 		if returnedCfg[field] != false {
 			t.Errorf("expected %s to default to false, got %v", field, returnedCfg[field])
@@ -275,6 +278,7 @@ func TestConfigEndpoints(t *testing.T) {
 		"deleteCompleted":    true,
 		"unmonitorWatched":   true,
 		"deleteWatched":      true,
+		"deleteGraceMinutes": 90,
 		"sonarrSearchOnAdd":  true,
 		"radarrSearchOnAdd":  true,
 		"aniListTvStatus":    "CURRENT,PLANNING",
@@ -304,12 +308,18 @@ func TestConfigEndpoints(t *testing.T) {
 	if !srv.cfg.UnmonitorCompleted || !srv.cfg.DeleteDropped || !srv.cfg.DeleteCompleted || !srv.cfg.UnmonitorWatched || !srv.cfg.DeleteWatched {
 		t.Errorf("expected cleanup and pruning settings to be true, got %+v", srv.cfg)
 	}
+	if srv.cfg.DeleteGraceMinutes != 90 {
+		t.Errorf("expected deleteGraceMinutes to be 90, got %d", srv.cfg.DeleteGraceMinutes)
+	}
 	if !srv.cfg.SonarrSearchOnAdd || !srv.cfg.RadarrSearchOnAdd {
 		t.Error("expected search on add to be enabled for both services")
 	}
 	persisted, err := config.Load(configPath, nil)
 	if err != nil || !persisted.SonarrSearchOnAdd || !persisted.RadarrSearchOnAdd {
 		t.Fatalf("search on add settings were not saved: %v", err)
+	}
+	if persisted.DeleteGraceMinutes != 90 {
+		t.Errorf("expected persisted DeleteGraceMinutes to be 90, got %d", persisted.DeleteGraceMinutes)
 	}
 	if persisted.AniListTvStatus != "CURRENT,PLANNING" || persisted.AniListMovieStatus != "COMPLETED" {
 		t.Error("AniList status selections were not saved")
@@ -361,6 +371,8 @@ func TestConfigRejectsUnusableRuntimeSettings(t *testing.T) {
 		{"ProxyHostname", `{"useProxy":true,"proxyHostname":"   "}`},
 		{"ProxyPort", `{"useProxy":true,"proxyHostname":"proxy.example","proxyPort":0}`},
 		{"ProxyPort", `{"useProxy":true,"proxyHostname":"proxy.example","proxyPort":65536}`},
+		{"DeleteGraceMinutes", `{"deleteGraceMinutes":-1}`},
+		{"delete grace period", `{"deleteGraceMinutes":1.5}`},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.xml")

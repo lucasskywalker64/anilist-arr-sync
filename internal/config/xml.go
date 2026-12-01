@@ -171,6 +171,7 @@ type xmlConfig struct {
 	DeleteCompleted     string  `xml:"DeleteCompleted"`
 	UnmonitorWatched    string  `xml:"UnmonitorWatched"`
 	DeleteWatched       string  `xml:"DeleteWatched"`
+	DeleteGraceMinutes  int     `xml:"DeleteGraceMinutes"`
 	FirstRunDryRun      string  `xml:"FirstRunDryRun"`
 }
 
@@ -267,6 +268,7 @@ func (c *Config) ToXML() ([]byte, error) {
 		DeleteCompleted:               formatBool(c.DeleteCompleted),
 		UnmonitorWatched:              formatBool(c.UnmonitorWatched),
 		DeleteWatched:                 formatBool(c.DeleteWatched),
+		DeleteGraceMinutes:            c.DeleteGraceMinutes,
 		FirstRunDryRun:                formatBool(c.FirstRunDryRun),
 	}
 

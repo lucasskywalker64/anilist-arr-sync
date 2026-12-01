@@ -111,6 +111,7 @@ type Config struct {
 	DeleteCompleted     bool    `xml:"DeleteCompleted"`
 	UnmonitorWatched    bool    `xml:"UnmonitorWatched"`
 	DeleteWatched       bool    `xml:"DeleteWatched"`
+	DeleteGraceMinutes  int     `xml:"DeleteGraceMinutes"`
 	FirstRunDryRun      bool    `xml:"FirstRunDryRun"`
 }
 
@@ -179,6 +180,7 @@ func NewDefault() *Config {
 		DeleteCompleted:            false,
 		UnmonitorWatched:           false,
 		DeleteWatched:              false,
+		DeleteGraceMinutes:         60,
 		FirstRunDryRun:             true,
 	}
 }
@@ -387,6 +389,8 @@ func (c *Config) Validate() error {
 	check(c.BackupInterval > 0, "BackupInterval must be greater than 0, got %d", c.BackupInterval)
 	check(c.BackupInterval <= int((1<<63-1)/(24*time.Hour)), "BackupInterval exceeds maximum duration, got %d", c.BackupInterval)
 	check(c.DateToleranceDays >= 0, "DateToleranceDays cannot be negative, got %d", c.DateToleranceDays)
+	check(c.DeleteGraceMinutes >= 0, "DeleteGraceMinutes cannot be negative, got %d", c.DeleteGraceMinutes)
+	check(c.DeleteGraceMinutes <= int((1<<63-1)/time.Minute), "DeleteGraceMinutes exceeds maximum duration, got %d", c.DeleteGraceMinutes)
 	check(!math.IsNaN(c.ConfidenceThreshold) && c.ConfidenceThreshold >= 0.0 && c.ConfidenceThreshold <= 1.0, "ConfidenceThreshold must be between 0.0 and 1.0, got %f", c.ConfidenceThreshold)
 
 	if err := errors.Join(errs...); err != nil {

@@ -92,6 +92,7 @@ func TestApplyEnv_Overrides(t *testing.T) {
 		"ANILIST_SYNC__SYNC__DELETECOMPLETED=true",
 		"ANILIST_SYNC__SYNC__UNMONITORWATCHED=true",
 		"ANILIST_SYNC__SYNC__DELETEWATCHED=true",
+		"ANILIST_SYNC__SYNC__DELETEGRACEMINUTES=90",
 		"ANILIST_SYNC__SYNC__FIRSTRUNDRYRUN=false",
 	}
 
@@ -125,6 +126,7 @@ func TestApplyEnv_Overrides(t *testing.T) {
 	check("DeleteCompleted", cfg.DeleteCompleted, true)
 	check("UnmonitorWatched", cfg.UnmonitorWatched, true)
 	check("DeleteWatched", cfg.DeleteWatched, true)
+	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 90)
 	check("FirstRunDryRun", cfg.FirstRunDryRun, false)
 
 	if err := cfg.Validate(); err != nil {
