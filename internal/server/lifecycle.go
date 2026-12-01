@@ -7,10 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"runtime"
 	"strconv"
-	"strings"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/updater"
@@ -28,15 +26,7 @@ const (
 
 // IsContainerized detects Docker, Podman, environment flags, and configured mode.
 func IsContainerized(updateMechanism string) bool {
-	if strings.EqualFold(updateMechanism, "Docker") || os.Getenv("IN_DOCKER") != "" || os.Getenv("CONTAINER") != "" {
-		return true
-	}
-	for _, path := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if _, err := os.Stat(path); err == nil {
-			return true
-		}
-	}
-	return false
+	return config.IsContainerized(updateMechanism)
 }
 
 // WaitLifecycle blocks until an API or runtime signal requests a lifecycle action.

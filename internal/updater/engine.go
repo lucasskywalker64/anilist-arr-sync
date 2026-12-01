@@ -56,7 +56,13 @@ func Ownership(container bool) (string, string) {
 
 func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	cfg := e.Config()
-	owner, reason := Ownership(e.Container(cfg.UpdateMechanism))
+	container := false
+	if e.Container != nil {
+		container = e.Container(cfg.UpdateMechanism)
+	} else {
+		container = config.IsContainerized(cfg.UpdateMechanism)
+	}
+	owner, reason := Ownership(container)
 	s := Status{CurrentVersion: e.Current.Version, LatestVersion: e.Current.Version, Commit: e.Current.Commit,
 		Owner: owner, Reason: reason, LastCheckedAt: time.Now().UTC()}
 	if reason != "" {

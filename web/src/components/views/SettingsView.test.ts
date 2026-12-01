@@ -610,3 +610,75 @@ it('shows Delete Grace Period (Minutes) behind Advanced toggle and saves updates
     }),
   );
 });
+
+async function mountGeneralAdvancedSettings(overrides: Partial<AppConfig>) {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig(overrides));
+  component = new SettingsView({ target: document.body, props: { subTab: 'general' } });
+  await vi.waitFor(() => expect(findGroupControl<HTMLInputElement>('Port Number', 'input').value).toBe('7171'));
+
+  const advancedBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Advanced'))!;
+  advancedBtn.click();
+  await tick();
+
+  const findGroup = (labelText: string) =>
+    [...document.querySelectorAll('.group')].find(
+      (el) => el.querySelector('.label')?.textContent?.trim() === labelText,
+    )!;
+  return {
+    mechanismGroup: findGroup('Mechanism'),
+    automaticGroup: findGroup('Automatic'),
+  };
+}
+
+it('renders Mechanism as read-only Built-in and allows toggling Automatic on direct installs', async () => {
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+  const { mechanismGroup, automaticGroup } = await mountGeneralAdvancedSettings({
+    updateMechanism: 'BuiltIn',
+    updateAutomatically: false,
+  });
+
+  expect(mechanismGroup.querySelector('select')).toBeNull();
+  const mechanismInput = mechanismGroup.querySelector<HTMLInputElement>('input')!;
+  expect(mechanismInput.value).toBe('Built-in');
+  expect(mechanismInput.readOnly).toBe(true);
+  expect(mechanismInput.disabled).toBe(true);
+
+  expect(automaticGroup.querySelector('.warningText')).toBeNull();
+  const automaticCheckbox = automaticGroup.querySelector<HTMLElement>('[role="checkbox"]')!;
+  expect(automaticCheckbox.getAttribute('aria-disabled')).toBe('false');
+  expect(automaticCheckbox.getAttribute('aria-checked')).toBe('false');
+
+  automaticCheckbox.click();
+  await tick();
+  expect(automaticCheckbox.getAttribute('aria-checked')).toBe('true');
+
+  await expect(component!.saveConfig()).resolves.toBe(true);
+  expect(api.updateConfig).toHaveBeenCalledWith(
+    expect.objectContaining({ updateAutomatically: true }),
+  );
+  const submitted = vi.mocked(api.updateConfig).mock.calls[0][0];
+  expect(submitted).not.toHaveProperty('updateMechanism');
+});
+
+it('renders Mechanism as read-only Docker, disables Automatic, and shows Docker warning in containers', async () => {
+  const { mechanismGroup, automaticGroup } = await mountGeneralAdvancedSettings({
+    updateMechanism: 'Docker',
+    updateAutomatically: true,
+  });
+
+  expect(mechanismGroup.querySelector('select')).toBeNull();
+  const mechanismInput = mechanismGroup.querySelector<HTMLInputElement>('input')!;
+  expect(mechanismInput.value).toBe('Docker');
+  expect(mechanismInput.readOnly).toBe(true);
+  expect(mechanismInput.disabled).toBe(true);
+
+  expect(automaticGroup.querySelector('.warningText')?.textContent).toContain('Docker');
+  const automaticCheckbox = automaticGroup.querySelector<HTMLElement>('[role="checkbox"]')!;
+  expect(automaticCheckbox.getAttribute('aria-disabled')).toBe('true');
+  expect(automaticCheckbox.getAttribute('aria-checked')).toBe('false');
+
+  automaticCheckbox.click();
+  await tick();
+  expect(automaticCheckbox.getAttribute('aria-checked')).toBe('false');
+  expect(component!.hasUnsavedChanges()).toBe(false);
+});
