@@ -33,7 +33,7 @@ jobs:
           service_account: "github-pr-reviewer@${{ secrets.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
 
       - name: Run PR-Agent
-        uses: the-pr-agent/pr-agent@v0.47.0
+        uses: the-pr-agent/pr-agent@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           config.fallback_models: "[]"
