@@ -958,3 +958,46 @@ it('ignores stale in-flight auto-load responses if URL or API key changes before
   await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
   expect(document.body.textContent).toContain('Fresh Profile');
 });
+
+it('explains that cleanup rules are inactive when Arr Tag Name is blank', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ tagName: '' }));
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'sync' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input').value).toBe('4'),
+  );
+
+  const cleanupFieldSet = [...document.querySelectorAll('fieldset.fieldSet')].find(
+    (el) => el.querySelector('legend')?.textContent?.trim() === 'Cleanup Policy',
+  )!;
+  expect(cleanupFieldSet.textContent).toMatch(/Arr Tag Name is currently blank/i);
+  expect(cleanupFieldSet.textContent).toMatch(/inactive/i);
+  expect(cleanupFieldSet.textContent).not.toContain('anilist-sync');
+});
+
+it('re-attempts auto-load for services missing options when returning to the Servarr tab', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
+  vi.mocked(api.testServarr)
+    .mockResolvedValueOnce({
+      qualityProfiles: [{ id: 1, name: 'Anime HD' }],
+      rootFolders: [{ id: 1, path: '/tv' }],
+    })
+    .mockRejectedValueOnce(new Error('Radarr offline'))
+    .mockResolvedValueOnce({
+      qualityProfiles: [{ id: 2, name: 'Movies HD' }],
+      rootFolders: [{ id: 1, path: '/movies' }],
+    });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
+  await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Radarr offline'));
+  expect(api.testServarr).toHaveBeenCalledTimes(2);
+
+  // Switch away to Sync and return to Servarr -> Sonarr stays cached, Radarr auto-loads again and succeeds
+  component.$set({ subTab: 'sync' });
+  await tick();
+  component.$set({ subTab: 'servarr' });
+  await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
+  expect(api.testServarr).toHaveBeenCalledTimes(3);
+  expect(api.testServarr).toHaveBeenNthCalledWith(3, 'radarr', 'http://localhost:7878', '');
+});

@@ -24,7 +24,7 @@
   import FolderBrowserModal from "../common/FolderBrowserModal.svelte";
   import Alert from "../common/Alert.svelte";
   import Label from "../common/Label.svelte";
-  import AniListStatusPicker from "./AniListStatusPicker.svelte";
+  import AniListStatusPicker, { hasListStatus } from "./AniListStatusPicker.svelte";
   import CountryProfileOverrides from "./CountryProfileOverrides.svelte";
   import { api } from "../../lib/api";
   import type { AppConfig, NotificationItem, ServarrConnectionOptions } from "../../lib/types";
@@ -40,11 +40,22 @@
   ] as const;
   type ServarrService = (typeof servarrServices)[number];
 
-  let servarrOptions: Partial<Record<ServarrService["kind"], ServarrConnectionOptions>> = {};
-  let loadingServarr: Record<ServarrService["kind"], boolean> = { sonarr: false, radarr: false };
-  let servarrErrors: Partial<Record<ServarrService["kind"], string>> = {};
-  let servarrRequestIds: Record<ServarrService["kind"], number> = { sonarr: 0, radarr: 0 };
-  let autoLoadedServarr: Record<ServarrService["kind"], boolean> = { sonarr: false, radarr: false };
+  interface ServarrLoadState {
+    options?: ServarrConnectionOptions;
+    loading: boolean;
+    error?: string;
+    requestId: number;
+    autoLoaded: boolean;
+  }
+
+  function createServarrLoadState(requestId = 0): ServarrLoadState {
+    return { loading: false, requestId, autoLoaded: false };
+  }
+
+  let servarrState: Record<ServarrService["kind"], ServarrLoadState> = {
+    sonarr: createServarrLoadState(),
+    radarr: createServarrLoadState(),
+  };
   let overridesResetToken = 0;
 
   let savedConfig: AppConfig | null = null;
@@ -239,7 +250,10 @@
   async function loadConfig() {
     loading = true;
     errorMsg = "";
-    autoLoadedServarr = { sonarr: false, radarr: false };
+    servarrState = {
+      sonarr: createServarrLoadState(servarrState.sonarr.requestId + 1),
+      radarr: createServarrLoadState(servarrState.radarr.requestId + 1),
+    };
     try {
       const loaded = await api.getConfig();
       savedConfig = {
@@ -255,11 +269,20 @@
     }
   }
 
+  function patchServarrState(kind: ServarrService["kind"], patch: Partial<ServarrLoadState>) {
+    servarrState = {
+      ...servarrState,
+      [kind]: { ...servarrState[kind], ...patch },
+    };
+  }
+
   function clearServarrOptions(kind: ServarrService["kind"]) {
-    servarrRequestIds[kind] += 1;
-    loadingServarr = { ...loadingServarr, [kind]: false };
-    servarrOptions = { ...servarrOptions, [kind]: undefined };
-    servarrErrors = { ...servarrErrors, [kind]: undefined };
+    patchServarrState(kind, {
+      requestId: servarrState[kind].requestId + 1,
+      loading: false,
+      options: undefined,
+      error: undefined,
+    });
   }
 
   async function loadServarrOptions(service: ServarrService) {
@@ -267,30 +290,28 @@
     const key = formConfig[service.key]?.trim() ?? "";
     if (!url) return;
 
-    const requestId = ++servarrRequestIds[service.kind];
-    loadingServarr = { ...loadingServarr, [service.kind]: true };
-    servarrErrors = { ...servarrErrors, [service.kind]: undefined };
+    const requestId = servarrState[service.kind].requestId + 1;
+    patchServarrState(service.kind, { requestId, loading: true, error: undefined });
 
     const isCurrent = () =>
-      requestId === servarrRequestIds[service.kind] &&
+      requestId === servarrState[service.kind].requestId &&
       (formConfig[service.url]?.trim() ?? "") === url &&
       (formConfig[service.key]?.trim() ?? "") === key;
 
     try {
       const options = await api.testServarr(service.kind, url, key === "******" ? "" : key);
       if (isCurrent() && options) {
-        servarrOptions = { ...servarrOptions, [service.kind]: options };
+        patchServarrState(service.kind, { options });
       }
     } catch (err) {
       if (isCurrent()) {
-        servarrErrors = {
-          ...servarrErrors,
-          [service.kind]: err instanceof Error ? err.message : `Could not load ${service.name} options.`,
-        };
+        patchServarrState(service.kind, {
+          error: err instanceof Error ? err.message : `Could not load ${service.name} options.`,
+        });
       }
     } finally {
-      if (requestId === servarrRequestIds[service.kind]) {
-        loadingServarr = { ...loadingServarr, [service.kind]: false };
+      if (requestId === servarrState[service.kind].requestId) {
+        patchServarrState(service.kind, { loading: false });
       }
     }
   }
@@ -298,34 +319,38 @@
   function autoLoadConfiguredServarr() {
     if (!savedConfig) return;
     for (const service of servarrServices) {
-      if (autoLoadedServarr[service.kind]) continue;
-      autoLoadedServarr[service.kind] = true;
+      const state = servarrState[service.kind];
+      if (state.autoLoaded || state.options || state.loading) continue;
+      patchServarrState(service.kind, { autoLoaded: true });
       const url = formConfig[service.url]?.trim() ?? "";
       const key = formConfig[service.key]?.trim() ?? "";
-      if (url && key && !servarrOptions[service.kind]) {
+      if (url && key) {
         void loadServarrOptions(service);
       }
     }
   }
 
+  function resetServarrAutoLoadFlags() {
+    if (servarrState.sonarr.autoLoaded || servarrState.radarr.autoLoaded) {
+      servarrState = {
+        sonarr: { ...servarrState.sonarr, autoLoaded: false },
+        radarr: { ...servarrState.radarr, autoLoaded: false },
+      };
+    }
+  }
+
   $: if (subTab === "servarr" && savedConfig) {
     autoLoadConfiguredServarr();
+  } else if (subTab !== "servarr") {
+    resetServarrAutoLoadFlags();
   }
 
   const completedConflictMessage =
     "Completed cannot be selected in Series or Movie lists while Unmonitor Completed or Delete Completed Files is enabled.";
 
-  function hasAniListStatus(value: string | undefined, target: string): boolean {
-    return (value ?? "")
-      .toUpperCase()
-      .split(",")
-      .map((status) => status.trim())
-      .includes(target);
-  }
-
   $: completedListSelected =
-    hasAniListStatus(formConfig.aniListTvStatus, "COMPLETED") ||
-    hasAniListStatus(formConfig.aniListMovieStatus, "COMPLETED");
+    hasListStatus(formConfig.aniListTvStatus, "COMPLETED") ||
+    hasListStatus(formConfig.aniListMovieStatus, "COMPLETED");
   $: completedCleanupEnabled = Boolean(
     formConfig.unmonitorCompleted || formConfig.deleteCompleted,
   );
@@ -333,7 +358,7 @@
   $: completedDisabledStatuses = completedCleanupEnabled
     ? { COMPLETED: completedConflictMessage }
     : {};
-  $: effectiveTagName = formConfig.tagName?.trim() || "anilist-sync";
+  $: configuredTagName = formConfig.tagName?.trim() ?? "";
 
   let activeSavePromise: Promise<boolean> | null = null;
 
@@ -410,14 +435,10 @@
   function resetConfig() {
     if (savedConfig) {
       formConfig = JSON.parse(JSON.stringify(savedConfig));
-      servarrRequestIds = {
-        sonarr: servarrRequestIds.sonarr + 1,
-        radarr: servarrRequestIds.radarr + 1,
+      servarrState = {
+        sonarr: createServarrLoadState(servarrState.sonarr.requestId + 1),
+        radarr: createServarrLoadState(servarrState.radarr.requestId + 1),
       };
-      loadingServarr = { sonarr: false, radarr: false };
-      servarrOptions = {};
-      servarrErrors = {};
-      autoLoadedServarr = { sonarr: false, radarr: false };
       overridesResetToken += 1;
       formPassword = "";
       formPasswordConfirm = "";
@@ -1202,8 +1223,13 @@
 
         <FieldSet legend="Cleanup Policy">
           <div class="cleanupOverview">
-            Cleanup rules only modify Sonarr and Radarr items carrying the managed tag
-            <code>{effectiveTagName}</code> (configured under Settings &gt; Servarr &gt; Arr Tag Name).
+            {#if configuredTagName}
+              Cleanup rules only modify Sonarr and Radarr items carrying the managed tag
+              <code>{configuredTagName}</code> (configured under Settings &gt; Servarr &gt; Arr Tag Name).
+            {:else}
+              <strong>Arr Tag Name is currently blank</strong> (Settings &gt; Servarr &gt; Arr Tag Name),
+              so cleanup rules are inactive until a managed tag is configured.
+            {/if}
             Series and movie entries stay in Sonarr/Radarr and are never removed from your library.
             Delete options do not automatically unmonitor media; pair each Delete option with its
             matching Unmonitor option to prevent re-downloads.
@@ -1387,7 +1413,8 @@
           <option value="TW">Taiwan</option>
         </datalist>
         {#each servarrServices as service}
-          {@const options = servarrOptions[service.kind]}
+          {@const serviceState = servarrState[service.kind]}
+          {@const options = serviceState.options}
           <FieldSet legend={service.name}>
             <FormGroup label={`${service.name} URL`} forId={`${service.kind}-settings-url`}
               helpText={`Full base URL to your ${service.name} ${service.versions} server (e.g. http://localhost:${service.port})`} isDirty={isFieldDirty(service.url)}>
@@ -1401,11 +1428,11 @@
             </FormGroup>
             <FormGroup
               label="Connection options"
-              hasError={Boolean(servarrErrors[service.kind])}
-              errorMessage={servarrErrors[service.kind] ?? ""}
+              hasError={Boolean(serviceState.error)}
+              errorMessage={serviceState.error ?? ""}
             >
-              <Button disabled={loadingServarr[service.kind] || !formConfig[service.url]?.trim()} on:click={() => loadServarrOptions(service)}>
-                {loadingServarr[service.kind] ? 'Loading...' : `Load ${service.name} profiles and folders`}
+              <Button disabled={serviceState.loading || !formConfig[service.url]?.trim()} on:click={() => loadServarrOptions(service)}>
+                {serviceState.loading ? 'Loading...' : `Load ${service.name} profiles and folders`}
               </Button>
             </FormGroup>
             <FormGroup label="Quality Profile" forId={`${service.kind}-settings-profile`} isDirty={isFieldDirty(service.profile)}>

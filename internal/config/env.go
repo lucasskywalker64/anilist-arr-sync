@@ -17,7 +17,7 @@ func (c *Config) ApplyEnv(environ []string) error {
 		val     string
 	}
 	var perCountry []envEntry
-	var deferred []envEntry
+	var canonicalDryRun []envEntry
 
 	for _, entry := range environ {
 		key, value, found := strings.Cut(entry, "=")
@@ -38,7 +38,7 @@ func (c *Config) ApplyEnv(environ []string) error {
 			continue
 		}
 		if subKey == "SYNC__DRYRUNMODE" {
-			deferred = append(deferred, envEntry{origKey: key, subKey: subKey, val: val})
+			canonicalDryRun = append(canonicalDryRun, envEntry{origKey: key, subKey: subKey, val: val})
 			continue
 		}
 
@@ -47,7 +47,7 @@ func (c *Config) ApplyEnv(environ []string) error {
 		}
 	}
 
-	for _, e := range deferred {
+	for _, e := range canonicalDryRun {
 		if err := c.applyField(e.origKey, e.subKey, e.val); err != nil {
 			return err
 		}

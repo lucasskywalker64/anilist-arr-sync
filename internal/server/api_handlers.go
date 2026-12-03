@@ -13,13 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
@@ -673,7 +671,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		s.writeJSONError(w, http.StatusBadRequest, "invalid configuration: "+err.Error())
 		return
 	}
-	if err := validateCompletedCleanupConflict(next); err != nil {
+	if err := next.ValidateCompletedCleanupConflict(); err != nil {
 		s.writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -803,17 +801,6 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		"message":         "configuration updated",
 		"restartRequired": s.requiresRestart(next),
 	})
-}
-
-func validateCompletedCleanupConflict(cfg config.Config) error {
-	if !cfg.UnmonitorCompleted && !cfg.DeleteCompleted {
-		return nil
-	}
-	if slices.Contains(anilist.ParseListStatuses(cfg.AniListTvStatus), anilist.StatusCompleted) ||
-		slices.Contains(anilist.ParseListStatuses(cfg.AniListMovieStatus), anilist.StatusCompleted) {
-		return errors.New("cannot select Completed in Series or Movie lists while Unmonitor Completed or Delete Completed Files is enabled")
-	}
-	return nil
 }
 
 func parseQualityProfileOverridesJSON(v any) (config.CountryQualityProfiles, error) {

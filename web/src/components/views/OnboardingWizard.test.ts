@@ -188,3 +188,20 @@ it('reviews and saves Radarr preferences and a custom whole-hour sync interval',
   expect(submitted).not.toHaveProperty('firstRunDryRun');
   expect(api.restart).not.toHaveBeenCalled();
 });
+
+it('disables Completed list selection during onboarding when Completed cleanup rules are already enabled', async () => {
+  vi.mocked(api.testAniList).mockResolvedValue({ username: 'Viewer', avatarUrl: '', animeCount: 42, mangaCount: 2 });
+  vi.mocked(api.testServarr).mockResolvedValue({ qualityProfiles: [{ id: 7, name: 'HD' }], rootFolders: [{ id: 2, path: '/anime' }] });
+  mount({ unmonitorCompleted: true });
+
+  await click('Next');
+  await click('Verify Account');
+  await click('Next');
+  await click('Test Connection');
+  await click('Next');
+  await click('Next');
+
+  const completed = document.querySelector<HTMLInputElement>('input[value="COMPLETED"]')!;
+  expect(completed.disabled).toBe(true);
+  expect(document.body.textContent).toContain('Completed is disabled');
+});

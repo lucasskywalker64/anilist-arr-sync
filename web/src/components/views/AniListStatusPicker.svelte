@@ -7,10 +7,18 @@
     { value: 'REPEATING', label: 'Rewatching' },
   ];
 
+  function parseStatuses(value: string | undefined) {
+    return value?.toUpperCase().split(',').map(status => status.trim()) ?? [];
+  }
+
   function selectedStatuses(value: string | undefined) {
-    const configured = value?.toUpperCase().split(',').map(status => status.trim());
-    const selected = statuses.filter(status => configured?.includes(status.value));
+    const configured = parseStatuses(value);
+    const selected = statuses.filter(status => configured.includes(status.value));
     return selected.length ? selected : statuses.slice(0, 1);
+  }
+
+  export function hasListStatus(value: string | undefined, target: string): boolean {
+    return parseStatuses(value).includes(target.toUpperCase());
   }
 
   export function describeListStatuses(value: string | undefined) {

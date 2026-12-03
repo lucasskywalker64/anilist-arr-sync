@@ -33,6 +33,10 @@
   let radarrSearchOnAdd = config.radarrSearchOnAdd ?? false;
   let enableRadarr = Boolean(config.radarrUrl);
   let interval: number | undefined = config.syncIntervalHours ?? 4;
+  const completedCleanupEnabled = Boolean(config.unmonitorCompleted || config.deleteCompleted);
+  const completedDisabledStatuses = completedCleanupEnabled
+    ? { COMPLETED: 'Unavailable while Completed cleanup rules are enabled in Settings > Sync.' }
+    : {};
   let busy = false;
   let error = '';
   let saved = resume;
@@ -174,9 +178,12 @@
         <p>Continue to set up series synchronization only.</p>
       {/if}
     {:else if activeStep === 'Sync Preferences'}
-      <AniListStatusPicker label="Series lists" bind:value={seriesStatuses} />
+      <AniListStatusPicker label="Series lists" disabledStatuses={completedDisabledStatuses} bind:value={seriesStatuses} />
       {#if enableRadarr}
-        <AniListStatusPicker label="Movie lists" bind:value={movieStatuses} />
+        <AniListStatusPicker label="Movie lists" disabledStatuses={completedDisabledStatuses} bind:value={movieStatuses} />
+      {/if}
+      {#if completedCleanupEnabled}
+        <p>Completed is disabled because Completed cleanup rules are enabled in Settings &gt; Sync.</p>
       {/if}
       <p>Cleanup rules for Dropped, Completed, and watched episodes can be configured later in Settings &gt; Sync.</p>
       <label for="onboarding-interval">Sync interval (hours)</label>
