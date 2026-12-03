@@ -43,7 +43,7 @@ function baseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     confidenceThreshold: 0.6,
     unmonitorDropped: false,
     deleteGraceMinutes: 60,
-    firstRunDryRun: false,
+    dryRunMode: false,
     sonarrUrl: 'http://localhost:8989',
     sonarrApiKey: '******',
     sonarrQualityProfileId: 1,
@@ -681,4 +681,280 @@ it('renders Mechanism as read-only Docker, disables Automatic, and shows Docker 
   await tick();
   expect(automaticCheckbox.getAttribute('aria-checked')).toBe('false');
   expect(component!.hasUnsavedChanges()).toBe(false);
+});
+
+it('groups Sync settings cleanly, hides Matching Rules and Dry Run Mode behind Advanced, and warns on delete without unmonitor', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ tagName: 'my-anilist', dryRunMode: false }));
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'sync' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input').value).toBe('4'),
+  );
+
+  // Default view: AniList & Sync + Cleanup Policy only (no empty Matching Rules, no Dry Run Mode)
+  const legends = () => [...document.querySelectorAll('fieldset.fieldSet > legend')].map((el) => el.textContent?.trim());
+  expect(legends()).toEqual(['AniList & Sync', 'Cleanup Policy']);
+  expect(document.body.textContent).not.toContain('Dry Run Mode');
+  expect(document.body.textContent).not.toContain('Date Tolerance (Days)');
+  expect(document.body.textContent).not.toContain('Confidence Threshold');
+
+  // Cleanup Policy mentions configured managed tag and pairs Unmonitor + Delete per trigger in consistent order
+  const cleanupFieldSet = [...document.querySelectorAll('fieldset.fieldSet')].find(
+    (el) => el.querySelector('legend')?.textContent?.trim() === 'Cleanup Policy',
+  )!;
+  expect(cleanupFieldSet.textContent).toContain('my-anilist');
+  const cleanupLabels = [...cleanupFieldSet.querySelectorAll('.group .label')].map((el) => el.textContent?.trim());
+  expect(cleanupLabels).toEqual([
+    'Unmonitor Dropped',
+    'Delete Dropped Files',
+    'Unmonitor Completed',
+    'Delete Completed Files',
+    'Unmonitor Watched',
+    'Delete Watched Files',
+  ]);
+
+  // Enabling Delete Dropped Files without Unmonitor Dropped shows a re-download warning
+  const deleteDroppedGroup = [...cleanupFieldSet.querySelectorAll('.group')].find(
+    (el) => el.querySelector('.label')?.textContent?.trim() === 'Delete Dropped Files',
+  )!;
+  expect(deleteDroppedGroup.querySelector('.warningText')).toBeNull();
+  deleteDroppedGroup.querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  await tick();
+  expect(deleteDroppedGroup.querySelector('.warningText')?.textContent).toMatch(/re-download/i);
+
+  // Enabling Unmonitor Dropped clears the re-download warning
+  findGroupControl<HTMLElement>('Unmonitor Dropped', '[role="checkbox"]').click();
+  await tick();
+  expect(deleteDroppedGroup.querySelector('.warningText')).toBeNull();
+
+  // Toggling Advanced reveals Matching Rules fieldset and Dry Run Mode
+  const advancedBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Advanced'))!;
+  advancedBtn.click();
+  await tick();
+  expect(legends()).toEqual(['AniList & Sync', 'Cleanup Policy', 'Matching Rules']);
+  expect(findGroupControl<HTMLInputElement>('Date Tolerance (Days)', 'input').value).toBe('14');
+  expect(findGroupControl<HTMLInputElement>('Confidence Threshold', 'input').value).toBe('0.6');
+
+  const dryRunCheckbox = findGroupControl<HTMLElement>('Dry Run Mode', '[role="checkbox"]');
+  expect(dryRunCheckbox.getAttribute('aria-checked')).toBe('false');
+  dryRunCheckbox.click();
+  await tick();
+
+  await expect(component.saveConfig()).resolves.toBe(true);
+  expect(api.updateConfig).toHaveBeenCalledWith(
+    expect.objectContaining({
+      dryRunMode: true,
+      unmonitorDropped: true,
+      deleteDropped: true,
+    }),
+  );
+});
+
+it('removes Dropped from status pickers and enforces Completed mutual exclusion in Sync settings', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'sync' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input').value).toBe('4'),
+  );
+
+  // Dropped checkbox must not be offered in Series or Movie status pickers
+  expect(document.querySelector('input[value="DROPPED"]')).toBeNull();
+
+  const completedCheckboxes = () => [...document.querySelectorAll<HTMLInputElement>('input[value="COMPLETED"]')];
+  expect(completedCheckboxes()).toHaveLength(2);
+  const unmonitorCompleted = () => findGroupControl<HTMLElement>('Unmonitor Completed', '[role="checkbox"]');
+  const deleteCompleted = () => findGroupControl<HTMLElement>('Delete Completed Files', '[role="checkbox"]');
+
+  // Selecting Completed in Series lists disables Unmonitor Completed and Delete Completed Files
+  completedCheckboxes()[0].click();
+  await tick();
+  expect(unmonitorCompleted().getAttribute('aria-disabled')).toBe('true');
+  expect(deleteCompleted().getAttribute('aria-disabled')).toBe('true');
+  unmonitorCompleted().click();
+  await tick();
+  expect(unmonitorCompleted().getAttribute('aria-checked')).toBe('false');
+
+  // Unchecking Completed re-enables Completed cleanup toggles
+  completedCheckboxes()[0].click();
+  await tick();
+  expect(unmonitorCompleted().getAttribute('aria-disabled')).toBe('false');
+  expect(deleteCompleted().getAttribute('aria-disabled')).toBe('false');
+
+  // Enabling Unmonitor Completed disables Completed in both Series and Movie lists
+  unmonitorCompleted().click();
+  await tick();
+  expect(completedCheckboxes().every((cb) => cb.disabled)).toBe(true);
+});
+
+it('allows untangling a legacy Completed conflict loaded from config and blocks saving until resolved', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(
+    baseConfig({ aniListMovieStatus: 'CURRENT,COMPLETED', unmonitorCompleted: true }),
+  );
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'sync' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input').value).toBe('4'),
+  );
+
+  const movieCompleted = document.querySelectorAll<HTMLInputElement>('input[value="COMPLETED"]')[1];
+  const unmonitorCompleted = findGroupControl<HTMLElement>('Unmonitor Completed', '[role="checkbox"]');
+  const deleteCompleted = findGroupControl<HTMLElement>('Delete Completed Files', '[role="checkbox"]');
+
+  // Checked conflicting controls remain enabled so the user can uncheck either side; unchecked conflicting control is disabled
+  expect(movieCompleted.checked).toBe(true);
+  expect(movieCompleted.disabled).toBe(false);
+  expect(unmonitorCompleted.getAttribute('aria-checked')).toBe('true');
+  expect(unmonitorCompleted.getAttribute('aria-disabled')).toBe('false');
+  expect(deleteCompleted.getAttribute('aria-disabled')).toBe('true');
+
+  // Editing an unrelated field cannot save while conflict remains
+  const intervalInput = findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input');
+  intervalInput.value = '6';
+  intervalInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  await expect(component.saveConfig()).resolves.toBe(false);
+  expect(api.updateConfig).not.toHaveBeenCalled();
+
+  // Resolving by unchecking movie Completed allows saving
+  movieCompleted.click();
+  await tick();
+  await expect(component.saveConfig()).resolves.toBe(true);
+  expect(api.updateConfig).toHaveBeenCalledWith(
+    expect.objectContaining({
+      aniListMovieStatus: 'CURRENT',
+      unmonitorCompleted: true,
+      syncIntervalHours: 6,
+    }),
+  );
+});
+
+it('auto-loads Sonarr and Radarr options concurrently on the Servarr tab without blocking each other', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(
+    baseConfig({
+      sonarrQualityProfileOverrides: { CN: 4 },
+      radarrQualityProfileOverrides: { KR: 9 },
+    }),
+  );
+
+  let resolveSonarr!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
+  let resolveRadarr!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
+
+  vi.mocked(api.testServarr).mockImplementation((service) => {
+    if (service === 'sonarr') {
+      return new Promise((resolve) => { resolveSonarr = resolve; });
+    }
+    return new Promise((resolve) => { resolveRadarr = resolve; });
+  });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
+
+  // Both requests fire concurrently on tab open without clicking any button
+  await vi.waitFor(() => expect(api.testServarr).toHaveBeenCalledTimes(2));
+  expect(api.testServarr).toHaveBeenCalledWith('sonarr', 'http://localhost:8989', '');
+  expect(api.testServarr).toHaveBeenCalledWith('radarr', 'http://localhost:7878', '');
+
+  // Resolving Radarr first populates Radarr dropdowns and override names while Sonarr is still loading
+  resolveRadarr({
+    qualityProfiles: [{ id: 2, name: 'Movies HD' }, { id: 9, name: 'Korean Film' }],
+    rootFolders: [{ id: 1, path: '/movies' }],
+  });
+  await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
+  expect(document.querySelector('select#radarr-settings-folder')).not.toBeNull();
+  expect(document.body.textContent).toContain('Korean Film');
+  expect(document.querySelector('select#sonarr-settings-profile')).toBeNull();
+
+  // Resolving Sonarr populates Sonarr dropdowns and override names
+  resolveSonarr({
+    qualityProfiles: [{ id: 1, name: 'Anime HD' }, { id: 4, name: 'Donghua' }],
+    rootFolders: [{ id: 1, path: '/tv' }],
+  });
+  await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
+  expect(document.querySelector('select#sonarr-settings-folder')).not.toBeNull();
+  expect(document.body.textContent).toContain('Donghua');
+});
+
+it('handles per-service auto-load failure non-blockingly and allows manual retry', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
+  vi.mocked(api.testServarr).mockImplementation(async (service) => {
+    if (service === 'sonarr') {
+      return {
+        qualityProfiles: [{ id: 1, name: 'Anime HD' }],
+        rootFolders: [{ id: 1, path: '/tv' }],
+      };
+    }
+    throw new Error('Radarr unreachable');
+  });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
+  await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Radarr unreachable'));
+
+  // Radarr keeps fallback numeric/text inputs and displays error inline inside the Radarr section
+  expect(document.querySelector('input#radarr-settings-profile')).not.toBeNull();
+  expect(document.querySelector('input#radarr-settings-folder')).not.toBeNull();
+  const radarrFieldSet = [...document.querySelectorAll('fieldset.fieldSet')].find(
+    (el) => el.querySelector('legend')?.textContent?.trim() === 'Radarr',
+  )!;
+  expect(radarrFieldSet.textContent).toContain('Radarr unreachable');
+
+  // Manual retry succeeds and clears the inline error
+  vi.mocked(api.testServarr).mockResolvedValueOnce({
+    qualityProfiles: [{ id: 2, name: 'Movies HD' }],
+    rootFolders: [{ id: 1, path: '/movies' }],
+  });
+  const retryBtn = [...radarrFieldSet.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Load Radarr profiles and folders'),
+  )!;
+  retryBtn.click();
+
+  await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
+  expect(radarrFieldSet.textContent).not.toContain('Radarr unreachable');
+});
+
+it('ignores stale in-flight auto-load responses if URL or API key changes before completion', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ radarrUrl: '', radarrApiKey: '' }));
+  let resolveStale!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
+  vi.mocked(api.testServarr).mockImplementationOnce(
+    () => new Promise((resolve) => { resolveStale = resolve; }),
+  );
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
+  await vi.waitFor(() => expect(api.testServarr).toHaveBeenCalledTimes(1));
+
+  // Unconfigured Radarr should not trigger auto-load
+  expect(api.testServarr).toHaveBeenCalledWith('sonarr', 'http://localhost:8989', '');
+
+  // Edit Sonarr URL while auto-load is in flight
+  const sonarrUrlInput = document.querySelector<HTMLInputElement>('#sonarr-settings-url')!;
+  sonarrUrlInput.value = 'http://sonarr.new:8989';
+  sonarrUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
+  // Late response from old URL must be ignored
+  resolveStale({
+    qualityProfiles: [{ id: 1, name: 'Stale Profile' }],
+    rootFolders: [{ id: 1, path: '/stale' }],
+  });
+  await tick();
+  await Promise.resolve();
+  await tick();
+  expect(document.querySelector('select#sonarr-settings-profile')).toBeNull();
+  expect(document.body.textContent).not.toContain('Stale Profile');
+
+  // Manual reload button is immediately usable for the edited URL
+  vi.mocked(api.testServarr).mockResolvedValueOnce({
+    qualityProfiles: [{ id: 3, name: 'Fresh Profile' }],
+    rootFolders: [{ id: 2, path: '/fresh' }],
+  });
+  const loadBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Load Sonarr profiles and folders'),
+  )!;
+  expect(loadBtn.disabled).toBe(false);
+  loadBtn.click();
+  await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
+  expect(document.body.textContent).toContain('Fresh Profile');
 });

@@ -133,13 +133,13 @@ func TestOnboardingConfig(t *testing.T) {
 	const setup = `{
 		"wizardCompleted":true,"sonarrApiKey":"sonarr-secret","sonarrQualityProfileId":7,"sonarrRootFolderPath":"/anime","sonarrMonitorOnAdd":false,
 		"radarrUrl":"http://radarr:7878","radarrApiKey":"radarr-secret","radarrQualityProfileId":11,"radarrRootFolderPath":"/movies","radarrMonitorOnAdd":false,
-		"sonarrSearchOnAdd":true,"radarrSearchOnAdd":true,"syncIntervalHours":8,"firstRunDryRun":true
+		"sonarrSearchOnAdd":true,"radarrSearchOnAdd":true,"syncIntervalHours":8
 	}`
 	for _, tc := range []struct {
 		key   string
 		value string
 	}{
-		{"SYNC__FIRSTRUNDRYRUN", "false"},
+		{"SYNC__INTERVALHOURS", "12"},
 		{"SONARR__SEARCHONADD", "false"},
 		{"RADARR__SEARCHONADD", "false"},
 		{"SONARR__QUALITYPROFILEOVERRIDES__CN", "4"},

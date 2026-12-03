@@ -172,7 +172,7 @@ type xmlConfig struct {
 	UnmonitorWatched    string  `xml:"UnmonitorWatched"`
 	DeleteWatched       string  `xml:"DeleteWatched"`
 	DeleteGraceMinutes  int     `xml:"DeleteGraceMinutes"`
-	FirstRunDryRun      string  `xml:"FirstRunDryRun"`
+	DryRunMode          string  `xml:"DryRunMode"`
 }
 
 // formatBool converts a boolean value to Servarr PascalCase representation ("True" or "False").
@@ -192,6 +192,16 @@ func ParseXML(data []byte) (*Config, error) {
 	// encoding/xml handles standard int, string, float64, and bool (case-insensitively).
 	if err := xml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config XML: %w", err)
+	}
+	var dryRunAlias struct {
+		DryRunMode     *bool `xml:"DryRunMode"`
+		FirstRunDryRun *bool `xml:"FirstRunDryRun"`
+	}
+	if err := xml.Unmarshal(data, &dryRunAlias); err != nil {
+		return nil, fmt.Errorf("failed to parse config XML: %w", err)
+	}
+	if dryRunAlias.DryRunMode == nil && dryRunAlias.FirstRunDryRun != nil {
+		cfg.DryRunMode = *dryRunAlias.FirstRunDryRun
 	}
 	if cfg.UpdateMechanism == "Package" {
 		cfg.UpdateMechanism = "BuiltIn"
@@ -269,7 +279,7 @@ func (c *Config) ToXML() ([]byte, error) {
 		UnmonitorWatched:              formatBool(c.UnmonitorWatched),
 		DeleteWatched:                 formatBool(c.DeleteWatched),
 		DeleteGraceMinutes:            c.DeleteGraceMinutes,
-		FirstRunDryRun:                formatBool(c.FirstRunDryRun),
+		DryRunMode:                    formatBool(c.DryRunMode),
 	}
 
 	data, err := xml.MarshalIndent(xc, "", "  ")

@@ -17,7 +17,7 @@ vi.mock('../../lib/api', () => ({
 const config = {
   aniListUsername: 'Viewer', sonarrUrl: 'http://sonarr', sonarrApiKey: '******',
   sonarrMonitorOnAdd: true, sonarrQualityProfileId: 7, sonarrRootFolderPath: '/anime',
-  radarrUrl: '', firstRunDryRun: true, syncIntervalHours: 4,
+  radarrUrl: '', dryRunMode: false, syncIntervalHours: 4,
 } as AppConfig;
 
 let component: OnboardingWizard | undefined;
@@ -88,7 +88,7 @@ it('saves series-only settings once, waits for restart, and starts a forced dry 
   vi.mocked(waitForRestart).mockReturnValue(new Promise(resolve => { ready = resolve; }));
   vi.mocked(api.startSync).mockResolvedValue({ status: 'started' });
   const finished = vi.fn();
-  mount({ firstRunDryRun: false, restartRequired: true }).$on('finish', finished);
+  mount({ dryRunMode: false, restartRequired: true }).$on('finish', finished);
 
   await click('Next');
   await click('Verify Account');
@@ -98,6 +98,8 @@ it('saves series-only settings once, waits for restart, and starts a forced dry 
   expect(document.body.textContent).toContain('Connected to Sonarr');
   await click('Next');
   await click('Next');
+  expect(document.body.textContent).not.toContain('Dry run mode');
+  expect(document.querySelector('input[value="DROPPED"]')).toBeNull();
   await click('Next');
   expect(document.body.textContent).toContain('Finishing setup will restart the application.');
   await click('Finish Setup');
@@ -105,12 +107,16 @@ it('saves series-only settings once, waits for restart, and starts a forced dry 
   expect(api.updateConfig).toHaveBeenCalledWith(expect.objectContaining({
     aniListUsername: 'Viewer', sonarrQualityProfileId: 7, sonarrRootFolderPath: '/anime',
     sonarrSearchOnAdd: false,
-    radarrUrl: '', radarrApiKey: '', firstRunDryRun: false, syncIntervalHours: 4, wizardCompleted: true,
+    radarrUrl: '', radarrApiKey: '', syncIntervalHours: 4, wizardCompleted: true,
   }));
+  const submitted = vi.mocked(api.updateConfig).mock.calls[0][0];
+  expect(submitted).not.toHaveProperty('dryRunMode');
+  expect(submitted).not.toHaveProperty('firstRunDryRun');
   expect(button('Start Initial Dry Run').disabled).toBe(true);
   expect(api.startSync).not.toHaveBeenCalled();
   ready();
   await vi.waitFor(() => expect(button('Start Initial Dry Run').disabled).toBe(false));
+  expect(document.body.textContent).toMatch(/one-time dry run/i);
   await click('Start Initial Dry Run');
   expect(api.startSync).toHaveBeenCalledWith(true);
   expect(finished).toHaveBeenCalledOnce();
@@ -168,13 +174,17 @@ it('reviews and saves Radarr preferences and a custom whole-hour sync interval',
   expect([...groups[1].querySelectorAll('dd')].at(-1)?.textContent).toBe('On');
   expect([...groups[2].querySelectorAll('dd')].map(value => value.textContent)).toEqual(['http://radarr', 'Movies', '/movies', 'Off', 'On']);
   expect(groups[3].textContent).toContain('Every 7 hours');
+  expect(groups[3].textContent).not.toContain('Dry run');
   expect(document.body.textContent).not.toContain('Finishing setup will restart the application.');
   await click('Finish Setup');
   expect(api.updateConfig).toHaveBeenCalledWith(expect.objectContaining({
     radarrUrl: 'http://radarr', radarrQualityProfileId: 11, radarrRootFolderPath: '/movies',
     radarrMonitorOnAdd: false, sonarrSearchOnAdd: true, radarrSearchOnAdd: true,
     aniListTvStatus: 'CURRENT,PLANNING', aniListMovieStatus: 'REPEATING',
-    firstRunDryRun: true, syncIntervalHours: 7,
+    syncIntervalHours: 7,
   }));
+  const submitted = vi.mocked(api.updateConfig).mock.calls[0][0];
+  expect(submitted).not.toHaveProperty('dryRunMode');
+  expect(submitted).not.toHaveProperty('firstRunDryRun');
   expect(api.restart).not.toHaveBeenCalled();
 });

@@ -282,7 +282,7 @@ func TestConfigEndpoints(t *testing.T) {
 		"sonarrSearchOnAdd":  true,
 		"radarrSearchOnAdd":  true,
 		"aniListTvStatus":    "CURRENT,PLANNING",
-		"aniListMovieStatus": "COMPLETED",
+		"aniListMovieStatus": "REPEATING",
 	})
 	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewReader(updatePayload))
 	putReq.RemoteAddr = "127.0.0.1:1234"
@@ -321,7 +321,7 @@ func TestConfigEndpoints(t *testing.T) {
 	if persisted.DeleteGraceMinutes != 90 {
 		t.Errorf("expected persisted DeleteGraceMinutes to be 90, got %d", persisted.DeleteGraceMinutes)
 	}
-	if persisted.AniListTvStatus != "CURRENT,PLANNING" || persisted.AniListMovieStatus != "COMPLETED" {
+	if persisted.AniListTvStatus != "CURRENT,PLANNING" || persisted.AniListMovieStatus != "REPEATING" {
 		t.Error("AniList status selections were not saved")
 	}
 
@@ -830,5 +830,104 @@ func TestConfigAPI_QualityProfileOverrides(t *testing.T) {
 			t.Errorf("expected empty overrides after clear, got sonarr=%+v radarr=%+v",
 				persisted.SonarrQualityProfileOverrides, persisted.RadarrQualityProfileOverrides)
 		}
+	}
+}
+
+func newConfigTestServer(t *testing.T, cfg *config.Config) (*Server, http.Handler) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.xml")
+	cfg.AuthenticationRequired = "DisabledForLocalAddresses"
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, path, nil, nil, nil)
+	return srv, srv.Handler()
+}
+
+func TestConfigAPI_CompletedConflictValidation(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.APIKey = "conflict-key"
+	srv, handler := newConfigTestServer(t, cfg)
+
+	put := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewBufferString(body))
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", "conflict-key")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"series completed + unmonitorCompleted", `{"aniListTvStatus":"CURRENT,COMPLETED","unmonitorCompleted":true}`},
+		{"series completed + deleteCompleted", `{"aniListTvStatus":"COMPLETED","deleteCompleted":true}`},
+		{"movie completed + unmonitorCompleted", `{"aniListMovieStatus":"COMPLETED","unmonitorCompleted":true}`},
+		{"movie completed + deleteCompleted", `{"aniListMovieStatus":"CURRENT,COMPLETED","deleteCompleted":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := put(tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400 (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Non-conflicting Completed list selection succeeds, then enabling Completed cleanup on top fails.
+	if rec := put(`{"aniListTvStatus":"CURRENT,COMPLETED","unmonitorCompleted":false,"deleteCompleted":false}`); rec.Code != http.StatusOK {
+		t.Fatalf("valid Completed list selection failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := put(`{"unmonitorCompleted":true}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("enabling unmonitorCompleted over saved Completed list: status = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	if srv.Config().UnmonitorCompleted {
+		t.Fatal("failed update mutated running config")
+	}
+
+	// Clearing Completed from lists allows enabling Completed cleanup.
+	if rec := put(`{"aniListTvStatus":"CURRENT","unmonitorCompleted":true,"deleteCompleted":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("clearing Completed and enabling cleanup failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestConfigAPI_DryRunModeAndLegacyAlias(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.APIKey = "dryrun-key"
+	srv, handler := newConfigTestServer(t, cfg)
+
+	request := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/v1/config", bytes.NewBufferString(body))
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", "dryrun-key")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	getRec := request(http.MethodGet, "")
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/config status = %d", getRec.Code)
+	}
+	var got map[string]any
+	_ = json.Unmarshal(getRec.Body.Bytes(), &got)
+	if v, ok := got["dryRunMode"].(bool); !ok || v {
+		t.Fatalf("expected dryRunMode=false, got %v", got["dryRunMode"])
+	}
+	if _, legacyPresent := got["firstRunDryRun"]; legacyPresent {
+		t.Fatalf("GET /api/v1/config should expose dryRunMode, not legacy firstRunDryRun")
+	}
+
+	// Legacy PUT key still accepted when canonical key is absent.
+	if rec := request(http.MethodPut, `{"firstRunDryRun":true}`); rec.Code != http.StatusOK || !srv.Config().DryRunMode {
+		t.Fatalf("legacy firstRunDryRun PUT failed: code=%d dryRunMode=%v body=%s", rec.Code, srv.Config().DryRunMode, rec.Body.String())
+	}
+
+	// Canonical dryRunMode takes precedence over legacy firstRunDryRun.
+	if rec := request(http.MethodPut, `{"firstRunDryRun":true,"dryRunMode":false}`); rec.Code != http.StatusOK || srv.Config().DryRunMode {
+		t.Fatalf("canonical dryRunMode precedence failed: code=%d dryRunMode=%v body=%s", rec.Code, srv.Config().DryRunMode, rec.Body.String())
 	}
 }

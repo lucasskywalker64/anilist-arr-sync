@@ -13,11 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
@@ -343,7 +345,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"unmonitorWatched":              sanitized.UnmonitorWatched,
 		"deleteWatched":                 sanitized.DeleteWatched,
 		"deleteGraceMinutes":            sanitized.DeleteGraceMinutes,
-		"firstRunDryRun":                sanitized.FirstRunDryRun,
+		"dryRunMode":                    sanitized.DryRunMode,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -375,6 +377,8 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	next := *s.cfg.Clone()
 	effectiveMechanism := config.EffectiveUpdateMechanism(next.UpdateMechanism)
 	completingSetup := false
+	hasDryRunMode := false
+	var legacyDryRunMode *bool
 
 	// Apply known fields to copy
 	for key, v := range updates {
@@ -554,9 +558,15 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			next.DeleteGraceMinutes = int(num)
+		case "dryrunmode":
+			if b, ok := v.(bool); ok {
+				next.DryRunMode = b
+				hasDryRunMode = true
+			}
 		case "firstrundryrun":
 			if b, ok := v.(bool); ok {
-				next.FirstRunDryRun = b
+				val := b
+				legacyDryRunMode = &val
 			}
 		case "wizardcompleted":
 			if b, ok := v.(bool); ok && b {
@@ -644,6 +654,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !hasDryRunMode && legacyDryRunMode != nil {
+		next.DryRunMode = *legacyDryRunMode
+	}
+
 	if effectiveMechanism != config.UpdateMechanismBuiltIn {
 		next.UpdateAutomatically = false
 	}
@@ -657,6 +671,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 	if err := next.Validate(); err != nil {
 		s.writeJSONError(w, http.StatusBadRequest, "invalid configuration: "+err.Error())
+		return
+	}
+	if err := validateCompletedCleanupConflict(next); err != nil {
+		s.writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -785,6 +803,17 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		"message":         "configuration updated",
 		"restartRequired": s.requiresRestart(next),
 	})
+}
+
+func validateCompletedCleanupConflict(cfg config.Config) error {
+	if !cfg.UnmonitorCompleted && !cfg.DeleteCompleted {
+		return nil
+	}
+	if slices.Contains(anilist.ParseListStatuses(cfg.AniListTvStatus), anilist.StatusCompleted) ||
+		slices.Contains(anilist.ParseListStatuses(cfg.AniListMovieStatus), anilist.StatusCompleted) {
+		return errors.New("cannot select Completed in Series or Movie lists while Unmonitor Completed or Delete Completed Files is enabled")
+	}
+	return nil
 }
 
 func parseQualityProfileOverridesJSON(v any) (config.CountryQualityProfiles, error) {

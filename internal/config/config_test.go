@@ -56,7 +56,7 @@ func TestNewDefault(t *testing.T) {
 	check("UnmonitorWatched", cfg.UnmonitorWatched, false)
 	check("DeleteWatched", cfg.DeleteWatched, false)
 	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 60)
-	check("FirstRunDryRun", cfg.FirstRunDryRun, true)
+	check("DryRunMode", cfg.DryRunMode, false)
 
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("default config failed validation: %v", err)

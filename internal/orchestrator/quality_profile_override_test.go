@@ -90,7 +90,7 @@ func TestSync_QualityProfileOverrides_DirectAdd(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "tester"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.SonarrQualityProfileID = 1
 	cfg.SonarrRootFolderPath = "/tv"
 	cfg.SonarrQualityProfileOverrides = config.CountryQualityProfiles{"CN": 4}
@@ -188,7 +188,7 @@ func TestSync_QualityProfileOverrides_StagedDryRunAndApply(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "tester"
-	cfg.FirstRunDryRun = true
+	cfg.DryRunMode = true
 	cfg.SonarrQualityProfileID = 1
 	cfg.SonarrRootFolderPath = "/tv"
 	cfg.SonarrQualityProfileOverrides = config.CountryQualityProfiles{"CN": 4}
@@ -289,7 +289,7 @@ func TestPrepareReview_QualityProfileOverrides(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "tester"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.SonarrQualityProfileID = 1
 	cfg.SonarrRootFolderPath = "/tv"
 	cfg.SonarrQualityProfileOverrides = config.CountryQualityProfiles{"CN": 4, "KR": 5}
@@ -438,7 +438,7 @@ func TestSync_QualityProfileOverrides_PreservesExistingMediaProfiles(t *testing.
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "tester"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.UnmonitorDropped = true
 	cfg.SonarrQualityProfileID = 1
 	cfg.SonarrQualityProfileOverrides = config.CountryQualityProfiles{"CN": 4}

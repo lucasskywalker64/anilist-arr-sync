@@ -112,7 +112,7 @@ type Config struct {
 	UnmonitorWatched    bool    `xml:"UnmonitorWatched"`
 	DeleteWatched       bool    `xml:"DeleteWatched"`
 	DeleteGraceMinutes  int     `xml:"DeleteGraceMinutes"`
-	FirstRunDryRun      bool    `xml:"FirstRunDryRun"`
+	DryRunMode          bool    `xml:"DryRunMode"`
 }
 
 // NewDefault returns a Config initialized with documented defaults.
@@ -181,7 +181,7 @@ func NewDefault() *Config {
 		UnmonitorWatched:           false,
 		DeleteWatched:              false,
 		DeleteGraceMinutes:         60,
-		FirstRunDryRun:             true,
+		DryRunMode:                 false,
 	}
 }
 

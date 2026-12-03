@@ -32,7 +32,6 @@
   let radarrMonitorOnAdd = config.radarrMonitorOnAdd ?? true;
   let radarrSearchOnAdd = config.radarrSearchOnAdd ?? false;
   let enableRadarr = Boolean(config.radarrUrl);
-  let dryRun = config.firstRunDryRun;
   let interval: number | undefined = config.syncIntervalHours ?? 4;
   let busy = false;
   let error = '';
@@ -105,7 +104,6 @@
             radarrSearchOnAdd,
             aniListMovieStatus: movieStatuses,
           } : { radarrUrl: '', radarrApiKey: '' }),
-          firstRunDryRun: dryRun,
           syncIntervalHours: interval,
         });
         const url = new URL(window.location.href);
@@ -147,7 +145,7 @@
         <p role="status">{busy ? 'Restarting to activate your settings...' : 'Restart the application to activate your settings.'}</p>
         {#if reconnectUrl && !busy}<a href={reconnectUrl}>Reconnect to application</a>{/if}
       {:else}
-        <p>Your settings are active. Run a preview now to review the proposed changes before applying them.</p>
+        <p>Your settings are active. Would you like to run a one-time dry run for your first sync to preview proposed changes before applying them? This will not change your saved sync settings.</p>
       {/if}
     {:else if activeStep === 'Welcome'}
       <p>AniList Arr Sync keeps Sonarr and Radarr in sync with your AniList watchlist.</p>
@@ -180,9 +178,7 @@
       {#if enableRadarr}
         <AniListStatusPicker label="Movie lists" bind:value={movieStatuses} />
       {/if}
-      <p>Dropped titles are eligible for cleanup only. Completed and dropped cleanup rules still apply.</p>
-      <label class="checkbox"><input type="checkbox" bind:checked={dryRun} /> Dry run mode</label>
-      <p>Stage proposed changes for review before applying them to Sonarr or Radarr.</p>
+      <p>Cleanup rules for Dropped, Completed, and watched episodes can be configured later in Settings &gt; Sync.</p>
       <label for="onboarding-interval">Sync interval (hours)</label>
       <input id="onboarding-interval" class="interval-input" type="number" min="1" step="1" required
         bind:value={interval} aria-invalid={!validInterval} aria-describedby="onboarding-interval-help" />
@@ -220,7 +216,6 @@
           <h2>Sync preferences</h2>
           <dl>
             <dt>Interval</dt><dd>Every {interval} {interval === 1 ? 'hour' : 'hours'}</dd>
-            <dt>Dry run</dt><dd>{dryRun ? 'On' : 'Off'}</dd>
           </dl>
         </div>
       </div>

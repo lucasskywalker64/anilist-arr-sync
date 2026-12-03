@@ -270,7 +270,7 @@ func (o *Orchestrator) runSync(ctx context.Context, trigger TriggerType, dryRun 
 	run := o.snapshot()
 	if dryRun {
 		cfg := run.cfg.Clone()
-		cfg.FirstRunDryRun = true
+		cfg.DryRunMode = true
 		run.cfg = cfg
 	}
 	return run.sync(ctx, trigger)
@@ -370,7 +370,8 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		// Step 3 & 4: Check established database mappings and divert unmapped entries
 		var res *resolver.Result
 		var resErr error
-		if !selected || status == anilist.StatusDropped {
+		completedCleanup := status == anilist.StatusCompleted && (o.cfg.UnmonitorCompleted || o.cfg.DeleteCompleted)
+		if !selected || status == anilist.StatusDropped || completedCleanup {
 			res, resErr = o.resolver.ResolveForCleanup(ctx, entry.Media)
 		} else {
 			res, resErr = o.resolver.Resolve(ctx, entry.Media)
@@ -518,7 +519,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 			if hasManagedTag {
 				// Step 1: Unmonitor first if enabled
 				if unmonitorEnabled && movie.Monitored {
-					if o.cfg.FirstRunDryRun {
+					if o.cfg.DryRunMode {
 						if err := o.stageAction(ctx, ActionUnmonitorMovie, "MOVIE", title, "RADARR", UnmonitorMoviePayload{
 							MovieID: movie.ID,
 							TMDBID:  movie.TMDBID,
@@ -539,7 +540,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 
 				// Step 2: Delete file if enabled (after unmonitoring)
 				if deleteEnabled && movie.HasFile && movie.MovieFileID > 0 {
-					if o.cfg.FirstRunDryRun {
+					if o.cfg.DryRunMode {
 						if err := o.stageAction(ctx, ActionDeleteFile, "MOVIE", title, "RADARR", DeleteFilePayload{
 							MovieID:            movie.ID,
 							MovieFileID:        movie.MovieFileID,
@@ -557,7 +558,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 				}
 
 				monStatus := "MONITORED"
-				if !movie.Monitored || (unmonitorEnabled && !o.cfg.FirstRunDryRun) {
+				if !movie.Monitored || (unmonitorEnabled && !o.cfg.DryRunMode) {
 					monStatus = "UNMONITORED"
 				}
 				return dispatchOutcome{monitoredStatus: monStatus, shouldUpsert: true}
@@ -584,7 +585,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 	}
 
 	var tags []int
-	if !o.cfg.FirstRunDryRun && o.cfg.TagName != "" {
+	if !o.cfg.DryRunMode && o.cfg.TagName != "" {
 		if tagID, tagErr := o.radarr.EnsureTag(ctx, o.cfg.TagName); tagErr == nil {
 			tags = []int{tagID}
 		}
@@ -609,7 +610,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 		},
 	}
 
-	if o.cfg.FirstRunDryRun {
+	if o.cfg.DryRunMode {
 		if err := o.stageAction(ctx, ActionAddMovie, "MOVIE", title, "RADARR", addReq); err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("stage add movie %q: %v", title, err))
 			return dispatchOutcome{shouldUpsert: false}
@@ -653,8 +654,8 @@ func (o *Orchestrator) dispatchSonarr(ctx context.Context, entry anilist.MediaLi
 			return dispatchOutcome{}
 		}
 	}
-	outcome := o.dispatchSonarrWithDryRun(ctx, entry, res, report, o.cfg.FirstRunDryRun, pending && !o.cfg.FirstRunDryRun)
-	if o.cfg.FirstRunDryRun && pending {
+	outcome := o.dispatchSonarrWithDryRun(ctx, entry, res, report, o.cfg.DryRunMode, pending && !o.cfg.DryRunMode)
+	if o.cfg.DryRunMode && pending {
 		outcome.pendingSonarrFollowup = true
 	}
 	return outcome

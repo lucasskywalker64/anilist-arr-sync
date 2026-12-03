@@ -150,7 +150,7 @@ func TestSync_SkipsIgnoredTitlesAndDiscardsNonVideo(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = true
+	cfg.DryRunMode = true
 
 	alClient := anilist.NewClient(alSrv.URL)
 	sonarrClient, err := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -441,7 +441,7 @@ func TestSync_DryRunStagesActionsAndAppliesOnConfirmation(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = true
+	cfg.DryRunMode = true
 
 	alClient := anilist.NewClient(alSrv.URL)
 	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -742,7 +742,7 @@ func TestSync_ActiveModeSonarr_AdditiveAdditionAndSearchDispatch(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false // Active mode
+	cfg.DryRunMode = false // Active mode
 	cfg.SonarrSearchOnAdd = true
 
 	alClient := anilist.NewClient(alSrv.URL)
@@ -849,7 +849,7 @@ func TestSync_ActiveModeSonarr_SelectiveMonitoringAndSplitCour(t *testing.T) {
 
 			cfg := config.NewDefault()
 			cfg.AniListUsername = "testuser"
-			cfg.FirstRunDryRun = false // Active mode
+			cfg.DryRunMode = false // Active mode
 
 			alClient := anilist.NewClient(alSrv.URL)
 			sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -945,7 +945,7 @@ func TestSync_ActiveModeSonarr_AdditivePreservesUntaggedAndExistingMedia(t *test
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 
 	alClient := anilist.NewClient(alSrv.URL)
 	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -1121,7 +1121,7 @@ func TestSync_ActiveMode_UnmonitorDroppedOnlyWhenEnabledAndTagged(t *testing.T) 
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.UnmonitorDropped = true // Enabled
 
 	alClient := anilist.NewClient(alSrv.URL)
@@ -1205,7 +1205,7 @@ func TestSync_RadarrMonitorOnAdd(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.RadarrSearchOnAdd = true
 
 	alClient := anilist.NewClient(alSrv.URL)
@@ -1254,7 +1254,7 @@ func TestSync_RadarrMonitorOnAdd(t *testing.T) {
 	}
 	assertMovieAdded(false)
 
-	cfg.FirstRunDryRun = true
+	cfg.DryRunMode = true
 	orc.UpdateConfig(*cfg)
 	if _, err := orc.Sync(t.Context(), orchestrator.TriggerManualWeb); err != nil {
 		t.Fatal(err)
@@ -1369,7 +1369,7 @@ func TestSync_ActiveModeSonarr_AppendsMissingTargetSeasonOnAdd(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 
 	alClient := anilist.NewClient(alSrv.URL)
 	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -1463,7 +1463,7 @@ func TestSync_ActiveModeSonarr_SplitCourUnmonitorIdempotent(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.UnmonitorDropped = true
 
 	alClient := anilist.NewClient(alSrv.URL)
@@ -1567,7 +1567,7 @@ func TestSync_UnmonitorZeroTagDoesNotMatchUntagged(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.UnmonitorDropped = true
 	cfg.TagName = "" // Tag tracking disabled -> managedTagID = 0
 
@@ -1628,7 +1628,7 @@ func TestSync_SyncedMedia_DryRunUpsertsUnmonitored(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = true
+	cfg.DryRunMode = true
 
 	alClient := anilist.NewClient(alSrv.URL)
 	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -1682,7 +1682,7 @@ func TestSync_SyncedMedia_NilServarrClientNoUpsert(t *testing.T) {
 	alSrv := setupMockAniList(t, entries)
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 
 	alClient := anilist.NewClient(alSrv.URL)
 
@@ -1748,7 +1748,7 @@ func TestSync_SyncedMedia_ServarrAPIErrorNoUpsert(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 
 	alClient := anilist.NewClient(alSrv.URL)
 	radarrClient, _ := servarr.NewRadarrClient(radarrSrv.URL, "key")
@@ -1823,7 +1823,7 @@ func TestSync_SyncedMedia_StatusDropped_UnmonitorDroppedFalse(t *testing.T) {
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
 	cfg.AniListMovieStatus = "DROPPED"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.UnmonitorDropped = false // explicitly false
 
 	alClient := anilist.NewClient(alSrv.URL)
@@ -1904,7 +1904,7 @@ func TestSync_SyncedMedia_SonarrSuccess(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 
 	alClient := anilist.NewClient(alSrv.URL)
 	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -2017,7 +2017,7 @@ func TestSync_SyncedMedia_SonarrUnmonitoredParentSeriesAndIgnoredPreservesMappin
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "testuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 
 	alClient := anilist.NewClient(alSrv.URL)
 	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -2143,7 +2143,7 @@ func TestSync_WatchlistStatusReconciliation(t *testing.T) {
 
 	cfg := config.NewDefault()
 	cfg.AniListUsername = "reconcileuser"
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 
 	alClient := anilist.NewClient(alSrv.URL)
 	orc := orchestrator.New(db, cfg, alClient, nil, nil)
@@ -2358,7 +2358,7 @@ func TestSync_DroppedAndCompleted_Cleanup_SonarrAndRadarr(t *testing.T) {
 		cfg.TagName = "anilist-sync"
 		cfg.UnmonitorCompleted = true
 		cfg.DeleteCompleted = true
-		cfg.FirstRunDryRun = false
+		cfg.DryRunMode = false
 
 		alClient := anilist.NewClient(alSrv.URL)
 		sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -2481,7 +2481,7 @@ func TestSync_DroppedAndCompleted_Cleanup_SonarrAndRadarr(t *testing.T) {
 		cfg.TagName = "anilist-sync"
 		cfg.UnmonitorDropped = true
 		cfg.DeleteDropped = true
-		cfg.FirstRunDryRun = false
+		cfg.DryRunMode = false
 
 		alClient := anilist.NewClient(alSrv.URL)
 		radarrClient, _ := servarr.NewRadarrClient(radarrSrv.URL, "key")
@@ -2576,7 +2576,7 @@ func TestSync_DroppedAndCompleted_Cleanup_SonarrAndRadarr(t *testing.T) {
 		cfg.TagName = "anilist-sync"
 		cfg.UnmonitorCompleted = true
 		cfg.DeleteCompleted = true
-		cfg.FirstRunDryRun = true // Dry run active!
+		cfg.DryRunMode = true // Dry run active!
 
 		alClient := anilist.NewClient(alSrv.URL)
 		radarrClient, _ := servarr.NewRadarrClient(radarrSrv.URL, "key")
@@ -2733,7 +2733,7 @@ func TestSync_WatchedEpisodeUnmonitoringAndPruning(t *testing.T) {
 		cfg.TagName = "anilist-sync"
 		cfg.UnmonitorWatched = true
 		cfg.DeleteWatched = true
-		cfg.FirstRunDryRun = false
+		cfg.DryRunMode = false
 
 		alClient := anilist.NewClient(alSrv.URL)
 		sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
@@ -2882,7 +2882,7 @@ func TestSync_WatchedEpisodeUnmonitoringAndPruning(t *testing.T) {
 		cfg.TagName = "anilist-sync"
 		cfg.UnmonitorWatched = true
 		cfg.DeleteWatched = true
-		cfg.FirstRunDryRun = true // Dry run active!
+		cfg.DryRunMode = true // Dry run active!
 
 		alClient := anilist.NewClient(alSrv.URL)
 		sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")

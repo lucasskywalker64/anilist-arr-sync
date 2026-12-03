@@ -24,7 +24,7 @@ it('opens setup before the dashboard and can reopen it from General settings aft
         : Response.json({ setupRequired: true }, { status: 401 });
     }
     if (url.endsWith('/config')) return Response.json({
-      instanceName: 'Test', aniListUsername: '', sonarrUrl: '', radarrUrl: '', syncIntervalHours: 4, firstRunDryRun: true,
+      instanceName: 'Test', aniListUsername: '', sonarrUrl: '', radarrUrl: '', syncIntervalHours: 4, dryRunMode: false,
     });
     return Response.json([]);
   }));
@@ -86,9 +86,6 @@ it('keeps completed setup out of Settings and saves Servarr defaults there', asy
   window.dispatchEvent(new PopStateEvent('popstate'));
   for (const service of ['Sonarr', 'Radarr']) {
     const prefix = service.toLowerCase();
-    const label = `Load ${service} profiles and folders`;
-    await vi.waitFor(() => expect(findButton(label)?.disabled).toBe(false));
-    findButton(label)!.click();
     await vi.waitFor(() => expect(document.querySelector(`select#${prefix}-settings-profile`)).not.toBeNull());
     for (const [field, value] of Object.entries({ profile: '8', folder: '/new-anime' })) {
       const select = document.querySelector<HTMLSelectElement>(`#${prefix}-settings-${field}`)!;

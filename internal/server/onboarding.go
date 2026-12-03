@@ -52,7 +52,7 @@ func validateOnboardingConfig(next config.Config) error {
 		effective.RadarrQualityProfileID != next.RadarrQualityProfileID || effective.RadarrRootFolderPath != next.RadarrRootFolderPath ||
 		!maps.Equal(effective.RadarrQualityProfileOverrides, next.RadarrQualityProfileOverrides) ||
 		effective.SonarrSearchOnAdd != next.SonarrSearchOnAdd || effective.RadarrSearchOnAdd != next.RadarrSearchOnAdd ||
-		effective.FirstRunDryRun != next.FirstRunDryRun || effective.SyncIntervalHours != next.SyncIntervalHours {
+		effective.SyncIntervalHours != next.SyncIntervalHours {
 		return errors.New("environment variables override setup settings. Adjust those variables and restart before saving setup")
 	}
 	return nil
