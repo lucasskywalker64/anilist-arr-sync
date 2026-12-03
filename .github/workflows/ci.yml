@@ -14,45 +14,90 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      web: ${{ steps.filter.outputs.web }}
+      go: ${{ steps.filter.outputs.go }}
+      licenses: ${{ steps.filter.outputs.licenses }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'npm'
-          cache-dependency-path: 'web/package-lock.json'
-
-      - name: Build frontend and test
-        working-directory: web
+      - name: List changed pull request files
+        if: github.event_name == 'pull_request'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          npm ci
-          npm run build
-          npm test
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)' > changed-files.txt
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: 'go.mod'
-          cache: true
+      - name: Classify changed paths
+        id: filter
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files || 0 }}
+        run: |
+          import os
+          from pathlib import Path
 
-      - name: Run tests with race detector
-        run: go test -v -race ./...
+          event = os.environ.get('EVENT_NAME', '')
+          changed_count = int(os.environ.get('PR_CHANGED_FILES', '0') or '0')
+          files_path = Path('changed-files.txt')
+          files = (
+              [line.strip() for line in files_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+              if event == 'pull_request' and files_path.is_file()
+              else []
+          )
 
-  lint:
-    name: Lint
+          go_files = {
+              'legal.go',
+              'go.mod', 'go.sum', '.golangci.yml', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
+          }
+          web_root_files = {'svelte.config.js', 'tsconfig.json'}
+          license_files = {
+              'go.mod', 'go.sum', 'web/package-lock.json', 'web/package.json',
+              'LICENSE', 'THIRD_PARTY_NOTICES.txt', 'legal.go',
+          }
+          ignored_root_files = {'.pr_agent.toml', '.pre-commit-config.yaml', '.gitignore'}
+
+          if event != 'pull_request' or changed_count > 3000 or not files:
+              web = go = licenses = True
+          else:
+              web = go = licenses = False
+              for path in files:
+                  if path == '.github/workflows/ci.yml':
+                      web = go = licenses = True
+                      break
+                  is_web_go = path.startswith('web/') and path.endswith('.go')
+                  matched_web = (path.startswith('web/') and not is_web_go) or path in web_root_files
+                  matched_go = path.startswith(('cmd/', 'internal/')) or is_web_go or path in go_files
+                  matched_licenses = path.startswith('packaging/') or path in license_files
+                  matched_ignored = (
+                      path.startswith(('docs/', '.github/'))
+                      or ('/' not in path and path.endswith('.md'))
+                      or path in ignored_root_files
+                  )
+                  web = web or matched_web
+                  go = go or matched_go
+                  licenses = licenses or matched_licenses
+                  if not (matched_web or matched_go or matched_licenses or matched_ignored):
+                      web = go = licenses = True
+                      break
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"web={'true' if web else 'false'}\n")
+              out.write(f"go={'true' if go else 'false'}\n")
+              out.write(f"licenses={'true' if licenses else 'false'}\n")
+
+  web:
+    name: Web
+    needs: changes
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -67,12 +112,87 @@ jobs:
           cache: 'npm'
           cache-dependency-path: 'web/package-lock.json'
 
-      - name: Build frontend
+      - name: Install dependencies and build frontend
         working-directory: web
+        shell: bash
         run: |
           npm ci
-          npm run check
           npm run build
+
+      - name: Upload built frontend assets
+        if: needs.changes.outputs.go == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Typecheck and test frontend
+        if: needs.changes.outputs.web == 'true'
+        working-directory: web
+        shell: bash
+        run: |
+          npm run check
+          npm test
+
+      - name: Set up Go for embedded SPA check
+        if: needs.changes.outputs.web == 'true' && needs.changes.outputs.go == 'false'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Verify embedded SPA and theme tokens
+        if: needs.changes.outputs.web == 'true' && needs.changes.outputs.go == 'false'
+        run: go test -v ./web ./internal/server -run 'TestDist_EmbedsIndexHTML|TestEmbeddedSPA_'
+
+  test-go:
+    name: Test Go (${{ matrix.os }})
+    needs: [changes, web]
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built frontend assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Run tests with race detector
+        run: go test -v -race ./...
+
+  lint-go:
+    name: Lint Go
+    needs: [changes, web]
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built frontend assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -91,10 +211,67 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Check runtime license notices
-        run: python packaging/licenses.py --check
-
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.14
+
+  licenses:
+    name: Licenses
+    needs: changes
+    if: needs.changes.outputs.licenses == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Install frontend dependencies for license audit
+        working-directory: web
+        run: npm ci
+
+      - name: Check runtime license notices
+        run: python3 packaging/licenses.py --check
+
+  ci-passed:
+    name: ci-passed
+    needs: [changes, web, test-go, lint-go, licenses]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      WEB_RESULT: ${{ needs.web.result }}
+      TEST_GO_RESULT: ${{ needs.test-go.result }}
+      LINT_GO_RESULT: ${{ needs.lint-go.result }}
+      LICENSES_RESULT: ${{ needs.licenses.result }}
+    steps:
+      - name: Verify required CI jobs succeeded or were legitimately skipped
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          for name in WEB TEST_GO LINT_GO LICENSES; do
+            var="${name}_RESULT"
+            result="${!var}"
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              echo "$name job did not pass: $result" >&2
+              exit 1
+            fi
+          done

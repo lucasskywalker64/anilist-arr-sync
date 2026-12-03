@@ -3,9 +3,6 @@ $ErrorActionPreference = 'Stop'
 if ($TargetOS -ne 'windows') { exit 0 }
 $signWindows = $false
 if ($env:RELEASE_MODE -eq 'production') {
-    if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') {
-        throw 'Production requires the Windows ARM64 runner to execute both installer architectures'
-    }
     if ($env:RELEASE_SIGN_WINDOWS -ceq 'true') {
         $signWindows = $true
     } elseif ($env:RELEASE_SIGN_WINDOWS -cne 'false') {
@@ -36,9 +33,9 @@ $installer = Join-Path $output "anilist-arr-sync_$($env:RELEASE_VERSION)_windows
 if ($signWindows) { & "$PSScriptRoot/verify-authenticode.ps1" -Path $installer }
 if ($env:RELEASE_INSTALL_TEST -eq '1') {
     $nativeArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
-    # The PR matrix covers native installers. Publication's single ARM host
-    # verifies both installers before publishing.
-    if ($Arch -eq $nativeArch -or ($env:RELEASE_MODE -ne 'fixture' -and $nativeArch -eq 'arm64')) {
+    # Local/PR snapshot verification tests the host's native installer inline;
+    # release and pre-release workflows run both native installers in parallel jobs.
+    if ($Arch -eq $nativeArch) {
         & "$PSScriptRoot/test-installer.ps1" -Installer $installer -Arch $Arch
         if (!$?) { throw 'Installer lifecycle verification failed' }
         $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()

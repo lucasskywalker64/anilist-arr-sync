@@ -1,7 +1,9 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -251,6 +253,196 @@ func TestProductionWindowsSigningFlagAndRemovedBootstrapMode(t *testing.T) {
 			}
 			if !tc.fail && got != tc.want {
 				t.Fatalf("windowsSigningRequired() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func writeFixtureArchives(t *testing.T, dir string, id updater.Identity, publicKey string) {
+	t.Helper()
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module example.invalid/fixture\n\ngo 1.24\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	src := "package main\nvar version, commit, date, updatePublicKey string\nfunc main() { _ = version + commit + date + updatePublicKey }\n"
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ldflags := fmt.Sprintf("-s -w -X main.version=%s -X main.commit=%s -X main.date=2026-12-03T00:00:00Z -X main.updatePublicKey=%s", id.Version, id.Commit, publicKey)
+	for _, target := range targets {
+		binName := "anilist-arr-sync"
+		if target.os == "windows" {
+			binName += ".exe"
+		}
+		binPath := filepath.Join(srcDir, fmt.Sprintf("%s_%s_%s", target.os, target.arch, binName))
+		cmd := exec.Command("go", "build", "-ldflags", ldflags, "-o", binPath, ".")
+		cmd.Dir = srcDir
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+target.os, "GOARCH="+target.arch)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build fixture binary %s/%s: %v\n%s", target.os, target.arch, err, out)
+		}
+		data, err := os.ReadFile(binPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archiveName, err := updater.ArchiveName(id.Version, target.os, target.arch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archivePath := filepath.Join(dir, archiveName)
+		if target.os == "windows" {
+			f, err := os.Create(archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			zw := zip.NewWriter(f)
+			w, err := zw.Create(binName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		f, err := os.Create(archivePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(f)
+		tw := tar.NewWriter(gz)
+		if err := tw.WriteHeader(&tar.Header{Name: binName, Mode: 0755, Size: int64(len(data))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStageAndFinalizeFailClosedAndExport(t *testing.T) {
+	public, private, err := minisign.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := minisign.EncryptKey("fixture-pass", private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode    string
+		version string
+		channel string
+	}{
+		{mode: "production", version: "v1.2.3", channel: "main"},
+		{mode: "prerelease", version: "v1.2.3-rc.1", channel: "develop"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			work := t.TempDir()
+			t.Chdir(work)
+			commit := strings.Repeat("a", 40)
+			id := updater.Identity{Version: tc.version, Commit: commit, Channel: tc.channel}
+			t.Setenv("RELEASE_MODE", tc.mode)
+			t.Setenv("RELEASE_VERSION", tc.version)
+			t.Setenv("RELEASE_COMMIT", commit)
+			t.Setenv("MINISIGN_PUBLIC_KEY", public.String())
+			t.Setenv("MINISIGN_PRIVATE_KEY", string(encrypted))
+			t.Setenv("MINISIGN_PASSWORD", "fixture-pass")
+			if tc.mode == "production" {
+				t.Setenv("RELEASE_SIGN_WINDOWS", "false")
+			}
+
+			if err := os.MkdirAll(".release", 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll("dist", 0755); err != nil {
+				t.Fatal(err)
+			}
+			writeFixtureArchives(t, "dist", id, public.String())
+			manifest, err := json.Marshal(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(".release/release.json", append(manifest, '\n'), 0644); err != nil {
+				t.Fatal(err)
+			}
+			installers := map[string][]byte{
+				"amd64": []byte("amd64 installer bytes"),
+				"arm64": []byte("arm64 installer bytes"),
+			}
+			if err := os.WriteFile(filepath.Join(".release", installerName(id.Version, "amd64")), installers["amd64"], 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			// Missing arm64 installer must fail stage closed.
+			if err := run([]string{"stage", "dist"}); err == nil {
+				t.Fatal("stage succeeded with missing arm64 installer")
+			}
+
+			if err := os.WriteFile(filepath.Join(".release", installerName(id.Version, "arm64")), installers["arm64"], 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := run([]string{"stage", "dist"}); err != nil {
+				t.Fatalf("stage failed: %v", err)
+			}
+			for _, name := range expectedFiles(id, true) {
+				if _, err := os.Stat(filepath.Join(".release/staged", name)); err != nil {
+					t.Fatalf("staged artifact missing %s: %v", name, err)
+				}
+			}
+
+			// Missing both receipts must fail finalize closed.
+			if err := run([]string{"finalize", ".release/staged"}); err == nil {
+				t.Fatal("finalize succeeded without installer verification receipts")
+			}
+
+			// One receipt only must fail finalize closed.
+			amd64Receipt := fmt.Sprintf("%s %x\n", commit, sha256.Sum256(installers["amd64"]))
+			arm64Receipt := fmt.Sprintf("%s %x\n", commit, sha256.Sum256(installers["arm64"]))
+			if err := os.WriteFile(".release/installer-verified-amd64", []byte(amd64Receipt), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := run([]string{"finalize", ".release/staged"}); err == nil {
+				t.Fatal("finalize succeeded with missing arm64 receipt")
+			}
+
+			// Tampered receipt hash must fail finalize closed.
+			if err := os.WriteFile(".release/installer-verified-arm64", []byte(commit+" "+strings.Repeat("0", 64)+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := run([]string{"finalize", ".release/staged"}); err == nil {
+				t.Fatal("finalize succeeded with mismatched arm64 receipt")
+			}
+
+			// Both valid receipts must finalize, sign checksums, export .release/final, and pass verify.
+			if err := os.WriteFile(".release/installer-verified-arm64", []byte(arm64Receipt), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := run([]string{"finalize", ".release/staged"}); err != nil {
+				t.Fatalf("finalize failed: %v", err)
+			}
+			if err := run([]string{"verify", ".release/final"}); err != nil {
+				t.Fatalf("verify after finalize failed: %v", err)
+			}
+			for _, name := range append(expectedFiles(id, true), "checksums.txt", "checksums.txt.minisig") {
+				if _, err := os.Stat(filepath.Join(".release/final", name)); err != nil {
+					t.Fatalf("final artifact missing %s: %v", name, err)
+				}
 			}
 		})
 	}

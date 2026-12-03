@@ -19,9 +19,17 @@ for (const failedCommand of [null, 0, 1]) {
     if (failedCommand === null) {
       require(action);
       assert.equal(calls.length, 2);
-      assert.equal(calls[0][0], 'goreleaser');
-      assert.ok(calls[0].includes('.goreleaser.yaml'));
-      assert.deepEqual(calls[1], ['go', 'run', './cmd/release', 'export', 'dist']);
+      assert.deepEqual(calls[0], [
+        'goreleaser',
+        'release',
+        '--config',
+        '.goreleaser.yaml',
+        '--clean',
+        '--fail-fast',
+        '--timeout=5h',
+        '--skip=checksum,sign,publish,docker',
+      ]);
+      assert.deepEqual(calls[1], ['go', 'run', './cmd/release', 'stage', 'dist']);
     } else {
       assert.throws(() => require(action), /fixture exit/);
       assert.equal(calls.length, failedCommand + 1);

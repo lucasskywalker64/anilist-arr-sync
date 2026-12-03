@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -17,10 +18,33 @@ class ReleaseAutomation(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def workflow_identity_runner(self, workflow_name, fixtures, base_env):
+    def extract_step_script(self, workflow_name, step_id):
         workflow = Path(__file__).resolve().parents[1] / '.github/workflows' / workflow_name
-        step = workflow.read_text(encoding='utf-8').split('        id: identity\n', 1)[1]
-        script = textwrap.dedent(step.split('        run: |\n', 1)[1].split('      - uses:', 1)[0])
+        lines = workflow.read_text(encoding='utf-8').splitlines()
+        step_marker = f'        id: {step_id}'
+        try:
+            start = lines.index(step_marker)
+        except ValueError as exc:
+            raise AssertionError(f'Missing step id {step_id!r} in {workflow_name}') from exc
+        run_index = None
+        for idx in range(start + 1, len(lines)):
+            if lines[idx] == '        run: |':
+                run_index = idx
+                break
+            if lines[idx].startswith('      - ') or (lines[idx] and not lines[idx].startswith(' ')):
+                break
+        if run_index is None:
+            raise AssertionError(f'Missing run block for step {step_id!r} in {workflow_name}')
+        body = []
+        for line in lines[run_index + 1:]:
+            if line == '' or line.startswith('          '):
+                body.append(line)
+            else:
+                break
+        return textwrap.dedent('\n'.join(body)) + '\n'
+
+    def workflow_identity_runner(self, workflow_name, fixtures, base_env):
+        script = self.extract_step_script(workflow_name, 'identity')
         pwsh = shutil.which('pwsh')
         if not pwsh:
             self.skipTest('pwsh is not available')
@@ -99,7 +123,16 @@ class ReleaseAutomation(unittest.TestCase):
         flags = [
             'RELEASE_SIGN_WINDOWS', 'RELEASE_PUBLISH_GHCR', 'RELEASE_PUBLISH_DOCKERHUB',
         ]
-        fixtures = ("function git { if ($args[0] -eq 'rev-parse') { '0' * 40 }; $global:LASTEXITCODE = 0 }\n")
+        fixtures = (
+            "function git {\n"
+            "  if ($args[0] -eq 'rev-parse') { '0' * 40; $global:LASTEXITCODE = 0; return }\n"
+            "  if ($args[0] -eq 'merge-base') {\n"
+            "    if ($env:FIXTURE_NOT_MAIN -eq '1') { $global:LASTEXITCODE = 1 } else { $global:LASTEXITCODE = 0 }\n"
+            "    return\n"
+            "  }\n"
+            "  $global:LASTEXITCODE = 0\n"
+            "}\n"
+        )
         base_env = {
             **os.environ,
             'TAG': 'v0.1.0',
@@ -112,15 +145,24 @@ class ReleaseAutomation(unittest.TestCase):
         for secret in [
             'SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG',
             'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_ARTIFACT_CONFIGURATION_SLUG',
-            'DOCKERHUB_USERNAME', 'DOCKERHUB_TOKEN',
+            'DOCKERHUB_USERNAME', 'DOCKERHUB_TOKEN', 'FIXTURE_NOT_MAIN',
         ]:
             base_env.pop(secret, None)
 
-        run_case, output, _ = self.workflow_identity_runner('release-production.yml', fixtures, base_env)
+        run_case, output, environment = self.workflow_identity_runner('release-production.yml', fixtures, base_env)
 
         result = run_case({})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('sign_windows=false\n', output.read_text(encoding='utf-8'))
+        env_text = environment.read_text(encoding='utf-8')
+        self.assertIn('RELEASE_MODE=production\n', env_text)
+        self.assertIn('RELEASE_VERSION=v0.1.0\n', env_text)
+        self.assertIn('GORELEASER_CURRENT_TAG=v0.1.0\n', env_text)
+
+        self.assertNotEqual(run_case({'FIXTURE_NOT_MAIN': '1'}).returncode, 0)
+        for bad_tag in ['v0.1.0-rc.1', 'v01.0.0', '0.1.0']:
+            with self.subTest(bad_tag=bad_tag):
+                self.assertNotEqual(run_case({'TAG': bad_tag}).returncode, 0)
 
         for flag in flags:
             for bad in [None, 'yes', 'TRUE', 'FALSE']:
@@ -143,6 +185,132 @@ class ReleaseAutomation(unittest.TestCase):
                 for missing in creds:
                     partial = {k: v for k, v in creds.items() if k != missing}
                     self.assertNotEqual(run_case({flag: 'true', **partial}).returncode, 0)
+
+    def test_published_containers_identity_fails_closed(self):
+        flags = ['RELEASE_SIGN_WINDOWS', 'RELEASE_PUBLISH_GHCR', 'RELEASE_PUBLISH_DOCKERHUB']
+        fixtures = (
+            "function git {\n"
+            "  if ($args[0] -eq 'rev-parse') { '0' * 40; $global:LASTEXITCODE = 0; return }\n"
+            "  if ($args[0] -eq 'merge-base') {\n"
+            "    if ($env:FIXTURE_NOT_MAIN -eq '1') { $global:LASTEXITCODE = 1 } else { $global:LASTEXITCODE = 0 }\n"
+            "    return\n"
+            "  }\n"
+            "  $global:LASTEXITCODE = 0\n"
+            "}\n"
+        )
+        base_env = {
+            **os.environ,
+            'TAG': 'v1.2.3',
+            'PUBLIC_SOURCE': 'true',
+            'MINISIGN_PUBLIC_KEY': 'pubkey',
+            **{flag: 'false' for flag in flags},
+        }
+        for secret in ['DOCKERHUB_USERNAME', 'DOCKERHUB_TOKEN', 'FIXTURE_NOT_MAIN']:
+            base_env.pop(secret, None)
+
+        run_case, output, _ = self.workflow_identity_runner('release-containers.yml', fixtures, base_env)
+
+        result = run_case({})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out_text = output.read_text(encoding='utf-8')
+        self.assertIn('version=v1.2.3\n', out_text)
+        self.assertIn('sign_windows=false\n', out_text)
+        self.assertIn('publish_ghcr=false\n', out_text)
+        self.assertIn('publish_dockerhub=false\n', out_text)
+
+        self.assertNotEqual(run_case({'FIXTURE_NOT_MAIN': '1'}).returncode, 0)
+        self.assertNotEqual(run_case({'PUBLIC_SOURCE': 'false'}).returncode, 0)
+        self.assertNotEqual(run_case({'MINISIGN_PUBLIC_KEY': ''}).returncode, 0)
+        for bad_tag in ['v1.2.3-rc.1', 'v01.2.3', '1.2.3']:
+            with self.subTest(bad_tag=bad_tag):
+                self.assertNotEqual(run_case({'TAG': bad_tag}).returncode, 0)
+
+        for flag in flags:
+            for bad in [None, 'yes', 'TRUE', 'FALSE']:
+                with self.subTest(flag=flag, bad=bad):
+                    self.assertNotEqual(run_case({flag: bad}).returncode, 0)
+
+        creds = {'DOCKERHUB_USERNAME': 'user', 'DOCKERHUB_TOKEN': 'tok'}
+        self.assertEqual(run_case({'RELEASE_PUBLISH_DOCKERHUB': 'true', **creds}).returncode, 0)
+        for missing in creds:
+            partial = {k: v for k, v in creds.items() if k != missing}
+            self.assertNotEqual(run_case({'RELEASE_PUBLISH_DOCKERHUB': 'true', **partial}).returncode, 0)
+
+    def test_release_workflows_draft_and_parallel_wiring(self):
+        workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
+        prod = (workflows / 'release-production.yml').read_text(encoding='utf-8')
+        pre = (workflows / 'release-prerelease.yml').read_text(encoding='utf-8')
+        containers = (workflows / 'release-containers.yml').read_text(encoding='utf-8')
+
+        self.assertIn('queue: max', prod)
+        self.assertIn('--draft', prod)
+        self.assertNotIn('release-containers.yml', prod)
+        for name, text in [('production', prod), ('prerelease', pre)]:
+            with self.subTest(workflow=name):
+                self.assertIn('frontend-artifact: release-frontend', text)
+                self.assertIn('runs-on: windows-latest', text)
+                self.assertIn('windows-11-arm', text)
+                self.assertIn('cmd/release finalize', text)
+                self.assertNotIn('--parallelism=1', text)
+
+        self.assertIn('release:\n    types: [published]', containers)
+        self.assertIn('!github.event.release.prerelease && !github.event.release.draft', containers)
+        self.assertIn('gh release download', containers)
+        self.assertNotIn("github.event_name == 'workflow_call'", containers)
+        self.assertIn("inputs.mode != ''", containers)
+        self.assertNotIn('\nconcurrency:\n', containers)
+        self.assertIn('    concurrency:\n      group: release-containers-${{ inputs.mode != \'\' && inputs.mode || \'production\' }}\n      cancel-in-progress: false\n      queue: max', containers)
+
+    def test_ci_path_filter_routes_non_code_frontend_backend_licenses_and_unknown_paths(self):
+        script = self.extract_step_script('ci.yml', 'filter')
+        with tempfile.TemporaryDirectory() as temp:
+            script_path = Path(temp, 'filter.py')
+            script_path.write_text(script, encoding='utf-8')
+            output_path = Path(temp, 'output')
+            files_path = Path(temp, 'changed-files.txt')
+
+            def run_filter(event_name, files, changed_count=None):
+                output_path.write_text('', encoding='utf-8')
+                files_path.write_text('\n'.join(files) + ('\n' if files else ''), encoding='utf-8')
+                env = {
+                    **os.environ,
+                    'EVENT_NAME': event_name,
+                    'PR_CHANGED_FILES': str(len(files) if changed_count is None else changed_count),
+                    'GITHUB_OUTPUT': str(output_path),
+                }
+                result = subprocess.run([sys.executable, str(script_path)], cwd=temp, capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                parsed = {}
+                for line in output_path.read_text(encoding='utf-8').splitlines():
+                    key, value = line.split('=', 1)
+                    parsed[key] = value
+                return parsed
+
+            cases = [
+                ('push-runs-all', 'push', [], None, {'web': 'true', 'go': 'true', 'licenses': 'true'}),
+                ('non-code-docs-and-workflows', 'pull_request', ['docs/guide.md', 'README.md', '.github/workflows/release-production.yml', '.gitignore', '.pr_agent.toml', '.pre-commit-config.yaml'], None, {'web': 'false', 'go': 'false', 'licenses': 'false'}),
+                ('ci-workflow-runs-all', 'pull_request', ['.github/workflows/ci.yml'], None, {'web': 'true', 'go': 'true', 'licenses': 'true'}),
+                ('frontend-only', 'pull_request', ['web/src/App.svelte', 'tsconfig.json'], None, {'web': 'true', 'go': 'false', 'licenses': 'false'}),
+                ('frontend-lockfile-runs-web-and-licenses', 'pull_request', ['web/package-lock.json'], None, {'web': 'true', 'go': 'false', 'licenses': 'true'}),
+                ('backend-only', 'pull_request', ['internal/server/ui.go', 'cmd/anilist-arr-sync/main.go'], None, {'web': 'false', 'go': 'true', 'licenses': 'false'}),
+                ('go-embed-is-backend', 'pull_request', ['web/embed.go', 'web/embed_test.go'], None, {'web': 'false', 'go': 'true', 'licenses': 'false'}),
+                ('web-go-file-is-backend', 'pull_request', ['web/assets_test.go'], None, {'web': 'false', 'go': 'true', 'licenses': 'false'}),
+                ('go-mod-runs-go-and-licenses', 'pull_request', ['go.mod', 'go.sum'], None, {'web': 'false', 'go': 'true', 'licenses': 'true'}),
+                ('packaging-runs-licenses-only', 'pull_request', ['packaging/release.py'], None, {'web': 'false', 'go': 'false', 'licenses': 'true'}),
+                ('unknown-new-path-runs-all', 'pull_request', ['scripts/new-tool.sh'], None, {'web': 'true', 'go': 'true', 'licenses': 'true'}),
+                ('truncated-pr-file-list-runs-all', 'pull_request', ['README.md'], 3001, {'web': 'true', 'go': 'true', 'licenses': 'true'}),
+                ('empty-pr-file-list-runs-all', 'pull_request', [], 0, {'web': 'true', 'go': 'true', 'licenses': 'true'}),
+            ]
+            for label, event_name, files, count, expected in cases:
+                with self.subTest(case=label):
+                    self.assertEqual(run_filter(event_name, files, count), expected)
+
+        ci_text = (Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        self.assertIn('ci-passed:', ci_text)
+        self.assertIn('if: always()', ci_text)
+        self.assertIn("TestDist_EmbedsIndexHTML|TestEmbeddedSPA_", ci_text)
+        self.assertIn('previous_filename', ci_text)
+        self.assertNotIn('dorny/paths-filter', ci_text)
 
     def test_extract_changelog_returns_matching_version_and_trims_reference_links(self):
         module = self.module()

@@ -7,23 +7,17 @@ permissions:
 concurrency:
   group: production-release
   cancel-in-progress: false
+  queue: max
 jobs:
-  release:
+  frontend:
     if: '!contains(github.ref_name, ''-'')'
-    # ARM Windows executes arm64 natively and amd64 through Windows emulation.
-    # Both installer lifecycles must pass inside post-build hooks, before hashes.
-    runs-on: windows-11-arm
+    runs-on: ubuntu-latest
     environment: release
-    timeout-minutes: 360
-    permissions:
-      contents: write
-      actions: read
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.identity.outputs.version }}
       commit: ${{ steps.identity.outputs.commit }}
       sign_windows: ${{ steps.identity.outputs.sign_windows }}
-      publish_ghcr: ${{ steps.identity.outputs.publish_ghcr }}
-      publish_dockerhub: ${{ steps.identity.outputs.publish_dockerhub }}
     env:
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
       RELEASE_SIGN_WINDOWS: ${{ vars.RELEASE_SIGN_WINDOWS }}
@@ -33,7 +27,6 @@ jobs:
       SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
       SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
       SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-      RELEASE_INSTALL_TEST: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,7 +47,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:PUBLIC_SOURCE -ne 'true') { throw 'Release source must remain publicly accessible' }
-          if ($env:TAG -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+          if ($env:TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
             throw 'Production release requires a stable semantic version tag'
           }
           git merge-base --is-ancestor HEAD origin/main
@@ -80,51 +73,178 @@ jobs:
           foreach ($name in $required) {
             if (![Environment]::GetEnvironmentVariable($name)) { throw "Missing $name" }
           }
-          foreach ($line in @('RELEASE_MODE=production', "RELEASE_VERSION=$env:TAG", "RELEASE_COMMIT=$commit")) {
+          foreach ($line in @('RELEASE_MODE=production', "RELEASE_VERSION=$env:TAG", "RELEASE_COMMIT=$commit", "GORELEASER_CURRENT_TAG=$env:TAG")) {
             $line | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           }
           foreach ($line in @(
             "version=$env:TAG",
             "commit=$commit",
-            "sign_windows=$env:RELEASE_SIGN_WINDOWS",
-            "publish_ghcr=$env:RELEASE_PUBLISH_GHCR",
-            "publish_dockerhub=$env:RELEASE_PUBLISH_DOCKERHUB"
+            "sign_windows=$env:RELEASE_SIGN_WINDOWS"
           )) {
             $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
-      - uses: ./.github/actions/release-tools
-      - name: Write release notes
-        shell: pwsh
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build and typecheck embedded UI
+        working-directory: web
         run: |
-          python packaging/release.py release-notes
-          if ($LASTEXITCODE -ne 0) { throw 'Release notes generation failed' }
-      - name: Build once, sign when enabled, test installers, hash, and publish
+          npm ci
+          npm run check
+          npm run build
+      - name: Check audited runtime licenses and notices
+        run: python3 packaging/licenses.py --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-frontend
+          path: web/dist/*
+          if-no-files-found: error
+          retention-days: 3
+  build:
+    needs: frontend
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_MODE: production
+      RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
+      GORELEASER_CURRENT_TAG: ${{ needs.frontend.outputs.version }}
+      MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+      RELEASE_SIGN_WINDOWS: ${{ needs.frontend.outputs.sign_windows }}
+      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+      SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+      SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/release-tools
+        with:
+          frontend-artifact: release-frontend
+      - name: Build once, sign when enabled, and stage artifacts
         uses: ./.github/actions/production-release
         env:
-          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-staged
+          path: .release/staged/*
+          if-no-files-found: error
+          retention-days: 3
+  test-installer:
+    needs: [frontend, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: amd64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      RELEASE_MODE: production
+      RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
+      RELEASE_SIGN_WINDOWS: ${{ needs.frontend.outputs.sign_windows }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.frontend.outputs.commit }}
+          persist-credentials: false
+      - name: Complete hosted ARM64 desktop setup
+        if: runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: ./packaging/prepare-arm64-desktop.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-staged
+          path: .release/staged
+      - name: Verify native Windows installer lifecycle
+        shell: pwsh
+        env:
+          INSTALLER_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = ".release/staged/anilist-arr-sync_$($env:RELEASE_VERSION)_windows_$($env:INSTALLER_ARCH)_setup.exe"
+          & ./packaging/test-installer.ps1 -Installer $installer -Arch $env:INSTALLER_ARCH
+          if (!$?) { throw 'Installer lifecycle verification failed' }
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$env:RELEASE_COMMIT $hash" | Set-Content ".release/installer-verified-$($env:INSTALLER_ARCH)" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-installer-verified-${{ matrix.arch }}
+          path: .release/installer-verified-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 3
+  finalize:
+    needs: [frontend, build, test-installer]
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      RELEASE_MODE: production
+      RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
+      RELEASE_SIGN_WINDOWS: ${{ needs.frontend.outputs.sign_windows }}
+      MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.frontend.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-staged
+          path: .release/staged
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-installer-verified-amd64
+          path: .release
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-installer-verified-arm64
+          path: .release
+      - name: Verify installer receipts, sign checksums, export, and stage draft release
+        shell: pwsh
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go run ./cmd/release finalize .release/staged
+          if ($LASTEXITCODE -ne 0) { throw 'Release finalization failed' }
+          python packaging/release.py release-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release notes generation failed' }
+          $files = Get-ChildItem -LiteralPath .release/final -File | Sort-Object Name | ForEach-Object FullName
+          gh release create $env:RELEASE_VERSION --draft --verify-tag --title $env:RELEASE_VERSION --notes-file .release/notes.md @files
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: production-final
           path: .release/final/*
           if-no-files-found: error
           retention-days: 7
-  containers:
-    needs: release
-    if: needs.release.outputs.publish_ghcr == 'true' || needs.release.outputs.publish_dockerhub == 'true'
-    uses: ./.github/workflows/release-containers.yml
-    permissions:
-      contents: read
-      packages: write
-    with:
-      mode: production
-      version: ${{ needs.release.outputs.version }}
-      commit: ${{ needs.release.outputs.commit }}
-      artifact: production-final
-      sign_windows: ${{ needs.release.outputs.sign_windows }}
-      publish_ghcr: ${{ needs.release.outputs.publish_ghcr == 'true' }}
-      publish_dockerhub: ${{ needs.release.outputs.publish_dockerhub == 'true' }}
-    secrets: inherit

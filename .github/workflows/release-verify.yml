@@ -31,8 +31,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Verify publication failure paths
         run: python -m unittest discover -s packaging -p '*_test.py'
+      - name: Verify production action command boundaries
+        run: node --test packaging/production.test.cjs
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -87,8 +92,6 @@ jobs:
         run: ./packaging/test-installer-process.ps1
       - name: Build and verify disposable-key snapshot
         run: go test -v ./cmd/release -run '^TestSnapshot$' -count=1 -timeout=30m
-      - name: Verify production action command boundaries
-        run: node --test packaging/production.test.cjs
       - uses: actions/upload-artifact@v4
         with:
           name: fixture-${{ runner.arch }}

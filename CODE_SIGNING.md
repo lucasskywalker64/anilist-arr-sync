@@ -58,11 +58,13 @@ installers. Inno Setup invokes signing for the installer, uninstaller, and its
 temporary executable copies. The Windows service, tray, and detached update
 worker use the same application executable, preserving its signature.
 
-After signing (when enabled), packaging, and installer verification, SHA256 hashes cover the final
-archives, installers, and `release.json`. Minisign signs the exact `checksums.txt`
-bytes. Artifact bytes are not changed after hashing. Production signing (when
-enabled) and final-byte checks precede release publication and downstream
-container publication.
+After signing (when enabled), packaging, and native installer verification for
+both Windows architectures, SHA256 hashes cover the final archives, installers,
+and `release.json`. Minisign signs the exact `checksums.txt` bytes. Artifact
+bytes are not changed after hashing. Stable releases are staged as draft GitHub
+releases for review before publication; publishing the draft release triggers
+container verification (`cmd/release verify` and runtime health checks) and
+registry publication.
 
 Missing or invalid feature-flag configuration, missing signing credentials when
 enabled, failed or rejected signing, approval timeout, invalid signatures, failed

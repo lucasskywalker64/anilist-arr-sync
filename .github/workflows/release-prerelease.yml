@@ -9,11 +9,9 @@ concurrency:
   cancel-in-progress: false
   queue: max
 jobs:
-  build:
-    # ARM Windows executes arm64 natively and amd64 through Windows emulation.
-    # Both installer lifecycles must pass inside post-build hooks, before hashes.
-    runs-on: windows-11-arm
-    timeout-minutes: 60
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.identity.outputs.version }}
       commit: ${{ steps.identity.outputs.commit }}
@@ -23,7 +21,6 @@ jobs:
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
       RELEASE_PUBLISH_GHCR: ${{ vars.RELEASE_PUBLISH_GHCR }}
       RELEASE_PUBLISH_DOCKERHUB: ${{ vars.RELEASE_PUBLISH_DOCKERHUB }}
-      RELEASE_INSTALL_TEST: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,17 +73,143 @@ jobs:
           )) {
             $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build and typecheck embedded UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+      - name: Check audited runtime licenses and notices
+        run: python3 packaging/licenses.py --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-frontend
+          path: web/dist/*
+          if-no-files-found: error
+          retention-days: 3
+  build:
+    needs: frontend
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_MODE: prerelease
+      RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
+      GORELEASER_CURRENT_TAG: ${{ needs.frontend.outputs.version }}
+      MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/release-tools
-      - name: Build once, test installers, hash, and export final artifacts
+        with:
+          frontend-artifact: release-frontend
+      - name: Build once and stage artifacts
         shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          goreleaser release --config .goreleaser.yaml --clean --fail-fast --timeout=30m --skip=checksum,sign,publish,docker
+          if ($LASTEXITCODE -ne 0) { throw 'Pre-release packaging failed' }
+          go run ./cmd/release stage dist
+          if ($LASTEXITCODE -ne 0) { throw 'Staged artifact verification failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prerelease-staged
+          path: .release/staged/*
+          if-no-files-found: error
+          retention-days: 3
+  test-installer:
+    needs: [frontend, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: amd64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      RELEASE_MODE: prerelease
+      RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.frontend.outputs.commit }}
+          persist-credentials: false
+      - name: Complete hosted ARM64 desktop setup
+        if: runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: ./packaging/prepare-arm64-desktop.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: prerelease-staged
+          path: .release/staged
+      - name: Verify native Windows installer lifecycle
+        shell: pwsh
+        env:
+          INSTALLER_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = ".release/staged/anilist-arr-sync_$($env:RELEASE_VERSION)_windows_$($env:INSTALLER_ARCH)_setup.exe"
+          & ./packaging/test-installer.ps1 -Installer $installer -Arch $env:INSTALLER_ARCH
+          if (!$?) { throw 'Installer lifecycle verification failed' }
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$env:RELEASE_COMMIT $hash" | Set-Content ".release/installer-verified-$($env:INSTALLER_ARCH)" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prerelease-installer-verified-${{ matrix.arch }}
+          path: .release/installer-verified-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 3
+  finalize:
+    needs: [frontend, build, test-installer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RELEASE_MODE: prerelease
+      RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
+      MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.frontend.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: prerelease-staged
+          path: .release/staged
+      - uses: actions/download-artifact@v4
+        with:
+          name: prerelease-installer-verified-amd64
+          path: .release
+      - uses: actions/download-artifact@v4
+        with:
+          name: prerelease-installer-verified-arm64
+          path: .release
+      - name: Verify installer receipts, sign checksums, and export final artifacts
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        run: |
-          goreleaser release --config .goreleaser.yaml --clean --fail-fast --parallelism=1 --timeout=30m --skip=publish,docker
-          if ($LASTEXITCODE -ne 0) { throw 'Pre-release packaging failed' }
-          go run ./cmd/release export dist
-          if ($LASTEXITCODE -ne 0) { throw 'Final-byte verification failed' }
+        run: go run ./cmd/release finalize .release/staged
       - uses: actions/upload-artifact@v4
         with:
           name: prerelease-final
@@ -94,43 +217,44 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   containers:
-    needs: build
-    if: needs.build.outputs.publish_ghcr == 'true' || needs.build.outputs.publish_dockerhub == 'true'
+    needs: [frontend, finalize]
+    if: needs.frontend.outputs.publish_ghcr == 'true' || needs.frontend.outputs.publish_dockerhub == 'true'
     uses: ./.github/workflows/release-containers.yml
     permissions:
       contents: read
       packages: write
     with:
       mode: prerelease
-      version: ${{ needs.build.outputs.version }}
-      commit: ${{ needs.build.outputs.commit }}
+      version: ${{ needs.frontend.outputs.version }}
+      commit: ${{ needs.frontend.outputs.commit }}
       artifact: prerelease-final
-      publish_ghcr: ${{ needs.build.outputs.publish_ghcr == 'true' }}
-      publish_dockerhub: ${{ needs.build.outputs.publish_dockerhub == 'true' }}
+      publish_ghcr: ${{ needs.frontend.outputs.publish_ghcr == 'true' }}
+      publish_dockerhub: ${{ needs.frontend.outputs.publish_dockerhub == 'true' }}
     secrets: inherit
   publish:
-    needs: [build, containers]
+    needs: [frontend, finalize, containers]
     if: >-
       always() &&
-      needs.build.result == 'success' &&
+      needs.finalize.result == 'success' &&
       (needs.containers.result == 'success' || needs.containers.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       RELEASE_MODE: prerelease
-      RELEASE_VERSION: ${{ needs.build.outputs.version }}
-      RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+      RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.build.outputs.commit }}
+          ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
       - uses: actions/download-artifact@v4
         with:
           name: prerelease-final
