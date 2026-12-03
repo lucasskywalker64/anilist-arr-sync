@@ -256,6 +256,8 @@ class ReleaseAutomation(unittest.TestCase):
         self.assertIn('release:\n    types: [published]', containers)
         self.assertIn('!github.event.release.prerelease && !github.event.release.draft', containers)
         self.assertIn('gh release download', containers)
+        self.assertNotIn("github.event_name == 'workflow_call'", containers)
+        self.assertIn("inputs.mode != ''", containers)
 
     def test_ci_path_filter_routes_non_code_frontend_backend_licenses_and_unknown_paths(self):
         script = self.extract_step_script('ci.yml', 'filter')
@@ -304,6 +306,7 @@ class ReleaseAutomation(unittest.TestCase):
         self.assertIn('ci-passed:', ci_text)
         self.assertIn('if: always()', ci_text)
         self.assertIn("TestDist_EmbedsIndexHTML|TestEmbeddedSPA_", ci_text)
+        self.assertIn('previous_filename', ci_text)
         self.assertNotIn('dorny/paths-filter', ci_text)
 
     def test_extract_changelog_returns_matching_version_and_trims_reference_links(self):

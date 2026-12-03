@@ -85,9 +85,10 @@ jobs:
   publish:
     needs: [validate-published]
     if: >-
-      always() &&
-      (github.event_name == 'workflow_call' ||
-        (needs.validate-published.result == 'success' &&
+      !cancelled() &&
+      ((inputs.mode != '' && needs.validate-published.result == 'skipped') ||
+        (github.event_name == 'release' &&
+          needs.validate-published.result == 'success' &&
           (needs.validate-published.outputs.publish_ghcr == 'true' ||
             needs.validate-published.outputs.publish_dockerhub == 'true')))
     runs-on: ubuntu-latest
@@ -95,22 +96,24 @@ jobs:
       contents: read
       packages: write
     env:
-      RELEASE_MODE: ${{ github.event_name == 'workflow_call' && inputs.mode || 'production' }}
-      RELEASE_VERSION: ${{ github.event_name == 'workflow_call' && inputs.version || needs.validate-published.outputs.version }}
-      RELEASE_COMMIT: ${{ github.event_name == 'workflow_call' && inputs.commit || needs.validate-published.outputs.commit }}
-      RELEASE_SIGN_WINDOWS: ${{ github.event_name == 'workflow_call' && inputs.sign_windows || needs.validate-published.outputs.sign_windows }}
+      RELEASE_MODE: ${{ inputs.mode != '' && inputs.mode || 'production' }}
+      RELEASE_VERSION: ${{ inputs.mode != '' && inputs.version || needs.validate-published.outputs.version }}
+      RELEASE_COMMIT: ${{ inputs.mode != '' && inputs.commit || needs.validate-published.outputs.commit }}
+      RELEASE_SIGN_WINDOWS: ${{ inputs.mode != '' && inputs.sign_windows || needs.validate-published.outputs.sign_windows }}
+      PUBLISH_GHCR: ${{ (inputs.mode != '' && inputs.publish_ghcr) || (github.event_name == 'release' && needs.validate-published.outputs.publish_ghcr == 'true') }}
+      PUBLISH_DOCKERHUB: ${{ (inputs.mode != '' && inputs.publish_dockerhub) || (github.event_name == 'release' && needs.validate-published.outputs.publish_dockerhub == 'true') }}
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.commit || needs.validate-published.outputs.commit }}
+          ref: ${{ env.RELEASE_COMMIT }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
       - uses: actions/download-artifact@v4
-        if: github.event_name == 'workflow_call'
+        if: inputs.mode != ''
         with:
           name: ${{ inputs.artifact }}
           path: .release/final
@@ -142,21 +145,19 @@ jobs:
           RELEASE_CONTAINER_TEST: '1'
         run: go test ./cmd/release -run '^TestContainerArtifacts$' -count=1 -timeout=15m
       - uses: docker/login-action@v3
-        if: (github.event_name == 'workflow_call' && inputs.publish_ghcr) || (github.event_name == 'release' && needs.validate-published.outputs.publish_ghcr == 'true')
+        if: env.PUBLISH_GHCR == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - uses: docker/login-action@v3
-        if: (github.event_name == 'workflow_call' && inputs.publish_dockerhub) || (github.event_name == 'release' && needs.validate-published.outputs.publish_dockerhub == 'true')
+        if: env.PUBLISH_DOCKERHUB == 'true'
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Publish enabled multiarch registries
         shell: bash
         env:
-          PUBLISH_GHCR: ${{ (github.event_name == 'workflow_call' && inputs.publish_ghcr) || (github.event_name == 'release' && needs.validate-published.outputs.publish_ghcr == 'true') }}
-          PUBLISH_DOCKERHUB: ${{ (github.event_name == 'workflow_call' && inputs.publish_dockerhub) || (github.event_name == 'release' && needs.validate-published.outputs.publish_dockerhub == 'true') }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           set -euo pipefail

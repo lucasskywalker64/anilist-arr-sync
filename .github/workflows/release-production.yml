@@ -79,9 +79,7 @@ jobs:
           foreach ($line in @(
             "version=$env:TAG",
             "commit=$commit",
-            "sign_windows=$env:RELEASE_SIGN_WINDOWS",
-            "publish_ghcr=$env:RELEASE_PUBLISH_GHCR",
-            "publish_dockerhub=$env:RELEASE_PUBLISH_DOCKERHUB"
+            "sign_windows=$env:RELEASE_SIGN_WINDOWS"
           )) {
             $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
