@@ -723,6 +723,11 @@ func TestDetachedWorkerReplacementAndRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
+				if workerPID := completedWorker(p.Directory); workerPID > 0 {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = waitProcess(ctx, workerPID)
+				}
 				b, err := os.ReadFile(filepath.Join(p.Directory, "child.pid"))
 				if err != nil {
 					return
@@ -763,6 +768,13 @@ func TestDetachedWorkerReplacementAndRollback(t *testing.T) {
 					t.Fatal("detached worker did not finish")
 				case <-time.After(20 * time.Millisecond):
 				}
+			}
+			workerPID := completedWorker(p.Directory)
+			if workerPID <= 0 {
+				t.Fatal("completed detached worker did not record its PID")
+			}
+			if err := waitProcess(ctx, workerPID); err != nil {
+				t.Fatalf("detached worker %d did not exit: %v", workerPID, err)
 			}
 			for _, staged := range []string{p.Snapshot, p.Next} {
 				if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {

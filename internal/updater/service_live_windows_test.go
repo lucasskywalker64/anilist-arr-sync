@@ -336,6 +336,16 @@ func cleanupLiveService(t *testing.T, service *mgr.Service, data string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if entries, err := os.ReadDir(filepath.Join(data, "staging")); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "update-") {
+				continue
+			}
+			if pid := completedWorker(filepath.Join(data, "staging", entry.Name())); pid > 0 {
+				_ = waitProcess(ctx, pid)
+			}
+		}
+	}
 	if err := (&serviceProcess{service: service}).Stop(ctx); err != nil {
 		t.Errorf("stop fixture service: %v", err)
 	}
