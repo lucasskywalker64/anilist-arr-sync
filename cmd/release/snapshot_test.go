@@ -70,7 +70,7 @@ func TestSnapshot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			command := exec.Command("goreleaser", "release", "--config", ".goreleaser.yaml", "--snapshot", "--clean", "--skip=publish,docker", "--parallelism=1", "--timeout=8m")
+			command := exec.Command("goreleaser", "release", "--config", ".goreleaser.yaml", "--snapshot", "--clean", "--skip=publish,docker", "--timeout=8m")
 			command.Stdout, command.Stderr = os.Stdout, os.Stderr
 			if err := command.Run(); err != nil {
 				t.Fatalf("snapshot failed: %v", err)

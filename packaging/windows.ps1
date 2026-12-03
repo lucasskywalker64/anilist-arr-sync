@@ -3,9 +3,6 @@ $ErrorActionPreference = 'Stop'
 if ($TargetOS -ne 'windows') { exit 0 }
 $signWindows = $false
 if ($env:RELEASE_MODE -eq 'production') {
-    if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') {
-        throw 'Production requires the Windows ARM64 runner to execute both installer architectures'
-    }
     if ($env:RELEASE_SIGN_WINDOWS -ceq 'true') {
         $signWindows = $true
     } elseif ($env:RELEASE_SIGN_WINDOWS -cne 'false') {

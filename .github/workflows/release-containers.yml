@@ -9,32 +9,121 @@ on:
       sign_windows: {type: string, required: false, default: 'false'}
       publish_ghcr: {type: boolean, required: true}
       publish_dockerhub: {type: boolean, required: true}
+  release:
+    types: [published]
 permissions:
   contents: read
+concurrency:
+  group: release-containers-${{ github.event_name == 'release' && 'production' || inputs.mode }}
+  cancel-in-progress: false
 jobs:
+  validate-published:
+    if: github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      commit: ${{ steps.identity.outputs.commit }}
+      sign_windows: ${{ steps.identity.outputs.sign_windows }}
+      publish_ghcr: ${{ steps.identity.outputs.publish_ghcr }}
+      publish_dockerhub: ${{ steps.identity.outputs.publish_dockerhub }}
+    env:
+      MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+      RELEASE_SIGN_WINDOWS: ${{ vars.RELEASE_SIGN_WINDOWS }}
+      RELEASE_PUBLISH_GHCR: ${{ vars.RELEASE_PUBLISH_GHCR }}
+      RELEASE_PUBLISH_DOCKERHUB: ${{ vars.RELEASE_PUBLISH_DOCKERHUB }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate published release identity, feature flags, and credentials
+        id: identity
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PUBLIC_SOURCE: ${{ !github.event.repository.private }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PUBLIC_SOURCE -ne 'true') { throw 'Release source must remain publicly accessible' }
+          if ($env:TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Published container release requires a stable semantic version tag'
+          }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Published release commit must belong to main' }
+          $commit = (git rev-parse HEAD).Trim()
+          foreach ($flag in @(
+            'RELEASE_SIGN_WINDOWS',
+            'RELEASE_PUBLISH_GHCR',
+            'RELEASE_PUBLISH_DOCKERHUB'
+          )) {
+            $value = [Environment]::GetEnvironmentVariable($flag)
+            if ($value -cne 'true' -and $value -cne 'false') {
+              throw "$flag must be explicitly set to 'true' or 'false'"
+            }
+          }
+          $required = [System.Collections.Generic.List[string]]@('MINISIGN_PUBLIC_KEY')
+          if ($env:RELEASE_PUBLISH_DOCKERHUB -ceq 'true') {
+            $required.AddRange([string[]]@('DOCKERHUB_USERNAME', 'DOCKERHUB_TOKEN'))
+          }
+          foreach ($name in $required) {
+            if (![Environment]::GetEnvironmentVariable($name)) { throw "Missing $name" }
+          }
+          foreach ($line in @(
+            "version=$env:TAG",
+            "commit=$commit",
+            "sign_windows=$env:RELEASE_SIGN_WINDOWS",
+            "publish_ghcr=$env:RELEASE_PUBLISH_GHCR",
+            "publish_dockerhub=$env:RELEASE_PUBLISH_DOCKERHUB"
+          )) {
+            $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
   publish:
+    needs: [validate-published]
+    if: >-
+      always() &&
+      (github.event_name == 'workflow_call' ||
+        (needs.validate-published.result == 'success' &&
+          (needs.validate-published.outputs.publish_ghcr == 'true' ||
+            needs.validate-published.outputs.publish_dockerhub == 'true')))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
-      RELEASE_MODE: ${{ inputs.mode }}
-      RELEASE_VERSION: ${{ inputs.version }}
-      RELEASE_COMMIT: ${{ inputs.commit }}
-      RELEASE_SIGN_WINDOWS: ${{ inputs.sign_windows }}
+      RELEASE_MODE: ${{ github.event_name == 'workflow_call' && inputs.mode || 'production' }}
+      RELEASE_VERSION: ${{ github.event_name == 'workflow_call' && inputs.version || needs.validate-published.outputs.version }}
+      RELEASE_COMMIT: ${{ github.event_name == 'workflow_call' && inputs.commit || needs.validate-published.outputs.commit }}
+      RELEASE_SIGN_WINDOWS: ${{ github.event_name == 'workflow_call' && inputs.sign_windows || needs.validate-published.outputs.sign_windows }}
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.commit }}
+          ref: ${{ github.event_name == 'workflow_call' && inputs.commit || needs.validate-published.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
       - uses: actions/download-artifact@v4
+        if: github.event_name == 'workflow_call'
         with:
           name: ${{ inputs.artifact }}
           path: .release/final
+      - name: Download published release assets
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf .release/final
+          mkdir -p .release/final
+          gh release download "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --dir .release/final --clobber
       - name: Verify final artifacts and stage the same Linux executables
         run: |
           set -euo pipefail
@@ -53,21 +142,21 @@ jobs:
           RELEASE_CONTAINER_TEST: '1'
         run: go test ./cmd/release -run '^TestContainerArtifacts$' -count=1 -timeout=15m
       - uses: docker/login-action@v3
-        if: inputs.publish_ghcr
+        if: (github.event_name == 'workflow_call' && inputs.publish_ghcr) || (github.event_name == 'release' && needs.validate-published.outputs.publish_ghcr == 'true')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - uses: docker/login-action@v3
-        if: inputs.publish_dockerhub
+        if: (github.event_name == 'workflow_call' && inputs.publish_dockerhub) || (github.event_name == 'release' && needs.validate-published.outputs.publish_dockerhub == 'true')
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Publish enabled multiarch registries
         shell: bash
         env:
-          PUBLISH_GHCR: ${{ inputs.publish_ghcr }}
-          PUBLISH_DOCKERHUB: ${{ inputs.publish_dockerhub }}
+          PUBLISH_GHCR: ${{ (github.event_name == 'workflow_call' && inputs.publish_ghcr) || (github.event_name == 'release' && needs.validate-published.outputs.publish_ghcr == 'true') }}
+          PUBLISH_DOCKERHUB: ${{ (github.event_name == 'workflow_call' && inputs.publish_dockerhub) || (github.event_name == 'release' && needs.validate-published.outputs.publish_dockerhub == 'true') }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           set -euo pipefail
