@@ -61,10 +61,14 @@ def format_release_notes(body, version, commit, sign_windows):
     )
 
 
-def render_release_notes(version, commit, sign_windows, changelog_path=Path('CHANGELOG.md')):
+def validate_changelog(version, changelog_path=Path('CHANGELOG.md')):
     if not changelog_path.is_file():
         raise ValueError(f'Missing changelog file: {changelog_path}')
-    body = extract_changelog(changelog_path.read_text(encoding='utf-8'), version)
+    return extract_changelog(changelog_path.read_text(encoding='utf-8'), version)
+
+
+def render_release_notes(version, commit, sign_windows, changelog_path=Path('CHANGELOG.md')):
+    body = validate_changelog(version, changelog_path=changelog_path)
     return format_release_notes(body, version, commit, sign_windows)
 
 
@@ -148,12 +152,14 @@ def is_latest_channel_version(mode, version, tags):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('operation', choices=['release-notes', 'prerelease-notes', 'check-channel-tag'])
+    parser.add_argument('operation', choices=['release-notes', 'prerelease-notes', 'check-channel-tag', 'validate-changelog'])
     args = parser.parse_args()
     if args.operation == 'release-notes':
         write_release_notes()
     elif args.operation == 'prerelease-notes':
         write_prerelease_notes()
+    elif args.operation == 'validate-changelog':
+        validate_changelog(os.environ['RELEASE_VERSION'])
     else:
         tags = parse_ls_remote_tags(sys.stdin.read())
         latest = is_latest_channel_version(os.environ['RELEASE_MODE'], os.environ['RELEASE_VERSION'], tags)

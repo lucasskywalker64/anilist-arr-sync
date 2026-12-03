@@ -31,7 +31,7 @@ jobs:
       RELEASE_PUBLISH_GHCR: ${{ vars.RELEASE_PUBLISH_GHCR }}
       RELEASE_PUBLISH_DOCKERHUB: ${{ vars.RELEASE_PUBLISH_DOCKERHUB }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ github.event.release.tag_name }}
           fetch-depth: 0
@@ -105,15 +105,15 @@ jobs:
       PUBLISH_DOCKERHUB: ${{ (inputs.mode != '' && inputs.publish_dockerhub) || (github.event_name == 'release' && needs.validate-published.outputs.publish_dockerhub == 'true') }}
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: inputs.mode != ''
         with:
           name: ${{ inputs.artifact }}
@@ -139,19 +139,19 @@ jobs:
           cp Dockerfile .release/container/Dockerfile
           mkdir -p .release/container/packaging
           cp -r packaging/container-config .release/container/packaging/container-config
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
       - name: Verify runtime health before registry login or publication
         env:
           RELEASE_CONTAINER_TEST: '1'
         run: go test ./cmd/release -run '^TestContainerArtifacts$' -count=1 -timeout=15m
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         if: env.PUBLISH_GHCR == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         if: env.PUBLISH_DOCKERHUB == 'true'
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}

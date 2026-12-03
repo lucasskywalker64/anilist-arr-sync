@@ -28,7 +28,7 @@ jobs:
       SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
       SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
@@ -73,6 +73,9 @@ jobs:
           foreach ($name in $required) {
             if (![Environment]::GetEnvironmentVariable($name)) { throw "Missing $name" }
           }
+          $env:RELEASE_VERSION = $env:TAG
+          python3 packaging/release.py validate-changelog
+          if ($LASTEXITCODE -ne 0) { throw "CHANGELOG.md validation failed for $env:TAG" }
           foreach ($line in @('RELEASE_MODE=production', "RELEASE_VERSION=$env:TAG", "RELEASE_COMMIT=$commit", "GORELEASER_CURRENT_TAG=$env:TAG")) {
             $line | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           }
@@ -83,11 +86,11 @@ jobs:
           )) {
             $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -100,7 +103,7 @@ jobs:
           npm run build
       - name: Check audited runtime licenses and notices
         run: python3 packaging/licenses.py --check
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-frontend
           path: web/dist/*
@@ -126,7 +129,7 @@ jobs:
       SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
       SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
@@ -140,7 +143,7 @@ jobs:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: production-staged
           path: .release/staged/*
@@ -164,7 +167,7 @@ jobs:
       RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
       RELEASE_SIGN_WINDOWS: ${{ needs.frontend.outputs.sign_windows }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
@@ -172,7 +175,7 @@ jobs:
         if: runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'ARM64'
         shell: pwsh
         run: ./packaging/prepare-arm64-desktop.ps1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: production-staged
           path: .release/staged
@@ -187,7 +190,7 @@ jobs:
           if (!$?) { throw 'Installer lifecycle verification failed' }
           $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           "$env:RELEASE_COMMIT $hash" | Set-Content ".release/installer-verified-$($env:INSTALLER_ARCH)" -Encoding ascii
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: production-installer-verified-${{ matrix.arch }}
           path: .release/installer-verified-${{ matrix.arch }}
@@ -208,23 +211,23 @@ jobs:
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: production-staged
           path: .release/staged
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: production-installer-verified-amd64
           path: .release
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: production-installer-verified-arm64
           path: .release
@@ -242,7 +245,7 @@ jobs:
           $files = Get-ChildItem -LiteralPath .release/final -File | Sort-Object Name | ForEach-Object FullName
           gh release create $env:RELEASE_VERSION --draft --verify-tag --title $env:RELEASE_VERSION --notes-file .release/notes.md @files
           if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: production-final
           path: .release/final/*

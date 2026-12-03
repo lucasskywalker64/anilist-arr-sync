@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Label Issue and Move in Project
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.PROJECT_PAT || secrets.GH_PROJECT_TOKEN || secrets.GITHUB_TOKEN }}
           script: |

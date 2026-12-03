@@ -43,7 +43,7 @@ class ReleaseAutomation(unittest.TestCase):
                 break
         return textwrap.dedent('\n'.join(body)) + '\n'
 
-    def workflow_identity_runner(self, workflow_name, fixtures, base_env):
+    def workflow_identity_runner(self, workflow_name, fixtures, base_env, cwd=None):
         script = self.extract_step_script(workflow_name, 'identity')
         pwsh = shutil.which('pwsh')
         if not pwsh:
@@ -63,7 +63,13 @@ class ReleaseAutomation(unittest.TestCase):
                     env.pop(key, None)
                 else:
                     env[key] = value
-            return subprocess.run([pwsh, '-NoProfile', '-File', str(script_path)], capture_output=True, text=True, env=env)
+            return subprocess.run(
+                [pwsh, '-NoProfile', '-File', str(script_path)],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
 
         return run_case, output, environment
 
@@ -123,6 +129,15 @@ class ReleaseAutomation(unittest.TestCase):
         flags = [
             'RELEASE_SIGN_WINDOWS', 'RELEASE_PUBLISH_GHCR', 'RELEASE_PUBLISH_DOCKERHUB',
         ]
+        work_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(work_dir.cleanup)
+        work_root = Path(work_dir.name)
+        (work_root / 'packaging').mkdir()
+        shutil.copy2(Path(__file__).with_name('release.py'), work_root / 'packaging/release.py')
+        changelog = work_root / 'CHANGELOG.md'
+        valid_changelog = '# Changelog\n\n## [v0.1.0] - 2026-11-27\n\n### Added\n- Initial release.\n'
+        changelog.write_text(valid_changelog, encoding='utf-8')
+
         fixtures = (
             "function git {\n"
             "  if ($args[0] -eq 'rev-parse') { '0' * 40; $global:LASTEXITCODE = 0; return }\n"
@@ -132,9 +147,11 @@ class ReleaseAutomation(unittest.TestCase):
             "  }\n"
             "  $global:LASTEXITCODE = 0\n"
             "}\n"
+            "function python3 { & $env:FIXTURE_PYTHON @args }\n"
         )
         base_env = {
             **os.environ,
+            'FIXTURE_PYTHON': sys.executable,
             'TAG': 'v0.1.0',
             'PUBLIC_SOURCE': 'true',
             'MINISIGN_PUBLIC_KEY': 'pubkey',
@@ -149,7 +166,9 @@ class ReleaseAutomation(unittest.TestCase):
         ]:
             base_env.pop(secret, None)
 
-        run_case, output, environment = self.workflow_identity_runner('release-production.yml', fixtures, base_env)
+        run_case, output, environment = self.workflow_identity_runner(
+            'release-production.yml', fixtures, base_env, cwd=work_root,
+        )
 
         result = run_case({})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -163,6 +182,23 @@ class ReleaseAutomation(unittest.TestCase):
         for bad_tag in ['v0.1.0-rc.1', 'v01.0.0', '0.1.0']:
             with self.subTest(bad_tag=bad_tag):
                 self.assertNotEqual(run_case({'TAG': bad_tag}).returncode, 0)
+
+        bad_changelogs = [
+            ('missing-file', None),
+            ('missing-version', '# Changelog\n\n## [v1.0.0] - 2026-11-27\n\n- Other.\n'),
+            ('prerelease-mismatch', '# Changelog\n\n## [v0.1.0-rc.1] - 2026-11-27\n\n- RC.\n'),
+            ('empty', '# Changelog\n\n## [v0.1.0] - 2026-11-27\n\n## [v0.0.9]\n\n- Old.\n'),
+            ('only-links', '# Changelog\n\n## [v0.1.0]\n\n[v0.1.0]: https://example.com\n'),
+            ('duplicate', '# Changelog\n\n## [v0.1.0]\n\n- One.\n\n## [v0.1.0]\n\n- Two.\n'),
+        ]
+        for label, content in bad_changelogs:
+            with self.subTest(changelog=label):
+                if content is None:
+                    changelog.unlink(missing_ok=True)
+                else:
+                    changelog.write_text(content, encoding='utf-8')
+                self.assertNotEqual(run_case({}).returncode, 0)
+        changelog.write_text(valid_changelog, encoding='utf-8')
 
         for flag in flags:
             for bad in [None, 'yes', 'TRUE', 'FALSE']:
@@ -245,6 +281,10 @@ class ReleaseAutomation(unittest.TestCase):
         self.assertIn('queue: max', prod)
         self.assertIn('--draft', prod)
         self.assertNotIn('release-containers.yml', prod)
+        validate_idx = prod.index('packaging/release.py validate-changelog')
+        self.assertLess(validate_idx, prod.index('actions/setup-go@'))
+        self.assertLess(validate_idx, prod.index('actions/setup-node@'))
+        self.assertLess(validate_idx, prod.index('./.github/actions/release-tools'))
         for name, text in [('production', prod), ('prerelease', pre)]:
             with self.subTest(workflow=name):
                 self.assertIn('frontend-artifact: release-frontend', text)

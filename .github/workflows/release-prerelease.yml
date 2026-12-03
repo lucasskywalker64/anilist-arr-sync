@@ -22,7 +22,7 @@ jobs:
       RELEASE_PUBLISH_GHCR: ${{ vars.RELEASE_PUBLISH_GHCR }}
       RELEASE_PUBLISH_DOCKERHUB: ${{ vars.RELEASE_PUBLISH_DOCKERHUB }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
@@ -73,11 +73,11 @@ jobs:
           )) {
             $line | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -90,7 +90,7 @@ jobs:
           npm run build
       - name: Check audited runtime licenses and notices
         run: python3 packaging/licenses.py --check
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-frontend
           path: web/dist/*
@@ -107,7 +107,7 @@ jobs:
       GORELEASER_CURRENT_TAG: ${{ needs.frontend.outputs.version }}
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
@@ -123,7 +123,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pre-release packaging failed' }
           go run ./cmd/release stage dist
           if ($LASTEXITCODE -ne 0) { throw 'Staged artifact verification failed' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prerelease-staged
           path: .release/staged/*
@@ -146,7 +146,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.frontend.outputs.version }}
       RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
@@ -154,7 +154,7 @@ jobs:
         if: runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'ARM64'
         shell: pwsh
         run: ./packaging/prepare-arm64-desktop.ps1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prerelease-staged
           path: .release/staged
@@ -169,7 +169,7 @@ jobs:
           if (!$?) { throw 'Installer lifecycle verification failed' }
           $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           "$env:RELEASE_COMMIT $hash" | Set-Content ".release/installer-verified-$($env:INSTALLER_ARCH)" -Encoding ascii
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prerelease-installer-verified-${{ matrix.arch }}
           path: .release/installer-verified-${{ matrix.arch }}
@@ -185,23 +185,23 @@ jobs:
       RELEASE_COMMIT: ${{ needs.frontend.outputs.commit }}
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prerelease-staged
           path: .release/staged
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prerelease-installer-verified-amd64
           path: .release
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prerelease-installer-verified-arm64
           path: .release
@@ -210,7 +210,7 @@ jobs:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: go run ./cmd/release finalize .release/staged
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prerelease-final
           path: .release/final/*
@@ -247,15 +247,15 @@ jobs:
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prerelease-final
           path: .release/final
