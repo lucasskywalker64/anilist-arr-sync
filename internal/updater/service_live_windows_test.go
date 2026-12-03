@@ -334,6 +334,20 @@ func cleanupLiveService(t *testing.T, service *mgr.Service, data string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	if entries, err := os.ReadDir(filepath.Join(data, "staging")); err == nil {
+		workerCtx, workerCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer workerCancel()
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "update-") {
+				continue
+			}
+			if pid := completedWorker(filepath.Join(data, "staging", entry.Name())); pid > 0 {
+				if err := waitProcess(workerCtx, pid); err != nil {
+					t.Errorf("wait for fixture worker %d: %v", pid, err)
+				}
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := (&serviceProcess{service: service}).Stop(ctx); err != nil {
