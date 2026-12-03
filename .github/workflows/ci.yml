@@ -55,7 +55,7 @@ jobs:
           )
 
           go_files = {
-              'web/embed.go', 'web/embed_test.go', 'legal.go',
+              'legal.go',
               'go.mod', 'go.sum', '.golangci.yml', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
           }
           web_root_files = {'svelte.config.js', 'tsconfig.json'}
@@ -73,8 +73,9 @@ jobs:
                   if path == '.github/workflows/ci.yml':
                       web = go = licenses = True
                       break
-                  matched_web = (path.startswith('web/') and path not in ('web/embed.go', 'web/embed_test.go')) or path in web_root_files
-                  matched_go = path.startswith(('cmd/', 'internal/')) or path in go_files
+                  is_web_go = path.startswith('web/') and path.endswith('.go')
+                  matched_web = (path.startswith('web/') and not is_web_go) or path in web_root_files
+                  matched_go = path.startswith(('cmd/', 'internal/')) or is_web_go or path in go_files
                   matched_licenses = path.startswith('packaging/') or path in license_files
                   matched_ignored = (
                       path.startswith(('docs/', '.github/'))

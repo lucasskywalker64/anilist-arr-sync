@@ -13,9 +13,6 @@ on:
     types: [published]
 permissions:
   contents: read
-concurrency:
-  group: release-containers-${{ github.event_name == 'release' && 'production' || inputs.mode }}
-  cancel-in-progress: false
 jobs:
   validate-published:
     if: github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft
@@ -92,6 +89,10 @@ jobs:
           (needs.validate-published.outputs.publish_ghcr == 'true' ||
             needs.validate-published.outputs.publish_dockerhub == 'true')))
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-containers-${{ inputs.mode != '' && inputs.mode || 'production' }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write

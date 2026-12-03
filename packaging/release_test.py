@@ -258,6 +258,8 @@ class ReleaseAutomation(unittest.TestCase):
         self.assertIn('gh release download', containers)
         self.assertNotIn("github.event_name == 'workflow_call'", containers)
         self.assertIn("inputs.mode != ''", containers)
+        self.assertNotIn('\nconcurrency:\n', containers)
+        self.assertIn('    concurrency:\n      group: release-containers-${{ inputs.mode != \'\' && inputs.mode || \'production\' }}\n      cancel-in-progress: false\n      queue: max', containers)
 
     def test_ci_path_filter_routes_non_code_frontend_backend_licenses_and_unknown_paths(self):
         script = self.extract_step_script('ci.yml', 'filter')
@@ -292,6 +294,7 @@ class ReleaseAutomation(unittest.TestCase):
                 ('frontend-lockfile-runs-web-and-licenses', 'pull_request', ['web/package-lock.json'], None, {'web': 'true', 'go': 'false', 'licenses': 'true'}),
                 ('backend-only', 'pull_request', ['internal/server/ui.go', 'cmd/anilist-arr-sync/main.go'], None, {'web': 'false', 'go': 'true', 'licenses': 'false'}),
                 ('go-embed-is-backend', 'pull_request', ['web/embed.go', 'web/embed_test.go'], None, {'web': 'false', 'go': 'true', 'licenses': 'false'}),
+                ('web-go-file-is-backend', 'pull_request', ['web/assets_test.go'], None, {'web': 'false', 'go': 'true', 'licenses': 'false'}),
                 ('go-mod-runs-go-and-licenses', 'pull_request', ['go.mod', 'go.sum'], None, {'web': 'false', 'go': 'true', 'licenses': 'true'}),
                 ('packaging-runs-licenses-only', 'pull_request', ['packaging/release.py'], None, {'web': 'false', 'go': 'false', 'licenses': 'true'}),
                 ('unknown-new-path-runs-all', 'pull_request', ['scripts/new-tool.sh'], None, {'web': 'true', 'go': 'true', 'licenses': 'true'}),
