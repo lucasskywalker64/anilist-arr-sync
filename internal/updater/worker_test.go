@@ -726,7 +726,9 @@ func TestDetachedWorkerReplacementAndRollback(t *testing.T) {
 				if workerPID := completedWorker(p.Directory); workerPID > 0 {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					_ = waitProcess(ctx, workerPID)
+					if err := waitProcess(ctx, workerPID); err != nil {
+						t.Errorf("wait for detached worker %d: %v", workerPID, err)
+					}
 				}
 				b, err := os.ReadFile(filepath.Join(p.Directory, "child.pid"))
 				if err != nil {
