@@ -45,17 +45,17 @@
     loading: boolean;
     error?: string;
     requestId: number;
-    autoLoaded: boolean;
   }
 
   function createServarrLoadState(requestId = 0): ServarrLoadState {
-    return { loading: false, requestId, autoLoaded: false };
+    return { loading: false, requestId };
   }
 
   let servarrState: Record<ServarrService["kind"], ServarrLoadState> = {
     sonarr: createServarrLoadState(),
     radarr: createServarrLoadState(),
   };
+  let wasServarrTab = false;
   let overridesResetToken = 0;
 
   let savedConfig: AppConfig | null = null;
@@ -285,11 +285,21 @@
     });
   }
 
-  async function loadServarrOptions(service: ServarrService) {
+  function usesSavedServarrCredentials(service: ServarrService): boolean {
+    if (!savedConfig) return false;
+    const url = formConfig[service.url]?.trim() ?? "";
+    const key = formConfig[service.key]?.trim() ?? "";
+    const savedUrl = savedConfig[service.url]?.trim() ?? "";
+    const savedKey = savedConfig[service.key]?.trim() ?? "";
+    return Boolean(url && key && url === savedUrl && key === savedKey);
+  }
+
+  async function loadServarrOptions(service: ServarrService, refresh = false) {
     const url = formConfig[service.url]?.trim() ?? "";
     const key = formConfig[service.key]?.trim() ?? "";
     if (!url) return;
 
+    const useSavedEndpoint = usesSavedServarrCredentials(service);
     const requestId = servarrState[service.kind].requestId + 1;
     patchServarrState(service.kind, { requestId, loading: true, error: undefined });
 
@@ -299,13 +309,16 @@
       (formConfig[service.key]?.trim() ?? "") === key;
 
     try {
-      const options = await api.testServarr(service.kind, url, key === "******" ? "" : key);
+      const options = useSavedEndpoint
+        ? await api.getServarrOptions(service.kind, refresh)
+        : await api.testServarr(service.kind, url, key === "******" ? "" : key);
       if (isCurrent() && options) {
         patchServarrState(service.kind, { options });
       }
     } catch (err) {
       if (isCurrent()) {
         patchServarrState(service.kind, {
+          options: undefined,
           error: err instanceof Error ? err.message : `Could not load ${service.name} options.`,
         });
       }
@@ -316,33 +329,25 @@
     }
   }
 
-  function autoLoadConfiguredServarr() {
+  function autoLoadSavedServarr() {
     if (!savedConfig) return;
     for (const service of servarrServices) {
       const state = servarrState[service.kind];
-      if (state.autoLoaded || state.options || state.loading) continue;
-      patchServarrState(service.kind, { autoLoaded: true });
-      const url = formConfig[service.url]?.trim() ?? "";
-      const key = formConfig[service.key]?.trim() ?? "";
-      if (url && key) {
-        void loadServarrOptions(service);
+      if (state.options || state.loading) continue;
+      if (usesSavedServarrCredentials(service)) {
+        void loadServarrOptions(service, false);
       }
     }
   }
 
-  function resetServarrAutoLoadFlags() {
-    if (servarrState.sonarr.autoLoaded || servarrState.radarr.autoLoaded) {
-      servarrState = {
-        sonarr: { ...servarrState.sonarr, autoLoaded: false },
-        radarr: { ...servarrState.radarr, autoLoaded: false },
-      };
+  $: {
+    const onServarrTab = subTab === "servarr" && Boolean(savedConfig);
+    if (onServarrTab && !wasServarrTab) {
+      wasServarrTab = true;
+      autoLoadSavedServarr();
+    } else if (!onServarrTab) {
+      wasServarrTab = false;
     }
-  }
-
-  $: if (subTab === "servarr" && savedConfig) {
-    autoLoadConfiguredServarr();
-  } else if (subTab !== "servarr") {
-    resetServarrAutoLoadFlags();
   }
 
   const completedConflictMessage =
@@ -358,7 +363,9 @@
   $: completedDisabledStatuses = completedCleanupEnabled
     ? { COMPLETED: completedConflictMessage }
     : {};
+  $: savedTagName = savedConfig?.tagName?.trim() ?? "";
   $: configuredTagName = formConfig.tagName?.trim() ?? "";
+  $: tagNameDirty = Boolean(savedConfig) && savedTagName !== configuredTagName;
 
   let activeSavePromise: Promise<boolean> | null = null;
 
@@ -407,6 +414,9 @@
           formConfig = JSON.parse(submittedEffectiveJson);
           overridesResetToken += 1;
         }
+        if (subTab === "servarr") {
+          autoLoadSavedServarr();
+        }
         if (
           formPassword === submittedPassword &&
           formPasswordConfirm === submittedPasswordConfirm
@@ -443,7 +453,7 @@
       formPassword = "";
       formPasswordConfirm = "";
       if (subTab === "servarr") {
-        autoLoadConfiguredServarr();
+        autoLoadSavedServarr();
       }
     }
   }
@@ -1223,12 +1233,20 @@
 
         <FieldSet legend="Cleanup Policy">
           <div class="cleanupOverview">
-            {#if configuredTagName}
-              Cleanup rules only modify Sonarr and Radarr items carrying the managed tag
-              <code>{configuredTagName}</code> (configured under Settings &gt; Servarr &gt; Arr Tag Name).
+            {#if !tagNameDirty}
+              {#if savedTagName}
+                Cleanup rules only modify Sonarr and Radarr items carrying the managed tag
+                <code>{savedTagName}</code> (configured under Settings &gt; Servarr &gt; Arr Tag Name).
+              {:else}
+                <strong>Arr Tag Name is currently blank</strong> (Settings &gt; Servarr &gt; Arr Tag Name),
+                so cleanup rules are inactive until a managed tag is configured.
+              {/if}
+            {:else if configuredTagName}
+              Saving will update the managed tag to <code>{configuredTagName}</code>
+              ({savedTagName ? `currently "${savedTagName}"` : "currently blank, cleanup inactive"}).
             {:else}
-              <strong>Arr Tag Name is currently blank</strong> (Settings &gt; Servarr &gt; Arr Tag Name),
-              so cleanup rules are inactive until a managed tag is configured.
+              <strong>Arr Tag Name is cleared in your unsaved draft</strong>: once saved,
+              cleanup rules will become inactive (currently using <code>{savedTagName}</code>).
             {/if}
             Series and movie entries stay in Sonarr/Radarr and are never removed from your library.
             Delete options do not automatically unmonitor media; pair each Delete option with its
@@ -1431,8 +1449,13 @@
               hasError={Boolean(serviceState.error)}
               errorMessage={serviceState.error ?? ""}
             >
-              <Button disabled={serviceState.loading || !formConfig[service.url]?.trim()} on:click={() => loadServarrOptions(service)}>
-                {serviceState.loading ? 'Loading...' : `Load ${service.name} profiles and folders`}
+              <Button disabled={serviceState.loading || !formConfig[service.url]?.trim()} on:click={() => loadServarrOptions(service, true)}>
+                <RefreshCw size={14} class={serviceState.loading ? "spinning" : ""} />
+                {serviceState.loading
+                  ? 'Loading...'
+                  : options
+                    ? `Refresh ${service.name} profiles and folders`
+                    : `Load ${service.name} profiles and folders`}
               </Button>
             </FormGroup>
             <FormGroup label="Quality Profile" forId={`${service.kind}-settings-profile`} isDirty={isFieldDirty(service.profile)}>

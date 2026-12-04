@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 )
@@ -87,6 +88,112 @@ func TestOnboardingConnectionTests(t *testing.T) {
 	}
 	if cfg.AniListUsername != "" || cfg.SonarrAPIKey != "saved-key" || cfg.RadarrURL != "" {
 		t.Fatal("pre-flight tests changed config")
+	}
+}
+
+func TestServarrOptionsCache(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.APIKey = "admin-key"
+	cfg.AuthenticationRequired = "Enabled"
+	cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr", "saved-sonarr-key"
+	cfg.RadarrURL, cfg.RadarrAPIKey = "", ""
+	path := filepath.Join(t.TempDir(), "config.xml")
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(cfg, path, nil, nil, nil)
+	now := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
+	srv.servarrOptionsNow = func() time.Time { return now }
+
+	profileName := "HD"
+	failSonarr := false
+	var calls int
+	srv.SetOutboundHTTPClient(&http.Client{Transport: syncTransportFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if failSonarr {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("boom"))}, nil
+		}
+		var body string
+		switch req.URL.Path {
+		case "/api/v3/system/status":
+			body = `{"appName":"Sonarr"}`
+		case "/api/v3/qualityprofile":
+			body = `[{"id":7,"name":"` + profileName + `"}]`
+		case "/api/v3/rootfolder":
+			body = `[{"id":2,"path":"/tv"}]`
+		default:
+			t.Fatalf("unexpected path %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})})
+
+	// Unauthenticated, invalid type, and unconfigured service
+	if res := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", ""); res.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated: got %d, want 401", res.Code)
+	}
+	if res := onboardingRequest(srv, "GET", "/api/v1/servarr/lidarr/options", "", cfg.APIKey); res.Code != http.StatusBadRequest {
+		t.Fatalf("invalid type: got %d, want 400", res.Code)
+	}
+	if res := onboardingRequest(srv, "GET", "/api/v1/servarr/radarr/options", "", cfg.APIKey); res.Code != http.StatusBadRequest {
+		t.Fatalf("unconfigured radarr: got %d, want 400", res.Code)
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 outbound calls for rejected requests, got %d", calls)
+	}
+
+	// First GET populates the cache
+	res := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"HD"`) || calls != 3 {
+		t.Fatalf("first fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// Second GET within 15m TTL serves cached response without outbound requests
+	profileName = "UHD"
+	now = now.Add(14 * time.Minute)
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"HD"`) || calls != 3 {
+		t.Fatalf("cached fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// ?refresh=true bypasses cache and updates it
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options?refresh=true", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"UHD"`) || calls != 6 {
+		t.Fatalf("refresh fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// TTL expiry triggers fresh fetch
+	profileName = "Remux"
+	now = now.Add(16 * time.Minute)
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"Remux"`) || calls != 9 {
+		t.Fatalf("expired fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// Failed ?refresh=true evicts stale cache entry
+	failSonarr = true
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options?refresh=true", "", cfg.APIKey)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("failed refresh: code=%d body=%s", res.Code, res.Body.String())
+	}
+	failSonarr = false
+	profileName = "Recovered"
+	prevCalls := calls
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"Recovered"`) || calls != prevCalls+3 {
+		t.Fatalf("post-failure fetch should not serve evicted cache: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// Updating Sonarr URL/API key via PUT /api/v1/config invalidates the cache
+	profileName = "UpdatedConn"
+	putRes := onboardingRequest(srv, "PUT", "/api/v1/config", `{"sonarrApiKey":"new-sonarr-key"}`, cfg.APIKey)
+	if putRes.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/config: code=%d body=%s", putRes.Code, putRes.Body.String())
+	}
+	prevCalls = calls
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"UpdatedConn"`) || calls != prevCalls+3 {
+		t.Fatalf("post-config-update fetch should bypass invalidated cache: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
 	}
 }
 

@@ -12,9 +12,9 @@
   }
 
   function selectedStatuses(value: string | undefined) {
-    const configured = parseStatuses(value);
-    const selected = statuses.filter(status => configured.includes(status.value));
-    return selected.length ? selected : statuses.slice(0, 1);
+    const configured = parseStatuses(value).filter(Boolean);
+    if (!configured.length) return statuses.slice(0, 1);
+    return statuses.filter(status => configured.includes(status.value));
   }
 
   export function hasListStatus(value: string | undefined, target: string): boolean {

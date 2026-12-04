@@ -79,6 +79,10 @@ type Server struct {
 
 	syncMu         sync.Mutex
 	lastSyncReport *orchestrator.SyncReport
+
+	servarrOptionsMu    sync.Mutex
+	servarrOptionsCache map[string]cachedServarrOptions
+	servarrOptionsNow   func() time.Time
 }
 
 // SetSessionStore attaches process-owned sessions before the listeners start.
@@ -490,6 +494,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/config", s.handleUpdateConfig)
 	mux.HandleFunc("POST /api/v1/anilist/test", s.handleTestAniList)
 	mux.HandleFunc("POST /api/v1/servarr/test", s.handleTestServarr)
+	mux.HandleFunc("GET /api/v1/servarr/{type}/options", s.handleGetServarrOptions)
 
 	mux.HandleFunc("POST /api/v1/sync/start", s.handleStartSync)
 	mux.HandleFunc("GET /api/v1/sync/status", s.handleGetSyncStatus)

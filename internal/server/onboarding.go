@@ -85,6 +85,134 @@ func (s *Server) handleTestAniList(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(profile)
 }
 
+const servarrOptionsCacheTTL = 15 * time.Minute
+
+type cachedServarrOptions struct {
+	baseURL   string
+	apiKey    string
+	options   servarr.ConnectionOptions
+	fetchedAt time.Time
+}
+
+func (s *Server) currentServarrOptionsTime() time.Time {
+	if s.servarrOptionsNow != nil {
+		return s.servarrOptionsNow()
+	}
+	return time.Now()
+}
+
+func (s *Server) invalidateServarrOptionsCache(prev, next config.Config) {
+	s.servarrOptionsMu.Lock()
+	defer s.servarrOptionsMu.Unlock()
+	if s.servarrOptionsCache == nil {
+		return
+	}
+	if prev.SonarrURL != next.SonarrURL || prev.SonarrAPIKey != next.SonarrAPIKey {
+		delete(s.servarrOptionsCache, "sonarr")
+	}
+	if prev.RadarrURL != next.RadarrURL || prev.RadarrAPIKey != next.RadarrAPIKey {
+		delete(s.servarrOptionsCache, "radarr")
+	}
+}
+
+func servarrConfigForKind(cfg config.Config, kind string) (app, savedURL, savedKey string, ok bool) {
+	switch kind {
+	case "sonarr":
+		return "Sonarr", cfg.SonarrURL, cfg.SonarrAPIKey, true
+	case "radarr":
+		return "Radarr", cfg.RadarrURL, cfg.RadarrAPIKey, true
+	default:
+		return "", "", "", false
+	}
+}
+
+func normalizeValidatedServarrURL(rawURL string) (string, bool) {
+	baseURL, err := servarr.NormalizeBaseURL(rawURL)
+	parsed, parseErr := url.Parse(baseURL)
+	if err != nil || parseErr != nil || parsed.Hostname() == "" || parsed.User != nil || strings.ContainsAny(baseURL, "?#") {
+		return "", false
+	}
+	return baseURL, true
+}
+
+func (s *Server) fetchServarrOptions(ctx context.Context, app, baseURL, key string) (servarr.ConnectionOptions, error) {
+	client := s.outboundHTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	outbound := *client
+	// Keep X-Api-Key scoped to the URL the administrator provided.
+	outbound.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	servarrClient, err := servarr.NewClient(baseURL, key, servarr.WithHTTPClient(&outbound))
+	if err != nil {
+		return servarr.ConnectionOptions{}, errors.New("enter a valid HTTP or HTTPS base URL")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return servarrClient.TestConnection(reqCtx, app)
+}
+
+func (s *Server) handleGetServarrOptions(w http.ResponseWriter, r *http.Request) {
+	kind := r.PathValue("type")
+	cfg := s.Config()
+	app, savedURL, savedKey, ok := servarrConfigForKind(cfg, kind)
+	if !ok {
+		s.writeJSONError(w, http.StatusBadRequest, "type must be sonarr or radarr")
+		return
+	}
+	baseURL, validURL := normalizeValidatedServarrURL(savedURL)
+	key := strings.TrimSpace(savedKey)
+	if !validURL || key == "" || key == "******" {
+		s.writeJSONError(w, http.StatusBadRequest, app+" is not configured")
+		return
+	}
+
+	refresh := r.URL.Query().Get("refresh") == "true"
+	now := s.currentServarrOptionsTime()
+	if !refresh {
+		s.servarrOptionsMu.Lock()
+		entry, found := s.servarrOptionsCache[kind]
+		s.servarrOptionsMu.Unlock()
+		if found && entry.baseURL == baseURL && entry.apiKey == key && now.Sub(entry.fetchedAt) < servarrOptionsCacheTTL {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(entry.options)
+			return
+		}
+	}
+
+	options, err := s.fetchServarrOptions(r.Context(), app, baseURL, key)
+	if err != nil {
+		if refresh {
+			s.servarrOptionsMu.Lock()
+			delete(s.servarrOptionsCache, kind)
+			s.servarrOptionsMu.Unlock()
+		}
+		s.writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Only populate cache if saved credentials did not change while fetching.
+	_, currentURL, currentKey, currentOK := servarrConfigForKind(s.Config(), kind)
+	if currentOK {
+		if currentNorm, valid := normalizeValidatedServarrURL(currentURL); valid && currentNorm == baseURL && strings.TrimSpace(currentKey) == key {
+			s.servarrOptionsMu.Lock()
+			if s.servarrOptionsCache == nil {
+				s.servarrOptionsCache = make(map[string]cachedServarrOptions)
+			}
+			s.servarrOptionsCache[kind] = cachedServarrOptions{
+				baseURL:   baseURL,
+				apiKey:    key,
+				options:   options,
+				fetchedAt: s.currentServarrOptionsTime(),
+			}
+			s.servarrOptionsMu.Unlock()
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(options)
+}
+
 func (s *Server) handleTestServarr(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Type, BaseURL, APIKey string }
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
@@ -92,19 +220,13 @@ func (s *Server) handleTestServarr(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.Config()
-	var app, savedURL, savedKey string
-	switch req.Type {
-	case "sonarr":
-		app, savedURL, savedKey = "Sonarr", cfg.SonarrURL, cfg.SonarrAPIKey
-	case "radarr":
-		app, savedURL, savedKey = "Radarr", cfg.RadarrURL, cfg.RadarrAPIKey
-	default:
+	app, savedURL, savedKey, ok := servarrConfigForKind(cfg, req.Type)
+	if !ok {
 		s.writeJSONError(w, http.StatusBadRequest, "type must be sonarr or radarr")
 		return
 	}
-	baseURL, err := servarr.NormalizeBaseURL(req.BaseURL)
-	parsed, parseErr := url.Parse(baseURL)
-	if err != nil || parseErr != nil || parsed.Hostname() == "" || parsed.User != nil || strings.ContainsAny(baseURL, "?#") {
+	baseURL, validURL := normalizeValidatedServarrURL(req.BaseURL)
+	if !validURL {
 		s.writeJSONError(w, http.StatusBadRequest, "enter a valid HTTP or HTTPS base URL")
 		return
 	}
@@ -118,21 +240,7 @@ func (s *Server) handleTestServarr(w http.ResponseWriter, r *http.Request) {
 		s.writeJSONError(w, http.StatusBadRequest, "API key is required")
 		return
 	}
-	client := s.outboundHTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	outbound := *client
-	// Keep X-Api-Key scoped to the URL the administrator provided.
-	outbound.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	servarrClient, err := servarr.NewClient(baseURL, key, servarr.WithHTTPClient(&outbound))
-	if err != nil {
-		s.writeJSONError(w, http.StatusBadRequest, "enter a valid HTTP or HTTPS base URL")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	options, err := servarrClient.TestConnection(ctx, app)
+	options, err := s.fetchServarrOptions(r.Context(), app, baseURL, key)
 	if err != nil {
 		s.writeJSONError(w, http.StatusBadRequest, err.Error())
 		return

@@ -66,9 +66,7 @@ it('keeps completed setup out of Settings and saves Servarr defaults there', asy
       }
       return Response.json(config);
     }
-    if (url.endsWith('/servarr/test')) {
-      const connection = JSON.parse(String(init?.body));
-      expect(connection).toEqual({ type: connection.type, baseUrl: `http://${connection.type}`, apiKey: '' });
+    if (url.endsWith('/servarr/sonarr/options') || url.endsWith('/servarr/radarr/options')) {
       return Response.json({
         qualityProfiles: [{ id: 7, name: 'HD' }, { id: 8, name: 'UHD' }],
         rootFolders: [{ id: 2, path: '/anime' }, { id: 3, path: '/new-anime' }],

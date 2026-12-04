@@ -10,6 +10,7 @@ vi.mock('../../lib/api', () => ({
     getConfig: vi.fn(),
     updateConfig: vi.fn(),
     testServarr: vi.fn(),
+    getServarrOptions: vi.fn(),
     getNotifications: vi.fn(),
   },
 }));
@@ -65,7 +66,7 @@ function baseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
 
 it('adds, edits, and removes Sonarr country profile overrides using loaded profiles', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ sonarrQualityProfileOverrides: { TW: 4 } }));
-  vi.mocked(api.testServarr).mockResolvedValue({
+  vi.mocked(api.getServarrOptions).mockResolvedValue({
     qualityProfiles: [
       { id: 1, name: 'Anime (JP)' },
       { id: 4, name: 'Donghua' },
@@ -76,15 +77,6 @@ it('adds, edits, and removes Sonarr country profile overrides using loaded profi
   vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
 
   component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
-  await vi.waitFor(() =>
-    expect((document.querySelector('#sonarr-settings-url') as HTMLInputElement | null)?.value).toBe('http://localhost:8989'),
-  );
-
-  // Load Sonarr quality profiles
-  const loadBtn = [...document.querySelectorAll('button')].find((b) =>
-    b.textContent?.includes('Load Sonarr profiles and folders'),
-  )!;
-  loadBtn.click();
   await vi.waitFor(() => expect(document.querySelector('#sonarr-override-profile')?.tagName).toBe('SELECT'));
 
   // Add CN -> Donghua (4) using lowercase input
@@ -832,7 +824,7 @@ it('allows untangling a legacy Completed conflict loaded from config and blocks 
   );
 });
 
-it('auto-loads Sonarr and Radarr options concurrently on the Servarr tab without blocking each other', async () => {
+it('auto-loads Sonarr and Radarr options concurrently via cached endpoint and supports manual refresh', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(
     baseConfig({
       sonarrQualityProfileOverrides: { CN: 4 },
@@ -843,7 +835,7 @@ it('auto-loads Sonarr and Radarr options concurrently on the Servarr tab without
   let resolveSonarr!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
   let resolveRadarr!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
 
-  vi.mocked(api.testServarr).mockImplementation((service) => {
+  vi.mocked(api.getServarrOptions).mockImplementation((service) => {
     if (service === 'sonarr') {
       return new Promise((resolve) => { resolveSonarr = resolve; });
     }
@@ -853,9 +845,9 @@ it('auto-loads Sonarr and Radarr options concurrently on the Servarr tab without
   component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
 
   // Both requests fire concurrently on tab open without clicking any button
-  await vi.waitFor(() => expect(api.testServarr).toHaveBeenCalledTimes(2));
-  expect(api.testServarr).toHaveBeenCalledWith('sonarr', 'http://localhost:8989', '');
-  expect(api.testServarr).toHaveBeenCalledWith('radarr', 'http://localhost:7878', '');
+  await vi.waitFor(() => expect(api.getServarrOptions).toHaveBeenCalledTimes(2));
+  expect(api.getServarrOptions).toHaveBeenCalledWith('sonarr', false);
+  expect(api.getServarrOptions).toHaveBeenCalledWith('radarr', false);
 
   // Resolving Radarr first populates Radarr dropdowns and override names while Sonarr is still loading
   resolveRadarr({
@@ -867,7 +859,7 @@ it('auto-loads Sonarr and Radarr options concurrently on the Servarr tab without
   expect(document.body.textContent).toContain('Korean Film');
   expect(document.querySelector('select#sonarr-settings-profile')).toBeNull();
 
-  // Resolving Sonarr populates Sonarr dropdowns and override names
+  // Resolving Sonarr populates Sonarr dropdowns and switches the button to Refresh
   resolveSonarr({
     qualityProfiles: [{ id: 1, name: 'Anime HD' }, { id: 4, name: 'Donghua' }],
     rootFolders: [{ id: 1, path: '/tv' }],
@@ -875,11 +867,23 @@ it('auto-loads Sonarr and Radarr options concurrently on the Servarr tab without
   await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
   expect(document.querySelector('select#sonarr-settings-folder')).not.toBeNull();
   expect(document.body.textContent).toContain('Donghua');
+
+  // Clicking Refresh bypasses backend TTL cache (refresh=true)
+  vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
+    qualityProfiles: [{ id: 1, name: 'Anime 4K' }],
+    rootFolders: [{ id: 1, path: '/tv-4k' }],
+  });
+  const refreshBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Refresh Sonarr profiles and folders'),
+  )!;
+  refreshBtn.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Anime 4K'));
+  expect(api.getServarrOptions).toHaveBeenLastCalledWith('sonarr', true);
 });
 
-it('handles per-service auto-load failure non-blockingly and allows manual retry', async () => {
+it('handles per-service auto-load failure non-blockingly and restores manual entry when refresh fails', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
-  vi.mocked(api.testServarr).mockImplementation(async (service) => {
+  vi.mocked(api.getServarrOptions).mockImplementation(async (service) => {
     if (service === 'sonarr') {
       return {
         qualityProfiles: [{ id: 1, name: 'Anime HD' }],
@@ -901,8 +905,8 @@ it('handles per-service auto-load failure non-blockingly and allows manual retry
   )!;
   expect(radarrFieldSet.textContent).toContain('Radarr unreachable');
 
-  // Manual retry succeeds and clears the inline error
-  vi.mocked(api.testServarr).mockResolvedValueOnce({
+  // Manual retry on Radarr succeeds and clears the inline error
+  vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
     qualityProfiles: [{ id: 2, name: 'Movies HD' }],
     rootFolders: [{ id: 1, path: '/movies' }],
   });
@@ -913,53 +917,91 @@ it('handles per-service auto-load failure non-blockingly and allows manual retry
 
   await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
   expect(radarrFieldSet.textContent).not.toContain('Radarr unreachable');
+
+  // If a subsequent manual refresh on Sonarr fails, Sonarr clears cached dropdowns back to manual inputs while Radarr stays loaded
+  vi.mocked(api.getServarrOptions).mockRejectedValueOnce(new Error('Sonarr offline'));
+  const sonarrRefreshBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Refresh Sonarr profiles and folders'),
+  )!;
+  sonarrRefreshBtn.click();
+
+  await vi.waitFor(() => expect(document.querySelector('input#sonarr-settings-profile')).not.toBeNull());
+  expect(document.querySelector('input#sonarr-settings-folder')).not.toBeNull();
+  expect(document.body.textContent).toContain('Sonarr offline');
+  expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull();
 });
 
-it('ignores stale in-flight auto-load responses if URL or API key changes before completion', async () => {
+it('ignores stale in-flight responses on both URL edits and API-key-only edits', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ radarrUrl: '', radarrApiKey: '' }));
-  let resolveStale!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
-  vi.mocked(api.testServarr).mockImplementationOnce(
-    () => new Promise((resolve) => { resolveStale = resolve; }),
+  let resolveUrlStale!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
+  vi.mocked(api.getServarrOptions).mockImplementationOnce(
+    () => new Promise((resolve) => { resolveUrlStale = resolve; }),
   );
 
   component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
-  await vi.waitFor(() => expect(api.testServarr).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(api.getServarrOptions).toHaveBeenCalledTimes(1));
 
   // Unconfigured Radarr should not trigger auto-load
-  expect(api.testServarr).toHaveBeenCalledWith('sonarr', 'http://localhost:8989', '');
+  expect(api.getServarrOptions).toHaveBeenCalledWith('sonarr', false);
 
-  // Edit Sonarr URL while auto-load is in flight
-  const sonarrUrlInput = document.querySelector<HTMLInputElement>('#sonarr-settings-url')!;
-  sonarrUrlInput.value = 'http://sonarr.new:8989';
-  sonarrUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  // 1. Edit Sonarr API key only while auto-load is pending -> button re-enables immediately before settlement
+  const sonarrKeyInput = document.querySelector<HTMLInputElement>('#sonarr-settings-key')!;
+  sonarrKeyInput.value = 'new-sonarr-key';
+  sonarrKeyInput.dispatchEvent(new Event('input', { bubbles: true }));
   await tick();
 
-  // Late response from old URL must be ignored
-  resolveStale({
-    qualityProfiles: [{ id: 1, name: 'Stale Profile' }],
-    rootFolders: [{ id: 1, path: '/stale' }],
+  const findSonarrLoadBtn = () => [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Load Sonarr profiles and folders'),
+  )!;
+  expect(findSonarrLoadBtn().disabled).toBe(false);
+
+  // Late auto-load response must not populate controls
+  resolveUrlStale({
+    qualityProfiles: [{ id: 1, name: 'Stale Key Profile' }],
+    rootFolders: [{ id: 1, path: '/stale-key' }],
   });
   await tick();
   await Promise.resolve();
   await tick();
   expect(document.querySelector('select#sonarr-settings-profile')).toBeNull();
-  expect(document.body.textContent).not.toContain('Stale Profile');
+  expect(document.body.textContent).not.toContain('Stale Key Profile');
 
-  // Manual reload button is immediately usable for the edited URL
+  // 2. Trigger manual load with unsaved key (uses testServarr), then edit URL mid-flight
+  let resolveManualStale!: (value: { qualityProfiles: { id: number; name: string }[]; rootFolders: { id: number; path: string }[] }) => void;
+  vi.mocked(api.testServarr).mockImplementationOnce(
+    () => new Promise((resolve) => { resolveManualStale = resolve; }),
+  );
+  findSonarrLoadBtn().click();
+  await vi.waitFor(() => expect(api.testServarr).toHaveBeenCalledTimes(1));
+
+  const sonarrUrlInput = document.querySelector<HTMLInputElement>('#sonarr-settings-url')!;
+  sonarrUrlInput.value = 'http://sonarr.new:8989';
+  sonarrUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(findSonarrLoadBtn().disabled).toBe(false);
+
+  resolveManualStale({
+    qualityProfiles: [{ id: 2, name: 'Stale URL Profile' }],
+    rootFolders: [{ id: 1, path: '/stale-url' }],
+  });
+  await tick();
+  await Promise.resolve();
+  await tick();
+  expect(document.querySelector('select#sonarr-settings-profile')).toBeNull();
+  expect(document.body.textContent).not.toContain('Stale URL Profile');
+
+  // Manual load for the edited URL + key succeeds via testServarr
   vi.mocked(api.testServarr).mockResolvedValueOnce({
     qualityProfiles: [{ id: 3, name: 'Fresh Profile' }],
     rootFolders: [{ id: 2, path: '/fresh' }],
   });
-  const loadBtn = [...document.querySelectorAll('button')].find((b) =>
-    b.textContent?.includes('Load Sonarr profiles and folders'),
-  )!;
-  expect(loadBtn.disabled).toBe(false);
-  loadBtn.click();
+  findSonarrLoadBtn().click();
   await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
   expect(document.body.textContent).toContain('Fresh Profile');
+  expect(api.testServarr).toHaveBeenLastCalledWith('sonarr', 'http://sonarr.new:8989', 'new-sonarr-key');
 });
 
-it('explains that cleanup rules are inactive when Arr Tag Name is blank', async () => {
+it('explains saved blank Arr Tag Name and distinguishes unsaved draft tag edits on Sync tab', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ tagName: '' }));
 
   component = new SettingsView({ target: document.body, props: { subTab: 'sync' } });
@@ -967,17 +1009,37 @@ it('explains that cleanup rules are inactive when Arr Tag Name is blank', async 
     expect(findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input').value).toBe('4'),
   );
 
-  const cleanupFieldSet = [...document.querySelectorAll('fieldset.fieldSet')].find(
+  const cleanupFieldSet = () => [...document.querySelectorAll('fieldset.fieldSet')].find(
     (el) => el.querySelector('legend')?.textContent?.trim() === 'Cleanup Policy',
   )!;
-  expect(cleanupFieldSet.textContent).toMatch(/Arr Tag Name is currently blank/i);
-  expect(cleanupFieldSet.textContent).toMatch(/inactive/i);
-  expect(cleanupFieldSet.textContent).not.toContain('anilist-sync');
+  expect(cleanupFieldSet().textContent).toMatch(/Arr Tag Name is currently blank/i);
+  expect(cleanupFieldSet().textContent).toMatch(/inactive/i);
+  expect(cleanupFieldSet().textContent).not.toContain('anilist-sync');
+
+  // Unsaved clearing of a saved tag should state it becomes inactive only after saving
+  component.$destroy();
+  component = undefined;
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ tagName: 'anilist-sync' }));
+  component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
+  await vi.waitFor(() =>
+    expect((document.querySelector('#sonarr-settings-url') as HTMLInputElement | null)?.value).toBe('http://localhost:8989'),
+  );
+
+  const tagInput = findGroupControl<HTMLInputElement>('Arr Tag Name', 'input');
+  tagInput.value = '';
+  tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
+  component.$set({ subTab: 'sync' });
+  await tick();
+  expect(cleanupFieldSet().textContent).toMatch(/unsaved draft/i);
+  expect(cleanupFieldSet().textContent).toMatch(/once saved/i);
+  expect(cleanupFieldSet().textContent).toContain('anilist-sync');
 });
 
-it('re-attempts auto-load for services missing options when returning to the Servarr tab', async () => {
+it('re-attempts auto-load for saved services missing options on tab return without auto-loading unsaved URL edits', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
-  vi.mocked(api.testServarr)
+  vi.mocked(api.getServarrOptions)
     .mockResolvedValueOnce({
       qualityProfiles: [{ id: 1, name: 'Anime HD' }],
       rootFolders: [{ id: 1, path: '/tv' }],
@@ -991,13 +1053,54 @@ it('re-attempts auto-load for services missing options when returning to the Ser
   component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
   await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
   await vi.waitFor(() => expect(document.body.textContent).toContain('Radarr offline'));
-  expect(api.testServarr).toHaveBeenCalledTimes(2);
+  expect(api.getServarrOptions).toHaveBeenCalledTimes(2);
 
-  // Switch away to Sync and return to Servarr -> Sonarr stays cached, Radarr auto-loads again and succeeds
+  // Edit Sonarr URL without saving (leaving masked API key), switch away, and return
+  const sonarrUrlInput = document.querySelector<HTMLInputElement>('#sonarr-settings-url')!;
+  sonarrUrlInput.value = 'http://unsaved-sonarr:8989';
+  sonarrUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
   component.$set({ subTab: 'sync' });
   await tick();
   component.$set({ subTab: 'servarr' });
   await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
-  expect(api.testServarr).toHaveBeenCalledTimes(3);
-  expect(api.testServarr).toHaveBeenNthCalledWith(3, 'radarr', 'http://localhost:7878', '');
+
+  // Radarr (saved URL/key, missing options) auto-loaded again; unsaved Sonarr URL did NOT trigger auto-load or error
+  expect(api.getServarrOptions).toHaveBeenCalledTimes(3);
+  expect(api.getServarrOptions).toHaveBeenNthCalledWith(3, 'radarr', false);
+  expect(api.testServarr).not.toHaveBeenCalled();
+  const sonarrFieldSet = [...document.querySelectorAll('fieldset.fieldSet')].find(
+    (el) => el.querySelector('legend')?.textContent?.trim() === 'Sonarr',
+  )!;
+  expect(sonarrFieldSet.querySelector('.errorMessage')).toBeNull();
+});
+
+it('does not silently add Watching when editing a legacy Dropped-only list selection', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ aniListTvStatus: 'DROPPED' }));
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'sync' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Sync Interval (Hours)', 'input').value).toBe('4'),
+  );
+
+  const seriesGroup = [...document.querySelectorAll('.group')].find(
+    (el) => el.querySelector('.label')?.textContent?.trim() === 'Series lists',
+  )!;
+  const watchingCheckbox = seriesGroup.querySelector<HTMLInputElement>('input[value="CURRENT"]')!;
+  const planningCheckbox = seriesGroup.querySelector<HTMLInputElement>('input[value="PLANNING"]')!;
+
+  // Neither Watching nor Planning is falsely shown as checked for a legacy Dropped-only config
+  expect(watchingCheckbox.checked).toBe(false);
+  expect(planningCheckbox.checked).toBe(false);
+
+  planningCheckbox.click();
+  await tick();
+  await expect(component.saveConfig()).resolves.toBe(true);
+  expect(api.updateConfig).toHaveBeenCalledWith(
+    expect.objectContaining({
+      aniListTvStatus: 'PLANNING',
+    }),
+  );
 });

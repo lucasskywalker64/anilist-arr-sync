@@ -778,7 +778,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	prevCfg := *s.cfg
 	*s.cfg = next
+	s.invalidateServarrOptionsCache(prevCfg, next)
 	s.trustedNets = newTrustedNets
 	if activateBackupSettings != nil {
 		activateBackupSettings()
