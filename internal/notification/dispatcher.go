@@ -3,10 +3,11 @@ package notification
 import (
 	"context"
 	"fmt"
-	"log"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
 // Dispatcher manages asynchronous dispatching of notification events across
@@ -60,7 +61,7 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 		connections, err := d.store.List(fetchCtx)
 		fetchCancel()
 		if err != nil {
-			log.Printf("notification dispatcher: failed to load connections: %v", err)
+			logging.Component("notification").Error("failed to load notification connections", "err", err)
 			return
 		}
 
@@ -77,7 +78,12 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 
 				provider, provErr := NewProviderFromConnection(c, d.client)
 				if provErr != nil {
-					log.Printf("notification dispatcher: failed to create provider for %s (%d): %v", c.Name, c.ID, provErr)
+					logging.Component("notification").Error("failed to create notification provider",
+						"connectionName", c.Name,
+						"connectionId", c.ID,
+						"provider", c.Provider,
+						"err", provErr,
+					)
 					return
 				}
 
@@ -85,8 +91,20 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 				defer sendCancel()
 
 				if sendErr := provider.Send(sendCtx, event); sendErr != nil {
-					log.Printf("notification dispatcher: failed to send %s notification to %s (%d): %v",
-						event.Type, c.Name, c.ID, sendErr)
+					logging.Component("notification").Error("failed to send notification",
+						"eventType", string(event.Type),
+						"connectionName", c.Name,
+						"connectionId", c.ID,
+						"provider", c.Provider,
+						"err", sendErr,
+					)
+				} else {
+					logging.Component("notification").Info("notification sent",
+						"eventType", string(event.Type),
+						"connectionName", c.Name,
+						"connectionId", c.ID,
+						"provider", c.Provider,
+					)
 				}
 			}()
 		}

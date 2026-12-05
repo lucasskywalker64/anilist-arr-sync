@@ -388,6 +388,22 @@ func TestConfigResolveQualityProfileID(t *testing.T) {
 	}
 }
 
+func TestValidateCanonicalizesLogLevels(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.LogLevel = "debug"
+	cfg.ConsoleLogLevel = "WARN"
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if cfg.LogLevel != "Debug" {
+		t.Fatalf("LogLevel = %q, want %q", cfg.LogLevel, "Debug")
+	}
+	if cfg.ConsoleLogLevel != "Warn" {
+		t.Fatalf("ConsoleLogLevel = %q, want %q", cfg.ConsoleLogLevel, "Warn")
+	}
+}
+
 func containsSubstring(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || (len(s) > 0 && searchSubstr(s, substr)))
 }

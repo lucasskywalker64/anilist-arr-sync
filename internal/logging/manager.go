@@ -1,0 +1,119 @@
+package logging
+
+import (
+	"errors"
+	"io"
+	"log"
+	"log/slog"
+	"path/filepath"
+)
+
+// Settings holds runtime-configurable logging options.
+type Settings struct {
+	LogLevel        string
+	ConsoleLogLevel string
+	LogSizeLimit    int
+	LogRotate       int
+}
+
+// Manager coordinates the console, rotating disk file, and logs.db event sinks.
+type Manager struct {
+	logDir       string
+	consoleLevel *slog.LevelVar
+	fileLevel    *slog.LevelVar
+	rotator      *RotatingFile
+	events       *EventStore
+	handler      slog.Handler
+}
+
+// NewManager initializes all three logging sinks under dataDir.
+func NewManager(dataDir string, console io.Writer, settings Settings) (*Manager, error) {
+	logDir := filepath.Join(dataDir, "logs")
+	rotator, err := NewRotatingFile(logDir, settings.LogSizeLimit, settings.LogRotate)
+	if err != nil {
+		return nil, err
+	}
+	events, err := OpenEventStore(filepath.Join(dataDir, "logs.db"), DefaultEventCap, DefaultPruneInterval)
+	if err != nil {
+		_ = rotator.Close()
+		return nil, err
+	}
+
+	consoleLevel := &slog.LevelVar{}
+	fileLevel := &slog.LevelVar{}
+	if lvl, ok := ParseLevel(settings.ConsoleLogLevel); ok {
+		consoleLevel.Set(lvl)
+	} else {
+		consoleLevel.Set(slog.LevelInfo)
+	}
+	if lvl, ok := ParseLevel(settings.LogLevel); ok {
+		fileLevel.Set(lvl)
+	} else {
+		fileLevel.Set(slog.LevelInfo)
+	}
+
+	var consoleHandler slog.Handler
+	if console != nil {
+		consoleHandler = NewTextHandler(console, consoleLevel)
+	}
+	fileHandler := NewTextHandler(rotator, fileLevel)
+	handler := newMultiHandler(consoleHandler, fileHandler, events.Handler())
+
+	return &Manager{
+		logDir:       logDir,
+		consoleLevel: consoleLevel,
+		fileLevel:    fileLevel,
+		rotator:      rotator,
+		events:       events,
+		handler:      handler,
+	}, nil
+}
+
+// Handler returns the fan-out slog.Handler.
+func (m *Manager) Handler() slog.Handler {
+	return m.handler
+}
+
+// Logger returns a *slog.Logger backed by all configured sinks.
+func (m *Manager) Logger() *slog.Logger {
+	return slog.New(m.handler)
+}
+
+// Events returns the logs.db EventStore.
+func (m *Manager) Events() *EventStore {
+	return m.events
+}
+
+// LogDir returns the directory holding rotating disk log files.
+func (m *Manager) LogDir() string {
+	return m.logDir
+}
+
+// Reconfigure updates log levels and rotation limits live without restarting.
+func (m *Manager) Reconfigure(settings Settings) error {
+	if lvl, ok := ParseLevel(settings.ConsoleLogLevel); ok {
+		m.consoleLevel.Set(lvl)
+	}
+	if lvl, ok := ParseLevel(settings.LogLevel); ok {
+		m.fileLevel.Set(lvl)
+	}
+	return m.rotator.UpdateLimits(settings.LogSizeLimit, settings.LogRotate)
+}
+
+// NewHTTPErrorLogger returns a stdlib *log.Logger bridged to slog at Debug level
+// for http.Server.ErrorLog so TLS/disconnect chatter does not pollute logs.db.
+func (m *Manager) NewHTTPErrorLogger() *log.Logger {
+	return slog.NewLogLogger(m.handler.WithAttrs([]slog.Attr{slog.String("component", "server")}), slog.LevelDebug)
+}
+
+// Close flushes and closes the disk file handle and logs.db.
+func (m *Manager) Close() error {
+	var errs []error
+	if m.rotator != nil {
+		errs = append(errs, m.rotator.Close())
+	}
+	if m.events != nil {
+		errs = append(errs, m.events.Close())
+	}
+	return errors.Join(errs...)
+}

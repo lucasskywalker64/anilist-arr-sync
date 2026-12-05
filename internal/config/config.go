@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 )
 
@@ -341,8 +342,16 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	check(isValidLogLevel(c.LogLevel), "LogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.LogLevel)
-	check(isValidLogLevel(c.ConsoleLogLevel), "ConsoleLogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.ConsoleLogLevel)
+	if canonical, ok := logging.CanonicalLevel(c.LogLevel); ok {
+		c.LogLevel = canonical
+	} else {
+		check(false, "LogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.LogLevel)
+	}
+	if canonical, ok := logging.CanonicalLevel(c.ConsoleLogLevel); ok {
+		c.ConsoleLogLevel = canonical
+	} else {
+		check(false, "ConsoleLogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.ConsoleLogLevel)
+	}
 	check(c.LogSizeLimit > 0, "LogSizeLimit must be greater than 0, got %d", c.LogSizeLimit)
 	check(c.LogRotate >= 0, "LogRotate cannot be negative, got %d", c.LogRotate)
 
@@ -436,14 +445,4 @@ func (c *Config) ProxyURL() (*url.URL, error) {
 		proxyURL.User = url.UserPassword(c.ProxyUsername, c.ProxyPassword)
 	}
 	return proxyURL, nil
-}
-
-// isValidLogLevel checks whether the given log level string is supported.
-func isValidLogLevel(level string) bool {
-	switch strings.ToLower(level) {
-	case "trace", "debug", "info", "warn", "error":
-		return true
-	default:
-		return false
-	}
 }

@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 )
@@ -146,7 +146,7 @@ func (s *Server) maintainReviewPreparations() {
 			err := s.orch.MaintainReviewPreparations(ctx)
 			cancel()
 			if err != nil && !errors.Is(err, orchestrator.ErrSyncInProgress) && !errors.Is(err, context.Canceled) {
-				log.Printf("review preparation cleanup: %v", err)
+				logging.Component("server").Warn("review preparation cleanup failed", "err", err)
 			}
 			select {
 			case <-s.workCtx.Done():

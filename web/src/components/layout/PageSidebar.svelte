@@ -201,6 +201,13 @@
             <span class="noIcon">Status</span>
           </a>
           <a
+            href="{urlBase}/system/events"
+            class="link childLink {currentRoute === '/system/events' ? 'isActiveLink' : ''}"
+            on:click|preventDefault={() => navigate('/system/events')}
+          >
+            <span class="noIcon">Events</span>
+          </a>
+          <a
             href="{urlBase}/system/backup"
             class="link childLink {currentRoute === '/system/backup' ? 'isActiveLink' : ''}"
             on:click|preventDefault={() => navigate('/system/backup')}
@@ -213,6 +220,13 @@
             on:click|preventDefault={() => navigate('/system/updates')}
           >
             <span class="noIcon">Updates</span>
+          </a>
+          <a
+            href="{urlBase}/system/logs"
+            class="link childLink {currentRoute === '/system/logs' ? 'isActiveLink' : ''}"
+            on:click|preventDefault={() => navigate('/system/logs')}
+          >
+            <span class="noIcon">Log Files</span>
           </a>
         </div>
       {/if}

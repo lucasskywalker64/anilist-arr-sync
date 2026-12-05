@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -8,7 +9,45 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
+
+type loggingRoundTripper struct {
+	base *http.Transport
+}
+
+func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	start := time.Now()
+	resp, err := l.base.RoundTrip(req)
+
+	logger := logging.Component("http")
+	if logger.Enabled(req.Context(), slog.LevelDebug) {
+		redactedURL := logging.RedactURL(req.URL)
+		if logging.ShouldRedactOutboundPath(req.Context()) && req.URL != nil {
+			redactedURL = logging.RedactWebhookURL(req.URL.String())
+		}
+		if err != nil {
+			logger.Debug("outbound http request failed",
+				"method", req.Method,
+				"url", redactedURL,
+				"durationMs", time.Since(start).Milliseconds(),
+				"err", err,
+			)
+		} else {
+			logger.Debug("outbound http request",
+				"method", req.Method,
+				"url", redactedURL,
+				"status", resp.StatusCode,
+				"durationMs", time.Since(start).Milliseconds(),
+			)
+		}
+	}
+	return resp, err
+}
+
+func (l *loggingRoundTripper) CloseIdleConnections() {
+	l.base.CloseIdleConnections()
+}
 
 func outboundClient(cfg config.Config) (*http.Client, error) {
 	proxyURL, err := cfg.ProxyURL()
@@ -35,5 +74,5 @@ func outboundClient(cfg config.Config) (*http.Client, error) {
 			return proxyURL, nil
 		}
 	}
-	return &http.Client{Transport: transport, Timeout: 60 * time.Second}, nil
+	return &http.Client{Transport: &loggingRoundTripper{base: transport}, Timeout: 60 * time.Second}, nil
 }

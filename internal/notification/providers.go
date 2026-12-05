@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
 const defaultRequestTimeout = 10 * time.Second
@@ -174,7 +176,7 @@ func postJSON(
 	body []byte,
 	headers map[string]string,
 ) error {
-	reqCtx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
+	reqCtx, cancel := context.WithTimeout(logging.WithRedactedOutboundPath(ctx), defaultRequestTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))

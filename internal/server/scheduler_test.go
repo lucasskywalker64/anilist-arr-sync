@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,6 +19,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/scheduler"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
@@ -270,9 +271,11 @@ func TestScheduledSyncsNeverSkippedDuringReviewMaintenance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var logs syncLogBuffer
-				previousLog := log.Writer()
-				log.SetOutput(&logs)
-				defer log.SetOutput(previousLog)
+				var lvl slog.LevelVar
+				lvl.Set(slog.LevelWarn)
+				previousLog := slog.Default()
+				slog.SetDefault(slog.New(logging.NewTextHandler(&logs, &lvl)))
+				defer slog.SetDefault(previousLog)
 
 				db := newTestStorage(t)
 

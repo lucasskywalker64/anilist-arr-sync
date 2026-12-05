@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 	"golang.org/x/mod/semver"
 )
@@ -91,6 +92,12 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 		s.Reason = "This build is in a 24-hour cooldown after a failed update."
 	}
 	s.CanUpdate = s.UpdateAvailable && !blocked
+	logging.Component("updater").Info("update check completed",
+		"currentVersion", s.CurrentVersion,
+		"latestVersion", s.LatestVersion,
+		"updateAvailable", s.UpdateAvailable,
+		"canUpdate", s.CanUpdate,
+	)
 	return s, c, nil
 }
 
@@ -188,9 +195,11 @@ func (e *Engine) Apply(ctx context.Context) error {
 	}
 	if err := e.Launch(ctx, path); err != nil {
 		workerOwnsState = errors.Is(err, ErrWorkerActive)
+		logging.Component("updater").Error("failed to launch update worker", "toVersion", c.Version, "err", err)
 		return err
 	}
 	workerOwnsState = true
+	logging.Component("updater").Info("update started", "fromVersion", e.Current.Version, "toVersion", c.Version)
 	return nil
 }
 

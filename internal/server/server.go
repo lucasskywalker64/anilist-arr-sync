@@ -22,6 +22,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/scheduler"
@@ -64,12 +65,14 @@ type Server struct {
 	updateMu      sync.Mutex
 	updatePending bool
 
-	outboundHTTPClient    *http.Client
-	anilistClientMu       sync.Mutex
-	anilistClient         *anilist.Client
-	anilistClientInjected bool
-	prepareSync           func(context.Context) error
-	prepareBackupSettings func(current, next config.Config) (func(), error)
+	outboundHTTPClient     *http.Client
+	anilistClientMu        sync.Mutex
+	anilistClient          *anilist.Client
+	anilistClientInjected  bool
+	prepareSync            func(context.Context) error
+	prepareBackupSettings  func(current, next config.Config) (func(), error)
+	prepareLoggingSettings func(current, next config.Config) (func(), error)
+	logManager             *logging.Manager
 
 	httpServer  *http.Server
 	httpsServer *http.Server
@@ -108,6 +111,16 @@ func (s *Server) SetScheduler(scheduled *scheduler.Scheduler) {
 // SetBackupSettingsPreparation installs backup validation and activation before serving requests.
 func (s *Server) SetBackupSettingsPreparation(prepare func(current, next config.Config) (func(), error)) {
 	s.prepareBackupSettings = prepare
+}
+
+// SetLoggingSettingsPreparation installs logging validation and live activation before serving requests.
+func (s *Server) SetLoggingSettingsPreparation(prepare func(current, next config.Config) (func(), error)) {
+	s.prepareLoggingSettings = prepare
+}
+
+// SetLogManager attaches the runtime logging manager for Events, Log Files, and HTTP server error logs.
+func (s *Server) SetLogManager(mgr *logging.Manager) {
+	s.logManager = mgr
 }
 
 // NewServer creates a new Server instance.
@@ -347,7 +360,7 @@ func (s *Server) Handler() http.Handler {
 		h = subMux
 	}
 
-	return s.allowedHostsMiddleware(s.authMiddleware(s.csrfMiddleware(h)))
+	return s.requestLoggingMiddleware(s.allowedHostsMiddleware(s.authMiddleware(s.csrfMiddleware(h))))
 }
 
 // Start begins listening on configured HTTP and optional HTTPS ports.
@@ -370,6 +383,9 @@ func (s *Server) Start() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return s.workCtx },
+	}
+	if s.logManager != nil {
+		s.httpServer.ErrorLog = s.logManager.NewHTTPErrorLogger()
 	}
 
 	httpListener, err := net.Listen("tcp", httpAddr)
@@ -407,6 +423,9 @@ func (s *Server) Start() error {
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			BaseContext:       func(net.Listener) context.Context { return s.workCtx },
+		}
+		if s.logManager != nil {
+			s.httpsServer.ErrorLog = s.logManager.NewHTTPErrorLogger()
 		}
 
 		httpsListener, listenErr := tls.Listen("tcp", httpsAddr, tlsConfig)
@@ -523,13 +542,18 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/notifications/{id}", s.handleUpdateNotification)
 	mux.HandleFunc("DELETE /api/v1/notifications/{id}", s.handleDeleteNotification)
 
+	mux.HandleFunc("GET /api/v1/logs/events", s.handleListLogEvents)
+	mux.HandleFunc("DELETE /api/v1/logs/events", s.handleClearLogEvents)
+	mux.HandleFunc("GET /api/v1/logs/files", s.handleListLogFiles)
+	mux.HandleFunc("GET /logfile/{filename}", s.handleServeLogFile)
+
 	// Web SPA and static assets
 	mux.HandleFunc("/", s.handleSPA)
 }
 
 // handleSPA serves static frontend assets and provides SPA routing fallback to index.html.
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/logfile" || strings.HasPrefix(r.URL.Path, "/logfile/") {
 		http.NotFound(w, r)
 		return
 	}

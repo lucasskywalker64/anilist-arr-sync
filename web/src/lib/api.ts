@@ -20,6 +20,8 @@ import type {
   FilesystemResponse,
   AniListProfile,
   ServarrConnectionOptions,
+  LogEventPage,
+  LogFileItem,
 } from './types';
 
 import { writable } from 'svelte/store';
@@ -548,5 +550,23 @@ export const api = {
   async getFilesystem(path?: string): Promise<FilesystemResponse> {
     const query = path ? `?path=${encodeURIComponent(path)}` : '';
     return request(`/api/v1/filesystem${query}`);
+  },
+
+  // Logs & Events
+  async getLogEvents(params?: { page?: number; pageSize?: number; level?: string }): Promise<LogEventPage> {
+    const searchParams = new URLSearchParams();
+    if (params?.page) searchParams.set('page', String(params.page));
+    if (params?.pageSize) searchParams.set('pageSize', String(params.pageSize));
+    if (params?.level && params.level !== 'all') searchParams.set('level', params.level);
+    const qs = searchParams.toString();
+    return request<LogEventPage>(`/api/v1/logs/events${qs ? `?${qs}` : ''}`);
+  },
+
+  async clearLogEvents(): Promise<{ status: string }> {
+    return request('/api/v1/logs/events', { method: 'DELETE' });
+  },
+
+  async getLogFiles(): Promise<LogFileItem[]> {
+    return request<LogFileItem[]>('/api/v1/logs/files');
   },
 };

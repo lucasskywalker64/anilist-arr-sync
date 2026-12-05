@@ -1,21 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 )
@@ -96,7 +100,7 @@ func TestDisabledProxyIgnoresEnvironment(t *testing.T) {
 	defer client.CloseIdleConnections()
 	for _, scheme := range []string{"http", "https"} {
 		req := httptest.NewRequest("GET", scheme+"://sonarr.example/api/v3/tag", nil)
-		transport := client.Transport.(*http.Transport)
+		transport := client.Transport.(*loggingRoundTripper).base
 		if transport.Proxy != nil {
 			proxy, err := transport.Proxy(req)
 			if err != nil || proxy != nil {
@@ -173,5 +177,42 @@ func TestSOCKS5Proxy(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOutboundHTTPLoggingRedactsWebhookTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	var lvl slog.LevelVar
+	lvl.Set(slog.LevelDebug)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logging.NewTextHandler(&logs, &lvl)))
+	defer slog.SetDefault(prev)
+
+	client, err := outboundClient(*config.NewDefault())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+
+	secretToken := "super-secret-webhook-token-xyz"
+	provider, err := notification.NewWebhookProvider(srv.URL+"/custom/secret/"+secretToken+"?token="+secretToken, nil, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Test(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	out := logs.String()
+	if strings.Contains(out, secretToken) {
+		t.Fatalf("outbound HTTP debug log leaked webhook token:\n%s", out)
+	}
+	if !strings.Contains(out, "/REDACTED") {
+		t.Fatalf("expected redacted webhook path in outbound HTTP log:\n%s", out)
 	}
 }

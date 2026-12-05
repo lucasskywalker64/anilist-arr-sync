@@ -1033,6 +1033,25 @@
 
           {#if showAdvanced}
             <FormGroup
+              label="Console Log Level"
+              helpText="Minimum severity level written to console (stderr)"
+              isAdvanced={true}
+              isDirty={isFieldDirty("consoleLogLevel")}
+            >
+              <select
+                class="formInput"
+                value={formConfig.consoleLogLevel || "Info"}
+                on:change={(e) => (formConfig.consoleLogLevel = e.currentTarget.value)}
+              >
+                <option value="Trace">Trace</option>
+                <option value="Debug">Debug</option>
+                <option value="Info">Info</option>
+                <option value="Warn">Warn</option>
+                <option value="Error">Error</option>
+              </select>
+            </FormGroup>
+
+            <FormGroup
               label="Log Size Limit"
               helpText="Maximum log file size in MB before archiving. Default is 1MB."
               isAdvanced={true}
@@ -1045,6 +1064,20 @@
                 bind:value={formConfig.logSizeLimit}
               />
               <span class="formInputAddon">MB</span>
+            </FormGroup>
+
+            <FormGroup
+              label="Log Rotate"
+              helpText="Maximum number of rotated log archives to keep. Set to 0 to keep no archives."
+              isAdvanced={true}
+              isDirty={isFieldDirty("logRotate")}
+            >
+              <input
+                type="number"
+                min="0"
+                class="formInput"
+                bind:value={formConfig.logRotate}
+              />
             </FormGroup>
           {/if}
         </FieldSet>

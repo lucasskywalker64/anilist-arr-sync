@@ -4,11 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
@@ -169,7 +169,7 @@ func (s *Server) handleListLibrary(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		log.Printf("list library query failed: %v", err)
+		logging.Component("server").Error("list library query failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to query library")
 		return
 	}
@@ -217,7 +217,7 @@ func (s *Server) handleGetLibraryStats(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		log.Printf("library stats query failed: %v", err)
+		logging.Component("server").Error("library stats query failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to calculate library stats")
 		return
 	}

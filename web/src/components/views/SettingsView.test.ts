@@ -1104,3 +1104,49 @@ it('does not silently add Watching when editing a legacy Dropped-only list selec
     }),
   );
 });
+
+it('exposes Console Log Level and Log Rotate under Advanced settings and submits them on save', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(
+    baseConfig({
+      logLevel: 'Info',
+      consoleLogLevel: 'Info',
+      logSizeLimit: 1,
+      logRotate: 5,
+    }),
+  );
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok', restartRequired: false });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'general' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLSelectElement>('Log Level', 'select').value).toBe('Info'),
+  );
+
+  // Hidden before toggling Advanced
+  expect(document.body.textContent).not.toContain('Console Log Level');
+  expect(document.body.textContent).not.toContain('Log Rotate');
+
+  const advancedBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Advanced'),
+  )!;
+  advancedBtn.click();
+  await tick();
+
+  const consoleSelect = findGroupControl<HTMLSelectElement>('Console Log Level', 'select');
+  const rotateInput = findGroupControl<HTMLInputElement>('Log Rotate', 'input');
+  expect(consoleSelect.value).toBe('Info');
+  expect(rotateInput.value).toBe('5');
+
+  consoleSelect.value = 'Debug';
+  consoleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  rotateInput.value = '0';
+  rotateInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
+  await expect(component.saveConfig()).resolves.toBe(true);
+  expect(api.updateConfig).toHaveBeenCalledWith(
+    expect.objectContaining({
+      consoleLogLevel: 'Debug',
+      logRotate: 0,
+    }),
+  );
+});

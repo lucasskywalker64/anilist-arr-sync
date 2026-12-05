@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +20,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/fribb"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/scheduler"
@@ -38,12 +39,18 @@ type appRuntime struct {
 	scheduler   *scheduler.Scheduler
 	loader      *fribb.Loader
 	client      *http.Client
+	ownedLogMgr *logging.Manager
+	prevDefault *slog.Logger
 	ctx         context.Context
 	cancel      context.CancelFunc
 	workers     sync.WaitGroup
 }
 
 func bootstrap(ctx context.Context, o options, paths runtimePaths) (*appRuntime, error) {
+	return bootstrapWithLogging(ctx, o, paths, false, nil)
+}
+
+func bootstrapWithLogging(ctx context.Context, o options, paths runtimePaths, service bool, logMgrPtr **logging.Manager) (*appRuntime, error) {
 	cfg, err := loadConfig(paths)
 	if err != nil {
 		return nil, err
@@ -62,22 +69,63 @@ func bootstrap(ctx context.Context, o options, paths runtimePaths) (*appRuntime,
 	if err := listenerCfg.Validate(); err != nil {
 		return nil, err
 	}
+	logSettings := logging.Settings{
+		LogLevel:        cfg.LogLevel,
+		ConsoleLogLevel: cfg.ConsoleLogLevel,
+		LogSizeLimit:    cfg.LogSizeLimit,
+		LogRotate:       cfg.LogRotate,
+	}
+	var logMgr *logging.Manager
+	var ownedLogMgr *logging.Manager
+	var prevDefault *slog.Logger
+	if logMgrPtr == nil || *logMgrPtr == nil {
+		var console io.Writer = os.Stderr
+		if service {
+			console = nil
+		}
+		mgr, err := logging.NewManager(paths.data, console, logSettings)
+		if err != nil {
+			return nil, err
+		}
+		logMgr = mgr
+		if logMgrPtr != nil {
+			*logMgrPtr = mgr
+		} else {
+			ownedLogMgr = mgr
+			prevDefault = slog.Default()
+		}
+	} else {
+		if err := (*logMgrPtr).Reconfigure(logSettings); err != nil {
+			return nil, err
+		}
+		logMgr = *logMgrPtr
+	}
+	slog.SetDefault(logMgr.Logger())
+	closeOwnedLog := func() error {
+		if ownedLogMgr == nil {
+			return nil
+		}
+		if prevDefault != nil {
+			slog.SetDefault(prevDefault)
+		}
+		return ownedLogMgr.Close()
+	}
 	backupDir := dataPath(paths.data, cfg.BackupFolder)
 	if err := os.MkdirAll(backupDir, 0700); err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeOwnedLog())
 	}
 	client, err := outboundClient(*cfg)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeOwnedLog())
 	}
 	db, err := storage.Open(dataPath(paths.data, cfg.DatabasePath)) // Open runs migrations on every boot.
 	if err != nil {
 		client.CloseIdleConnections()
-		return nil, err
+		return nil, errors.Join(err, closeOwnedLog())
 	}
 	fail := func(err error) (*appRuntime, error) {
 		client.CloseIdleConnections()
-		return nil, errors.Join(err, db.Close())
+		return nil, errors.Join(err, db.Close(), closeOwnedLog())
 	}
 	sonarrClient, radarrClient, err := servarr.NewClients(cfg.SonarrURL, cfg.SonarrAPIKey, cfg.RadarrURL, cfg.RadarrAPIKey, servarr.WithHTTPClient(client))
 	if err != nil {
@@ -96,6 +144,20 @@ func bootstrap(ctx context.Context, o options, paths runtimePaths) (*appRuntime,
 		}
 		return func() { backups.UpdateSettings(dir, next.BackupRetention) }, nil
 	})
+	srv.SetLogManager(logMgr)
+	srv.SetLoggingSettingsPreparation(func(_, next config.Config) (func(), error) {
+		nextSettings := logging.Settings{
+			LogLevel:        next.LogLevel,
+			ConsoleLogLevel: next.ConsoleLogLevel,
+			LogSizeLimit:    next.LogSizeLimit,
+			LogRotate:       next.LogRotate,
+		}
+		return func() {
+			if err := logMgr.Reconfigure(nextSettings); err != nil {
+				logging.Component("runtime").Warn("failed to apply logging settings", "err", err)
+			}
+		}, nil
+	})
 	srv.SetOutboundHTTPClient(client)
 	srv.SetAniListClient(al)
 	srv.SetListenerOverrides(portOverride, bindOverride)
@@ -103,13 +165,13 @@ func bootstrap(ctx context.Context, o options, paths runtimePaths) (*appRuntime,
 	srv.SetBuildCommit(commit)
 	srv.SetNotifier(notification.NewDispatcher(notification.NewStore(db), client))
 	if !cfg.SyncConfigured() {
-		log.Print("scheduled sync idle: configure AniList and a Servarr URL/API key")
+		logging.Component("runtime").Warn("scheduled sync idle: configure AniList and a Servarr URL/API key")
 	}
 	scheduled := scheduler.New(*cfg, orch, backups, srv.AutomaticUpdate)
 	srv.SetScheduler(scheduled)
 	ctx, cancel := context.WithCancel(ctx)
 	r := &appRuntime{cfg: cfg, listenerCfg: listenerCfg, db: db, server: srv, orch: orch, scheduler: scheduled,
-		loader: fribb.NewLoader(db, fribb.WithHTTPClient(client)), client: client, ctx: ctx, cancel: cancel}
+		loader: fribb.NewLoader(db, fribb.WithHTTPClient(client)), client: client, ownedLogMgr: ownedLogMgr, prevDefault: prevDefault, ctx: ctx, cancel: cancel}
 	scheduled.SetSyncPreparation(r.ensureSyncMappings)
 	srv.SetSyncPreparation(r.ensureSyncMappings)
 	exe, err := os.Executable()
@@ -147,7 +209,7 @@ func (r *appRuntime) refreshMappings(ctx context.Context) error {
 		if cachedErr != nil || meta.EntryCount == 0 {
 			return err
 		}
-		log.Printf("Fribb refresh failed, using cached mappings: %v", err)
+		logging.Component("fribb").Warn("Fribb refresh failed, using cached mappings", "err", err, "cachedEntries", meta.EntryCount)
 	}
 	return nil
 }
@@ -201,7 +263,7 @@ func (r *appRuntime) start() {
 		defer ticker.Stop()
 		for {
 			if err := r.refreshMappings(r.ctx); err != nil && r.ctx.Err() == nil {
-				log.Printf("Fribb: %v", err)
+				logging.Component("fribb").Error("Fribb refresh failed", "err", err)
 			}
 			select {
 			case <-r.ctx.Done():
@@ -225,7 +287,14 @@ func (r *appRuntime) shutdown(ctx context.Context) error {
 	r.workers.Wait()
 	notificationErr := r.server.Notifier().Close(ctx)
 	r.client.CloseIdleConnections()
-	return errors.Join(shutdownErr, notificationErr, r.db.Drain(ctx), r.db.Close())
+	var logErr error
+	if r.ownedLogMgr != nil {
+		if r.prevDefault != nil {
+			slog.SetDefault(r.prevDefault)
+		}
+		logErr = r.ownedLogMgr.Close()
+	}
+	return errors.Join(shutdownErr, notificationErr, r.db.Drain(ctx), r.db.Close(), logErr)
 }
 
 func (r *appRuntime) browserURL() string {

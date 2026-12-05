@@ -116,6 +116,7 @@ export interface AppConfig {
   logLevel: string;
   consoleLogLevel?: string;
   logSizeLimit?: number;
+  logRotate?: number;
   instanceName: string;
   wizardCompleted: boolean;
   restartRequired?: boolean;
@@ -284,4 +285,28 @@ export interface FilesystemResponse {
   parent?: string;
   roots: string[];
   directories: FilesystemDirectory[];
+}
+
+export interface LogEvent {
+  id: number;
+  time: string;
+  level: 'Info' | 'Warn' | 'Error' | string;
+  component: string;
+  message: string;
+  error?: string;
+  fields?: Record<string, unknown>;
+}
+
+export interface LogEventPage {
+  page: number;
+  pageSize: number;
+  totalRecords: number;
+  records: LogEvent[];
+}
+
+export interface LogFileItem {
+  filename: string;
+  sizeBytes: number;
+  lastModified: string;
+  url: string;
 }

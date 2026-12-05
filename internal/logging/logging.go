@@ -1,0 +1,190 @@
+// Package logging provides structured application logging built on log/slog
+// with console, rotating disk file, and SQLite events database sinks.
+package logging
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+)
+
+// LevelTrace is a severity level more verbose than slog.LevelDebug.
+const LevelTrace = slog.LevelDebug - 4
+
+// ParseLevel parses a log level name case-insensitively.
+func ParseLevel(raw string) (slog.Level, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "trace":
+		return LevelTrace, true
+	case "debug":
+		return slog.LevelDebug, true
+	case "info":
+		return slog.LevelInfo, true
+	case "warn":
+		return slog.LevelWarn, true
+	case "error":
+		return slog.LevelError, true
+	default:
+		return slog.LevelInfo, false
+	}
+}
+
+// CanonicalLevel normalizes a valid log level name to Title Case.
+func CanonicalLevel(raw string) (string, bool) {
+	lvl, ok := ParseLevel(raw)
+	if !ok {
+		return "", false
+	}
+	return LevelTitle(lvl), true
+}
+
+// LevelName returns the uppercase text tag for a slog.Level.
+func LevelName(level slog.Level) string {
+	switch {
+	case level <= LevelTrace:
+		return "TRACE"
+	case level < slog.LevelInfo:
+		return "DEBUG"
+	case level < slog.LevelWarn:
+		return "INFO"
+	case level < slog.LevelError:
+		return "WARN"
+	default:
+		return "ERROR"
+	}
+}
+
+// LevelTitle returns the Title Case label for a slog.Level.
+func LevelTitle(level slog.Level) string {
+	switch {
+	case level <= LevelTrace:
+		return "Trace"
+	case level < slog.LevelInfo:
+		return "Debug"
+	case level < slog.LevelWarn:
+		return "Info"
+	case level < slog.LevelError:
+		return "Warn"
+	default:
+		return "Error"
+	}
+}
+
+// InitEarly configures slog.Default with a Servarr-style text handler at Info level
+// for early startup messages before configuration is loaded.
+func InitEarly(w io.Writer) {
+	var lvl slog.LevelVar
+	lvl.Set(slog.LevelInfo)
+	slog.SetDefault(slog.New(NewTextHandler(w, &lvl)))
+}
+
+// Component returns a logger tagged with the given component name that dynamically
+// resolves slog.Default on every log call.
+func Component(name string) *slog.Logger {
+	return slog.New(&dynamicDefaultHandler{
+		attrs: []slog.Attr{slog.String("component", name)},
+	})
+}
+
+type dynamicDefaultHandler struct {
+	attrs  []slog.Attr
+	groups []string
+}
+
+func (h *dynamicDefaultHandler) resolve() slog.Handler {
+	base := slog.Default().Handler()
+	if _, self := base.(*dynamicDefaultHandler); self {
+		return slog.DiscardHandler
+	}
+	if len(h.attrs) > 0 {
+		base = base.WithAttrs(h.attrs)
+	}
+	for _, g := range h.groups {
+		base = base.WithGroup(g)
+	}
+	return base
+}
+
+func (h *dynamicDefaultHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.resolve().Enabled(ctx, level)
+}
+
+func (h *dynamicDefaultHandler) Handle(ctx context.Context, r slog.Record) error {
+	return h.resolve().Handle(ctx, r)
+}
+
+func (h *dynamicDefaultHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
+	next = append(next, h.attrs...)
+	next = append(next, attrs...)
+	return &dynamicDefaultHandler{
+		attrs:  next,
+		groups: append([]string(nil), h.groups...),
+	}
+}
+
+func (h *dynamicDefaultHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	groups := make([]string, 0, len(h.groups)+1)
+	groups = append(groups, h.groups...)
+	groups = append(groups, name)
+	return &dynamicDefaultHandler{
+		attrs:  append([]slog.Attr(nil), h.attrs...),
+		groups: groups,
+	}
+}
+
+// multiHandler fans out records to multiple child handlers.
+type multiHandler struct {
+	handlers []slog.Handler
+}
+
+func newMultiHandler(handlers ...slog.Handler) slog.Handler {
+	valid := make([]slog.Handler, 0, len(handlers))
+	for _, h := range handlers {
+		if h != nil {
+			valid = append(valid, h)
+		}
+	}
+	return &multiHandler{handlers: valid}
+}
+
+func (m *multiHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	for _, h := range m.handlers {
+		if h.Enabled(ctx, level) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *multiHandler) Handle(ctx context.Context, r slog.Record) error {
+	for _, h := range m.handlers {
+		if h.Enabled(ctx, r.Level) {
+			_ = h.Handle(ctx, r.Clone())
+		}
+	}
+	return nil
+}
+
+func (m *multiHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := make([]slog.Handler, len(m.handlers))
+	for i, h := range m.handlers {
+		next[i] = h.WithAttrs(attrs)
+	}
+	return &multiHandler{handlers: next}
+}
+
+func (m *multiHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return m
+	}
+	next := make([]slog.Handler, len(m.handlers))
+	for i, h := range m.handlers {
+		next[i] = h.WithGroup(name)
+	}
+	return &multiHandler{handlers: next}
+}
