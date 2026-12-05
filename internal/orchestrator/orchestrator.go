@@ -312,18 +312,27 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		return report, fmt.Errorf("load ignored titles: %w", err)
 	}
 
-	// Reconcile synced_media status against user's complete AniList collection overview
-	if recErr := o.reconcileWatchlistStatus(ctx); recErr != nil {
-		report.Errors = append(report.Errors, fmt.Sprintf("reconcile watchlist: %v", recErr))
+	hasSyncedMedia, err := o.hasSyncedMediaRows(ctx)
+	if err != nil {
+		report.Status = SyncStatusFailed
+		report.Errors = append(report.Errors, fmt.Sprintf("failed to inspect synced media: %v", err))
+		o.finishSync(ctx, report, startTime)
+		return report, fmt.Errorf("inspect synced media: %w", err)
 	}
 
-	// Fetch AniList watchlist
+	// Fetch AniList watchlist in a single traversal. When synced_media already has rows,
+	// fetch the unfiltered collection once so reconciliation and status filtering share one pass.
 	seriesStatuses := anilist.ParseListStatuses(o.cfg.AniListTvStatus)
 	movieStatuses := anilist.ParseListStatuses(o.cfg.AniListMovieStatus)
+	configuredStatuses := o.configuredStatuses(seriesStatuses, movieStatuses)
 	filter := anilist.WatchlistFilter{
 		Username:          o.cfg.AniListUsername,
-		Statuses:          o.configuredStatuses(seriesStatuses, movieStatuses),
+		Statuses:          configuredStatuses,
 		IncludeUnreleased: o.cfg.AniListIncludeUnreleased,
+	}
+	if hasSyncedMedia {
+		filter.Statuses = nil
+		filter.IncludeUnreleased = true
 	}
 
 	entries, err := o.al.FetchWatchlist(ctx, filter)
@@ -332,6 +341,13 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		report.Errors = append(report.Errors, fmt.Sprintf("failed to fetch AniList watchlist: %v", err))
 		o.finishSync(ctx, report, startTime)
 		return report, fmt.Errorf("fetch anilist watchlist: %w", err)
+	}
+
+	if hasSyncedMedia {
+		if recErr := o.reconcileWatchlistStatusFromEntries(ctx, entries); recErr != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("reconcile watchlist: %v", recErr))
+		}
+		entries = filterWatchlistEntries(entries, configuredStatuses, o.cfg.AniListIncludeUnreleased)
 	}
 
 	report.ItemsScanned = len(entries)
@@ -1424,19 +1440,49 @@ func hasExplicitSeason(titles ...string) bool {
 	return false
 }
 
-func (o *Orchestrator) reconcileWatchlistStatus(ctx context.Context) error {
-	if o.al == nil || o.cfg.AniListUsername == "" || o.db == nil {
+func (o *Orchestrator) hasSyncedMediaRows(ctx context.Context) (bool, error) {
+	if o.db == nil {
+		return false, nil
+	}
+	var exists int
+	err := o.db.Read(ctx, func(ctx context.Context, q storage.Querier) error {
+		return q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM synced_media LIMIT 1);").Scan(&exists)
+	})
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
+func filterWatchlistEntries(entries []anilist.MediaListEntry, statuses []anilist.MediaListStatus, includeUnreleased bool) []anilist.MediaListEntry {
+	filtered := make([]anilist.MediaListEntry, 0, len(entries))
+	for _, entry := range entries {
+		if !includeUnreleased && entry.Media.Status == anilist.MediaStatusNotYetReleased {
+			continue
+		}
+		status := entry.Status
+		if status == "" {
+			status = anilist.StatusCurrent
+		}
+		if len(statuses) > 0 && !slices.Contains(statuses, status) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
+func (o *Orchestrator) reconcileWatchlistStatusFromEntries(ctx context.Context, entries []anilist.MediaListEntry) error {
+	if o.db == nil {
 		return nil
 	}
 
-	overview, err := o.al.FetchUserMediaListOverview(ctx, o.cfg.AniListUsername)
-	if err != nil {
-		return fmt.Errorf("fetch anilist overview: %w", err)
-	}
-
-	userMap := make(map[int]anilist.MediaListStatus, len(overview))
-	for _, it := range overview {
-		userMap[it.MediaID] = it.Status
+	userMap := make(map[int]anilist.MediaListStatus, len(entries))
+	for _, it := range entries {
+		if it.Media.ID == 0 {
+			continue
+		}
+		userMap[it.Media.ID] = it.Status
 	}
 
 	return o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {

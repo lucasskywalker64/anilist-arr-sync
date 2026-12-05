@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -151,20 +154,73 @@ type WatchlistFilter struct {
 	IncludeUnreleased bool
 }
 
+// ErrRateLimited indicates that AniList rejected requests with HTTP 429 or an active rate-limit cooldown.
+var ErrRateLimited = errors.New("AniList rate limit exceeded")
+
+// RateLimitError describes a rate-limit failure along with any known wait duration.
+type RateLimitError struct {
+	RetryAfter time.Duration
+	Message    string
+	Err        error
+}
+
+// Error returns a human-readable description of the rate-limit error.
+func (e *RateLimitError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("rate limit exceeded (HTTP 429): retry after %s", e.RetryAfter.Round(time.Second))
+	}
+	return ErrRateLimited.Error()
+}
+
+// Unwrap exposes ErrRateLimited (and any underlying error) to errors.Is / errors.As.
+func (e *RateLimitError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrRateLimited, e.Err}
+	}
+	return []error{ErrRateLimited}
+}
+
+// APIError represents a non-200 HTTP response from AniList, optionally carrying GraphQL error details.
+type APIError struct {
+	StatusCode int
+	Message    string
+}
+
+// Error returns a description of the non-200 HTTP response.
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("AniList returned HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("AniList returned HTTP %d", e.StatusCode)
+}
+
 const (
-	defaultEndpoint          = "https://graphql.anilist.co"
-	defaultUserAgent         = "AniList-Arr-Sync/1.0"
-	defaultRequestsPerMinute = 80
-	defaultBackoffBase       = 1 * time.Second
-	defaultMaxRetries        = 5
-	defaultMaxBackoff        = 5 * time.Minute
-	defaultHTTPTimeout       = 30 * time.Second
+	defaultEndpoint              = "https://graphql.anilist.co"
+	defaultUserAgent             = "AniList-Arr-Sync/1.0"
+	defaultRequestsPerMinute     = 25
+	maxAdaptedRequestsPerMinute  = 80
+	defaultRemainingCooldown     = 15 * time.Second
+	defaultBackoffBase           = 2 * time.Second
+	defaultMinHeaderWait         = 1 * time.Second
+	defaultMaxRetries            = 5
+	defaultMaxServerErrorRetries = 2
+	defaultMaxBackoff            = 5 * time.Minute
+	defaultHTTPTimeout           = 30 * time.Second
+	defaultPerChunk              = 500
+	maxErrorBodyBytes            = 64 * 1024
 )
 
 type limiter struct {
-	sem          chan struct{}
-	interval     time.Duration
-	lastExecuted time.Time
+	sem              chan struct{}
+	mu               sync.Mutex
+	interval         time.Duration
+	lastExecuted     time.Time
+	blockedUntil     time.Time
+	rateLimitedUntil time.Time
+	fixedRate        bool
 }
 
 func newLimiter(requestsPerMinute int) *limiter {
@@ -179,11 +235,68 @@ func newLimiter(requestsPerMinute int) *limiter {
 	return l
 }
 
+func (l *limiter) setAdaptedRPM(rpm int) {
+	if l == nil || rpm <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fixedRate {
+		return
+	}
+	l.interval = time.Minute / time.Duration(rpm)
+}
+
+func (l *limiter) blockUntil(until time.Time, byRateLimit bool) {
+	if l == nil || until.IsZero() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if until.After(l.blockedUntil) {
+		l.blockedUntil = until
+	}
+	if byRateLimit && until.After(l.rateLimitedUntil) {
+		l.rateLimitedUntil = until
+	}
+}
+
+func (l *limiter) checkRateLimitDeadline(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil
+	}
+	l.mu.Lock()
+	rlUntil := l.rateLimitedUntil
+	l.mu.Unlock()
+	if rlUntil.After(deadline) {
+		return &RateLimitError{RetryAfter: max(time.Until(rlUntil), time.Second)}
+	}
+	return nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (l *limiter) wait(ctx context.Context) error {
-	if l == nil || l.interval <= 0 {
+	if l == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := l.checkRateLimitDeadline(ctx); err != nil {
 		return err
 	}
 
@@ -200,27 +313,40 @@ func (l *limiter) wait(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := l.checkRateLimitDeadline(ctx); err != nil {
+		return err
+	}
 
 	now := time.Now()
+	l.mu.Lock()
+	interval := l.interval
+	lastExecuted := l.lastExecuted
+	blockedUntil := l.blockedUntil
+	rateLimitedUntil := l.rateLimitedUntil
+	l.mu.Unlock()
+
 	var waitDuration time.Duration
-	if !l.lastExecuted.IsZero() {
-		elapsed := now.Sub(l.lastExecuted)
-		if elapsed < l.interval {
-			waitDuration = l.interval - elapsed
+	if interval > 0 && !lastExecuted.IsZero() {
+		if next := lastExecuted.Add(interval); next.After(now) {
+			waitDuration = next.Sub(now)
+		}
+	}
+	if blockedUntil.After(now) {
+		if blockWait := blockedUntil.Sub(now); blockWait > waitDuration {
+			waitDuration = blockWait
 		}
 	}
 
-	if waitDuration > 0 {
-		timer := time.NewTimer(waitDuration)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return ctx.Err()
+	if err := sleepWithContext(ctx, waitDuration); err != nil {
+		if rateLimitedUntil.After(now) && errors.Is(err, context.DeadlineExceeded) {
+			return &RateLimitError{RetryAfter: max(time.Until(rateLimitedUntil), time.Second), Err: err}
 		}
+		return err
 	}
 
+	l.mu.Lock()
 	l.lastExecuted = time.Now()
+	l.mu.Unlock()
 	return nil
 }
 
@@ -259,7 +385,9 @@ func WithHTTPClient(httpClient *http.Client) ClientOption {
 func WithRateLimit(requestsPerMinute int) ClientOption {
 	return func(c *Client) {
 		if requestsPerMinute > 0 {
-			c.rateLimiter = newLimiter(requestsPerMinute)
+			l := newLimiter(requestsPerMinute)
+			l.fixedRate = true
+			c.rateLimiter = l
 		}
 	}
 }
@@ -306,7 +434,9 @@ func (c *Client) query(ctx context.Context, request any) (*http.Response, error)
 	if err != nil {
 		return nil, fmt.Errorf("marshal graphql request: %w", err)
 	}
-	for attempt := 0; ; attempt++ {
+	rateLimitAttempts := 0
+	serverErrAttempts := 0
+	for {
 		if err := c.rateLimiter.wait(ctx); err != nil {
 			return nil, fmt.Errorf("rate limiter wait: %w", err)
 		}
@@ -320,57 +450,186 @@ func (c *Client) query(ctx context.Context, request any) (*http.Response, error)
 		if err != nil {
 			return nil, fmt.Errorf("execute http request: %w", err)
 		}
-		if resp.StatusCode != http.StatusTooManyRequests {
-			return resp, nil
+		c.observeRateLimitHeaders(resp.Header, resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			_ = resp.Body.Close()
+			wait := c.retryDelay(resp.Header, rateLimitAttempts)
+			c.rateLimiter.blockUntil(time.Now().Add(wait), true)
+			if rateLimitAttempts >= c.maxRetries {
+				return nil, &RateLimitError{
+					RetryAfter: wait,
+					Message:    fmt.Sprintf("rate limit exceeded (HTTP 429): max retries (%d) reached", c.maxRetries),
+				}
+			}
+			if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
+				return nil, &RateLimitError{RetryAfter: wait}
+			}
+			if err := sleepWithContext(ctx, wait); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					return nil, &RateLimitError{RetryAfter: wait, Err: err}
+				}
+				return nil, err
+			}
+			rateLimitAttempts++
+			continue
 		}
-		_ = resp.Body.Close()
-		if attempt == c.maxRetries {
-			return nil, fmt.Errorf("rate limit exceeded (HTTP 429): max retries (%d) reached", c.maxRetries)
+		if isRetryableServerError(resp.StatusCode) {
+			max5xx := min(defaultMaxServerErrorRetries, c.maxRetries)
+			if serverErrAttempts >= max5xx {
+				return resp, nil
+			}
+			wait := c.serverErrorDelay(serverErrAttempts)
+			if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
+				return resp, nil
+			}
+			_ = resp.Body.Close()
+			if err := sleepWithContext(ctx, wait); err != nil {
+				return nil, err
+			}
+			serverErrAttempts++
+			continue
 		}
-		timer := time.NewTimer(c.parseRetryAfter(resp.Header.Get("Retry-After"), attempt))
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
+		return resp, nil
+	}
+}
+
+func (c *Client) observeRateLimitHeaders(header http.Header, statusCode int) {
+	if c.rateLimiter == nil || header == nil {
+		return
+	}
+	if limitStr := strings.TrimSpace(header.Get("X-RateLimit-Limit")); limitStr != "" {
+		if limit, err := strconv.Atoi(limitStr); err == nil && limit > 0 {
+			adapted := min(max(limit*85/100, 1), maxAdaptedRequestsPerMinute)
+			c.rateLimiter.setAdaptedRPM(adapted)
+		}
+	}
+	if statusCode == http.StatusTooManyRequests {
+		return
+	}
+	if remStr := strings.TrimSpace(header.Get("X-RateLimit-Remaining")); remStr != "" {
+		if remaining, err := strconv.Atoi(remStr); err == nil && remaining <= 0 {
+			if resetWait, ok := parseRateLimitReset(header.Get("X-RateLimit-Reset")); ok {
+				if resetWait <= 0 {
+					return
+				}
+				c.rateLimiter.blockUntil(time.Now().Add(min(resetWait, defaultMaxBackoff)), false)
+				return
+			}
+			c.rateLimiter.blockUntil(time.Now().Add(defaultRemainingCooldown), false)
 		}
 	}
 }
 
-func (c *Client) parseRetryAfter(header string, attempt int) time.Duration {
-	if header != "" {
-		if sec, err := strconv.Atoi(header); err == nil && sec >= 0 {
-			d := time.Duration(sec) * time.Second
-			if d > defaultMaxBackoff {
-				return defaultMaxBackoff
-			}
-			return d
-		}
-		if t, err := http.ParseTime(header); err == nil {
-			d := time.Until(t)
-			if d > defaultMaxBackoff {
-				return defaultMaxBackoff
-			}
-			if d > 0 {
-				return d
-			}
-			return 0
-		}
+func parseRateLimitReset(header string) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0, false
 	}
+	epoch, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return time.Until(time.Unix(epoch, 0)), true
+}
 
-	d := c.backoffBase
-	for i := 0; i < attempt && d < defaultMaxBackoff; i++ {
-		d *= 2
+func isRetryableServerError(statusCode int) bool {
+	switch statusCode {
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func clampHeaderWait(d time.Duration) time.Duration {
+	if d < defaultMinHeaderWait {
+		return defaultMinHeaderWait
 	}
 	if d > defaultMaxBackoff {
-		d = defaultMaxBackoff
+		return defaultMaxBackoff
 	}
 	return d
 }
 
+func addJitter(d time.Duration) time.Duration {
+	if d <= 0 || d >= defaultMaxBackoff {
+		return d
+	}
+	maxExtra := d / 4
+	if maxExtra <= 0 {
+		return d
+	}
+	jittered := d + rand.N(maxExtra+1)
+	if jittered > defaultMaxBackoff {
+		return defaultMaxBackoff
+	}
+	return jittered
+}
+
+func exponentialDelay(base time.Duration, attempt int) time.Duration {
+	d := base
+	for i := 0; i < attempt && d < defaultMaxBackoff; i++ {
+		if d > defaultMaxBackoff/2 {
+			return defaultMaxBackoff
+		}
+		d *= 2
+	}
+	if d > defaultMaxBackoff {
+		return defaultMaxBackoff
+	}
+	return addJitter(d)
+}
+
+func (c *Client) retryDelay(header http.Header, attempt int) time.Duration {
+	if retryAfter := strings.TrimSpace(header.Get("Retry-After")); retryAfter != "" {
+		if sec, err := strconv.Atoi(retryAfter); err == nil {
+			return clampHeaderWait(time.Duration(sec) * time.Second)
+		}
+		if t, err := http.ParseTime(retryAfter); err == nil {
+			return clampHeaderWait(time.Until(t))
+		}
+	}
+	if resetWait, ok := parseRateLimitReset(header.Get("X-RateLimit-Reset")); ok {
+		return clampHeaderWait(resetWait)
+	}
+	return exponentialDelay(c.backoffBase, attempt)
+}
+
+func (c *Client) serverErrorDelay(attempt int) time.Duration {
+	base := min(c.backoffBase, time.Second)
+	return exponentialDelay(base, attempt)
+}
+
+func parseHTTPError(resp *http.Response) *APIError {
+	apiErr := &APIError{StatusCode: resp.StatusCode}
+	if resp.Body == nil {
+		return apiErr
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	if err != nil || len(body) == 0 {
+		return apiErr
+	}
+	var payload struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Errors) == 0 {
+		return apiErr
+	}
+	var messages []string
+	for _, gqlErr := range payload.Errors {
+		if msg := strings.TrimSpace(gqlErr.Message); msg != "" {
+			messages = append(messages, msg)
+		}
+	}
+	apiErr.Message = strings.Join(messages, "; ")
+	return apiErr
+}
+
 const watchlistQuery = `
-query ($userName: String, $type: MediaType, $statusIn: [MediaListStatus], $chunk: Int) {
-  MediaListCollection(userName: $userName, type: $type, status_in: $statusIn, chunk: $chunk) {
+query ($userName: String, $type: MediaType, $statusIn: [MediaListStatus], $chunk: Int, $perChunk: Int) {
+  MediaListCollection(userName: $userName, type: $type, status_in: $statusIn, chunk: $chunk, perChunk: $perChunk) {
     hasNextChunk
     lists {
       name
@@ -417,6 +676,7 @@ type watchlistVariables struct {
 	Type     string            `json:"type"`
 	StatusIn []MediaListStatus `json:"statusIn,omitempty"`
 	Chunk    int               `json:"chunk"`
+	PerChunk int               `json:"perChunk"`
 }
 
 type graphQLRequest struct {
@@ -441,8 +701,8 @@ type graphQLResponse struct {
 }
 
 const overviewQuery = `
-query ($userName: String, $type: MediaType, $chunk: Int) {
-  MediaListCollection(userName: $userName, type: $type, chunk: $chunk) {
+query ($userName: String, $type: MediaType, $chunk: Int, $perChunk: Int) {
+  MediaListCollection(userName: $userName, type: $type, chunk: $chunk, perChunk: $perChunk) {
     hasNextChunk
     lists {
       name
@@ -465,6 +725,7 @@ type overviewVariables struct {
 	UserName string `json:"userName"`
 	Type     string `json:"type"`
 	Chunk    int    `json:"chunk"`
+	PerChunk int    `json:"perChunk"`
 }
 
 type overviewGraphQLRequest struct {
@@ -511,6 +772,7 @@ func (c *Client) FetchUserMediaListOverview(ctx context.Context, username string
 			UserName: username,
 			Type:     "ANIME",
 			Chunk:    chunk,
+			PerChunk: defaultPerChunk,
 		}
 
 		reqBody := overviewGraphQLRequest{
@@ -524,8 +786,9 @@ func (c *Client) FetchUserMediaListOverview(ctx context.Context, username string
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			apiErr := parseHTTPError(resp)
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+			return nil, apiErr
 		}
 
 		var gqlResp overviewGraphQLResponse
@@ -596,6 +859,7 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 			Type:     "ANIME",
 			StatusIn: filter.Statuses,
 			Chunk:    chunk,
+			PerChunk: defaultPerChunk,
 		}
 
 		reqBody := graphQLRequest{
@@ -609,8 +873,9 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			apiErr := parseHTTPError(resp)
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+			return nil, apiErr
 		}
 
 		var gqlResp graphQLResponse
@@ -636,6 +901,9 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 			for _, entry := range l.Entries {
 				if seenMediaIDs[entry.Media.ID] {
 					continue
+				}
+				if entry.Status == "" {
+					entry.Status = l.Status
 				}
 				if !filter.IncludeUnreleased && entry.Media.Status == MediaStatusNotYetReleased {
 					continue

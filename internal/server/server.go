@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
@@ -64,6 +65,9 @@ type Server struct {
 	updatePending bool
 
 	outboundHTTPClient    *http.Client
+	anilistClientMu       sync.Mutex
+	anilistClient         *anilist.Client
+	anilistClientInjected bool
 	prepareSync           func(context.Context) error
 	prepareBackupSettings func(current, next config.Config) (func(), error)
 

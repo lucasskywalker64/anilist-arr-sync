@@ -2,7 +2,9 @@ package anilist
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -10,15 +12,16 @@ import (
 func TestParseRetryAfter_BackoffCappedAtMax(t *testing.T) {
 	c := NewClient("")
 	// Test high attempt number that would otherwise overflow int64 nanoseconds
-	d := c.parseRetryAfter("", 50)
+	d := c.retryDelay(http.Header{}, 50)
 	if d != defaultMaxBackoff {
 		t.Fatalf("expected backoff capped at %v, got %v", defaultMaxBackoff, d)
 	}
 
-	// Test attempt 0
-	d0 := c.parseRetryAfter("", 0)
-	if d0 != c.backoffBase {
-		t.Fatalf("expected backoffBase for attempt 0, got %v", d0)
+	// Test attempt 0 stays within [backoffBase, backoffBase + 25% jitter]
+	d0 := c.retryDelay(http.Header{}, 0)
+	maxD0 := c.backoffBase + c.backoffBase/4
+	if d0 < c.backoffBase || d0 > maxD0 {
+		t.Fatalf("expected attempt 0 delay in [%v, %v], got %v", c.backoffBase, maxD0, d0)
 	}
 }
 
@@ -26,22 +29,70 @@ func TestParseRetryAfter_RetryAfterHeaderCappedAtMax(t *testing.T) {
 	c := NewClient("")
 
 	// Explicit seconds exceeding defaultMaxBackoff
-	dNumeric := c.parseRetryAfter("3600", 0)
+	h := http.Header{"Retry-After": []string{"3600"}}
+	dNumeric := c.retryDelay(h, 0)
 	if dNumeric != defaultMaxBackoff {
 		t.Fatalf("expected Retry-After seconds capped at %v, got %v", defaultMaxBackoff, dNumeric)
 	}
 
 	// Explicit HTTP date exceeding defaultMaxBackoff
 	futureDate := time.Now().Add(2 * time.Hour).UTC().Format(http.TimeFormat)
-	dDate := c.parseRetryAfter(futureDate, 0)
+	h = http.Header{"Retry-After": []string{futureDate}}
+	dDate := c.retryDelay(h, 0)
 	if dDate != defaultMaxBackoff {
 		t.Fatalf("expected Retry-After HTTP date capped at %v, got %v", defaultMaxBackoff, dDate)
 	}
 
 	// Explicit seconds under cap
-	dNormal := c.parseRetryAfter("30", 0)
+	h = http.Header{"Retry-After": []string{"30"}}
+	dNormal := c.retryDelay(h, 0)
 	if dNormal != 30*time.Second {
 		t.Fatalf("expected 30 seconds, got %v", dNormal)
+	}
+
+	// Retry-After <= 0 and past HTTP-date enforce minimum 1s wait floor
+	h = http.Header{"Retry-After": []string{"0"}}
+	if got := c.retryDelay(h, 0); got != time.Second {
+		t.Fatalf("Retry-After: 0 gave %v, want 1s floor", got)
+	}
+	h = http.Header{"Retry-After": []string{"-5"}}
+	if got := c.retryDelay(h, 0); got != time.Second {
+		t.Fatalf("Retry-After: -5 gave %v, want 1s floor", got)
+	}
+	pastDate := time.Now().Add(-5 * time.Second).UTC().Format(http.TimeFormat)
+	h = http.Header{"Retry-After": []string{pastDate}}
+	if got := c.retryDelay(h, 0); got != time.Second {
+		t.Fatalf("past HTTP-date gave %v, want 1s floor", got)
+	}
+
+	// X-RateLimit-Reset fallback when Retry-After is absent
+	futureEpoch := time.Now().Add(12 * time.Second).Unix()
+	h = http.Header{}
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(futureEpoch, 10))
+	if got := c.retryDelay(h, 0); got < 10*time.Second || got > 13*time.Second {
+		t.Fatalf("X-RateLimit-Reset gave %v, want ~12s", got)
+	}
+	pastEpoch := time.Now().Add(-10 * time.Second).Unix()
+	h = http.Header{}
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(pastEpoch, 10))
+	if got := c.retryDelay(h, 0); got != time.Second {
+		t.Fatalf("past X-RateLimit-Reset gave %v, want 1s floor", got)
+	}
+	h = http.Header{}
+	h.Set("X-RateLimit-Reset", "0")
+	if got := c.retryDelay(h, 0); got != time.Second {
+		t.Fatalf("X-RateLimit-Reset: 0 gave %v, want 1s floor", got)
+	}
+}
+
+func TestDefaultHeaderless429BackoffSpansPast60Seconds(t *testing.T) {
+	c := NewClient("")
+	var total time.Duration
+	for attempt := 0; attempt < c.maxRetries; attempt++ {
+		total += c.retryDelay(http.Header{}, attempt)
+	}
+	if total <= time.Minute {
+		t.Fatalf("headerless 429 total backoff = %v, want > 1m", total)
 	}
 }
 
@@ -89,5 +140,94 @@ func TestLimiter_ContextCancellationDuringWaitDoesNotAccumulateDebt(t *testing.T
 	// Verify lastExecuted was not advanced into the future by the canceled wait
 	if time.Until(l.lastExecuted) > 0 {
 		t.Fatalf("lastExecuted should not have been advanced into the future, got %v", l.lastExecuted)
+	}
+}
+
+func limiterInterval(l *limiter) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.interval
+}
+
+func TestDefaultClientPacingAndDynamicAdaptation(t *testing.T) {
+	c := NewClient("")
+	wantDefault := time.Minute / 25
+	if limiterInterval(c.rateLimiter) != wantDefault {
+		t.Fatalf("default interval = %v, want %v", limiterInterval(c.rateLimiter), wantDefault)
+	}
+
+	// Adapts from X-RateLimit-Limit with 85% margin and 80 RPM cap.
+	cases := []struct {
+		header  string
+		wantRPM int
+	}{
+		{"30", 25},
+		{"90", 76},
+		{"200", 80},
+		{"10", 8},
+		{"1", 1},
+	}
+	for _, tc := range cases {
+		h := http.Header{}
+		h.Set("X-RateLimit-Limit", tc.header)
+		c.observeRateLimitHeaders(h, http.StatusOK)
+		want := time.Minute / time.Duration(tc.wantRPM)
+		if got := limiterInterval(c.rateLimiter); got != want {
+			t.Errorf("X-RateLimit-Limit=%s: interval = %v, want %v (%d RPM)", tc.header, got, want, tc.wantRPM)
+		}
+	}
+
+	// Explicit WithRateLimit stays fixed and ignores X-RateLimit-Limit.
+	fixed := NewClient("", WithRateLimit(600))
+	h := http.Header{}
+	h.Set("X-RateLimit-Limit", "30")
+	fixed.observeRateLimitHeaders(h, http.StatusOK)
+	if got := limiterInterval(fixed.rateLimiter); got != time.Minute/600 {
+		t.Fatalf("explicit WithRateLimit interval changed to %v, want %v", got, time.Minute/600)
+	}
+}
+
+func TestObserveRemainingZeroWithoutResetAppliesBoundedCooldown(t *testing.T) {
+	c := NewClient("")
+	before := time.Now()
+	h := http.Header{}
+	h.Set("X-RateLimit-Remaining", "0")
+	c.observeRateLimitHeaders(h, http.StatusOK)
+
+	c.rateLimiter.mu.Lock()
+	blockedUntil := c.rateLimiter.blockedUntil
+	rlUntil := c.rateLimiter.rateLimitedUntil
+	c.rateLimiter.mu.Unlock()
+
+	delay := blockedUntil.Sub(before)
+	if delay < 14*time.Second || delay > 16*time.Second {
+		t.Fatalf("remaining=0 cooldown = %v, want ~15s", delay)
+	}
+	if !rlUntil.IsZero() {
+		t.Fatalf("expected proactive remaining=0 cooldown not to set rateLimitedUntil, got %v", rlUntil)
+	}
+
+	// Elapsed X-RateLimit-Reset with remaining=0 must not apply the 15s fallback cooldown.
+	c2 := NewClient("")
+	h2 := http.Header{}
+	h2.Set("X-RateLimit-Remaining", "0")
+	h2.Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(-2*time.Second).Unix(), 10))
+	c2.observeRateLimitHeaders(h2, http.StatusOK)
+	c2.rateLimiter.mu.Lock()
+	c2Blocked := c2.rateLimiter.blockedUntil
+	c2.rateLimiter.mu.Unlock()
+	if !c2Blocked.IsZero() {
+		t.Fatalf("expected elapsed X-RateLimit-Reset not to set cooldown, got %v", c2Blocked)
+	}
+
+	// Non-429 proactive cooldown with a later deadline must not clear an active 429 rateLimitedUntil.
+	l := newLimiter(600)
+	rlDeadline := time.Now().Add(30 * time.Second)
+	l.blockUntil(rlDeadline, true)
+	l.blockUntil(time.Now().Add(45*time.Second), false)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := l.wait(ctx); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited fail-fast to survive later non-429 blockUntil, got %v", err)
 	}
 }

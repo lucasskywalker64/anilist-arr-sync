@@ -193,7 +193,7 @@ func TestLibraryCountsAfterReconciliation(t *testing.T) {
 	}
 	aniList := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[{"entries":[{"mediaId":1,"status":"CURRENT"},{"mediaId":2,"status":"COMPLETED"},{"mediaId":3,"status":"PAUSED"},{"mediaId":4,"status":"DROPPED"}]}]}}}`))
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[{"entries":[{"status":"CURRENT","media":{"id":1}},{"status":"COMPLETED","media":{"id":2}},{"status":"PAUSED","media":{"id":3}},{"status":"DROPPED","media":{"id":4}}]}]}}}`))
 	}))
 	defer aniList.Close()
 	cfg := config.NewDefault()
