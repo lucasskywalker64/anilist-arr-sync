@@ -94,6 +94,24 @@ type cachedServarrOptions struct {
 	fetchedAt time.Time
 }
 
+type servarrOptionsSlot struct {
+	nextSeq     uint64
+	minWriteSeq uint64
+	cached      *cachedServarrOptions
+}
+
+func (s *Server) servarrOptionsSlotLocked(kind string) *servarrOptionsSlot {
+	if s.servarrOptionsCache == nil {
+		s.servarrOptionsCache = make(map[string]*servarrOptionsSlot)
+	}
+	slot := s.servarrOptionsCache[kind]
+	if slot == nil {
+		slot = &servarrOptionsSlot{}
+		s.servarrOptionsCache[kind] = slot
+	}
+	return slot
+}
+
 func (s *Server) currentServarrOptionsTime() time.Time {
 	if s.servarrOptionsNow != nil {
 		return s.servarrOptionsNow()
@@ -104,14 +122,17 @@ func (s *Server) currentServarrOptionsTime() time.Time {
 func (s *Server) invalidateServarrOptionsCache(prev, next config.Config) {
 	s.servarrOptionsMu.Lock()
 	defer s.servarrOptionsMu.Unlock()
-	if s.servarrOptionsCache == nil {
-		return
+	invalidate := func(kind string) {
+		slot := s.servarrOptionsSlotLocked(kind)
+		slot.nextSeq++
+		slot.minWriteSeq = slot.nextSeq
+		slot.cached = nil
 	}
 	if prev.SonarrURL != next.SonarrURL || prev.SonarrAPIKey != next.SonarrAPIKey {
-		delete(s.servarrOptionsCache, "sonarr")
+		invalidate("sonarr")
 	}
 	if prev.RadarrURL != next.RadarrURL || prev.RadarrAPIKey != next.RadarrAPIKey {
-		delete(s.servarrOptionsCache, "radarr")
+		invalidate("radarr")
 	}
 }
 
@@ -169,41 +190,50 @@ func (s *Server) handleGetServarrOptions(w http.ResponseWriter, r *http.Request)
 
 	refresh := r.URL.Query().Get("refresh") == "true"
 	now := s.currentServarrOptionsTime()
-	if !refresh {
-		s.servarrOptionsMu.Lock()
-		entry, found := s.servarrOptionsCache[kind]
+	s.servarrOptionsMu.Lock()
+	slot := s.servarrOptionsSlotLocked(kind)
+	if !refresh && slot.cached != nil &&
+		slot.cached.baseURL == baseURL && slot.cached.apiKey == key &&
+		now.Sub(slot.cached.fetchedAt) < servarrOptionsCacheTTL {
+		cachedOptions := slot.cached.options
 		s.servarrOptionsMu.Unlock()
-		if found && entry.baseURL == baseURL && entry.apiKey == key && now.Sub(entry.fetchedAt) < servarrOptionsCacheTTL {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(entry.options)
-			return
-		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cachedOptions)
+		return
 	}
+	slot.nextSeq++
+	reqSeq := slot.nextSeq
+	s.servarrOptionsMu.Unlock()
 
 	options, err := s.fetchServarrOptions(r.Context(), app, baseURL, key)
 	if err != nil {
 		if refresh {
 			s.servarrOptionsMu.Lock()
-			delete(s.servarrOptionsCache, kind)
+			slot := s.servarrOptionsSlotLocked(kind)
+			if reqSeq >= slot.minWriteSeq {
+				slot.minWriteSeq = reqSeq
+				slot.cached = nil
+			}
 			s.servarrOptionsMu.Unlock()
 		}
 		s.writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// Only populate cache if saved credentials did not change while fetching.
+	// Only populate cache if saved credentials did not change and no newer fetch or invalidation won.
 	_, currentURL, currentKey, currentOK := servarrConfigForKind(s.Config(), kind)
 	if currentOK {
 		if currentNorm, valid := normalizeValidatedServarrURL(currentURL); valid && currentNorm == baseURL && strings.TrimSpace(currentKey) == key {
 			s.servarrOptionsMu.Lock()
-			if s.servarrOptionsCache == nil {
-				s.servarrOptionsCache = make(map[string]cachedServarrOptions)
-			}
-			s.servarrOptionsCache[kind] = cachedServarrOptions{
-				baseURL:   baseURL,
-				apiKey:    key,
-				options:   options,
-				fetchedAt: s.currentServarrOptionsTime(),
+			slot := s.servarrOptionsSlotLocked(kind)
+			if reqSeq >= slot.minWriteSeq {
+				slot.minWriteSeq = reqSeq
+				slot.cached = &cachedServarrOptions{
+					baseURL:   baseURL,
+					apiKey:    key,
+					options:   options,
+					fetchedAt: s.currentServarrOptionsTime(),
+				}
 			}
 			s.servarrOptionsMu.Unlock()
 		}

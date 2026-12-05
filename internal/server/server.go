@@ -81,7 +81,7 @@ type Server struct {
 	lastSyncReport *orchestrator.SyncReport
 
 	servarrOptionsMu    sync.Mutex
-	servarrOptionsCache map[string]cachedServarrOptions
+	servarrOptionsCache map[string]*servarrOptionsSlot
 	servarrOptionsNow   func() time.Time
 }
 

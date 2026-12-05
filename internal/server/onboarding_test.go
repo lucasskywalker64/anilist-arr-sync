@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -194,6 +195,67 @@ func TestServarrOptionsCache(t *testing.T) {
 	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
 	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"UpdatedConn"`) || calls != prevCalls+3 {
 		t.Fatalf("post-config-update fetch should bypass invalidated cache: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+}
+
+func TestServarrOptionsCache_OutOfOrderFetchDoesNotOverwriteRefresh(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.APIKey = "admin-key"
+	cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr", "saved-sonarr-key"
+	srv := NewServer(cfg, "", nil, nil, nil)
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstQualitySeen bool
+	var mu sync.Mutex
+
+	srv.SetOutboundHTTPClient(&http.Client{Transport: syncTransportFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Path {
+		case "/api/v3/system/status":
+			body = `{"appName":"Sonarr"}`
+		case "/api/v3/qualityprofile":
+			mu.Lock()
+			isFirst := !firstQualitySeen
+			if isFirst {
+				firstQualitySeen = true
+			}
+			mu.Unlock()
+			if isFirst {
+				close(firstStarted)
+				<-releaseFirst
+				body = `[{"id":7,"name":"Stale"}]`
+			} else {
+				body = `[{"id":7,"name":"Refreshed"}]`
+			}
+		case "/api/v3/rootfolder":
+			body = `[{"id":2,"path":"/tv"}]`
+		default:
+			t.Fatalf("unexpected path %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})})
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	}()
+
+	<-firstStarted
+	refreshRes := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options?refresh=true", "", cfg.APIKey)
+	if refreshRes.Code != http.StatusOK || !strings.Contains(refreshRes.Body.String(), `"name":"Refreshed"`) {
+		t.Fatalf("refresh request failed: code=%d body=%s", refreshRes.Code, refreshRes.Body.String())
+	}
+
+	close(releaseFirst)
+	firstRes := <-firstDone
+	if firstRes.Code != http.StatusOK {
+		t.Fatalf("first request failed: code=%d body=%s", firstRes.Code, firstRes.Body.String())
+	}
+
+	cachedRes := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if cachedRes.Code != http.StatusOK || !strings.Contains(cachedRes.Body.String(), `"name":"Refreshed"`) {
+		t.Fatalf("stale out-of-order fetch overwrote refreshed cache: code=%d body=%s", cachedRes.Code, cachedRes.Body.String())
 	}
 }
 
