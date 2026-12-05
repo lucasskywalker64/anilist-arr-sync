@@ -2,9 +2,13 @@ package logging
 
 import (
 	"context"
+	"errors"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var embeddedURLPattern = regexp.MustCompile(`https?://[^\s"']+`)
 
 type redactContextKey struct{}
 
@@ -85,6 +89,33 @@ func RedactWebhookURL(raw string) string {
 // RedactPath redacts sensitive segments in URL paths (such as Discord/Slack webhook tokens).
 func RedactPath(path string) string {
 	return redactPath(path)
+}
+
+// RedactError returns a log-safe error string with *url.Error URLs and embedded HTTP(S) URLs
+// sanitized (stripping userinfo, webhook paths/tokens, and sensitive query params).
+func RedactError(err error, redactFullPath bool) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		safeURL := RedactURLString(urlErr.URL)
+		if redactFullPath {
+			safeURL = RedactWebhookURL(urlErr.URL)
+		}
+		inner := redactEmbeddedURLs(urlErr.Err.Error(), redactFullPath)
+		return urlErr.Op + ` "` + safeURL + `": ` + inner
+	}
+	return redactEmbeddedURLs(err.Error(), redactFullPath)
+}
+
+func redactEmbeddedURLs(s string, redactFullPath bool) string {
+	return embeddedURLPattern.ReplaceAllStringFunc(s, func(match string) string {
+		if redactFullPath {
+			return RedactWebhookURL(match)
+		}
+		return RedactURLString(match)
+	})
 }
 
 func redactPath(path string) string {

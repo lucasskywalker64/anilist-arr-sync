@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -17,7 +18,26 @@ const ActiveLogFilename = "anilist-arr-sync.log"
 
 const bytesPerMiB int64 = 1 << 20
 
-var rotatedLogPattern = regexp.MustCompile(`^anilist-arr-sync-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z(?:\.\d+)?\.log$`)
+var rotatedLogPattern = regexp.MustCompile(`^anilist-arr-sync-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)(?:\.(\d+))?\.log$`)
+
+func parseRotatedArchiveKey(name string) (time.Time, int, bool) {
+	m := rotatedLogPattern.FindStringSubmatch(name)
+	if len(m) != 3 {
+		return time.Time{}, 0, false
+	}
+	ts, err := time.Parse("2006-01-02T15-04-05Z", m[1])
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	seq := 0
+	if m[2] != "" {
+		seq, err = strconv.Atoi(m[2])
+		if err != nil {
+			return time.Time{}, 0, false
+		}
+	}
+	return ts, seq, true
+}
 
 // IsManagedLogFilename reports whether name is the active log or a managed rotated archive.
 func IsManagedLogFilename(name string) bool {
@@ -147,16 +167,20 @@ func (rf *RotatingFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (rf *RotatingFile) truncateActiveLocked() error {
+	if err := rf.file.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := rf.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	rf.currentSize = 0
+	return nil
+}
+
 func (rf *RotatingFile) rotateLocked() error {
 	if rf.maxArchives == 0 {
-		if err := rf.file.Truncate(0); err != nil {
-			return err
-		}
-		if _, err := rf.file.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		rf.currentSize = 0
-		return nil
+		return rf.truncateActiveLocked()
 	}
 
 	archivePath := rf.nextArchivePathLocked()
@@ -178,13 +202,9 @@ func (rf *RotatingFile) rotateLocked() error {
 		if err := rf.openActiveLocked(); err != nil {
 			return err
 		}
-		if err := rf.file.Truncate(0); err != nil {
+		if err := rf.truncateActiveLocked(); err != nil {
 			return err
 		}
-		if _, err := rf.file.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		rf.currentSize = 0
 		_ = pruneArchives(rf.dir, rf.maxArchives)
 		return nil
 	}
@@ -278,6 +298,16 @@ func ListLogFiles(dir string) ([]FileInfo, error) {
 	}
 
 	sort.Slice(archives, func(i, j int) bool {
+		tsI, seqI, okI := parseRotatedArchiveKey(archives[i].Filename)
+		tsJ, seqJ, okJ := parseRotatedArchiveKey(archives[j].Filename)
+		if okI && okJ {
+			if !tsI.Equal(tsJ) {
+				return tsI.After(tsJ)
+			}
+			if seqI != seqJ {
+				return seqI > seqJ
+			}
+		}
 		if !archives[i].LastModified.Equal(archives[j].LastModified) {
 			return archives[i].LastModified.After(archives[j].LastModified)
 		}

@@ -239,7 +239,7 @@
       {#if subTab === 'events'}
         <PageToolbarButton
           label="Clear"
-          disabled={actionLoading || eventsTotal === 0}
+          disabled={actionLoading || (eventsLevelFilter === 'all' && eventsTotal === 0)}
           on:click={() => (clearEventsModalOpen = true)}
         >
           <Trash2 size={18} />

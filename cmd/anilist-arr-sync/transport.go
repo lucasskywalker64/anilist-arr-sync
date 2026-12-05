@@ -20,10 +20,11 @@ func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	start := time.Now()
 	resp, err := l.base.RoundTrip(req)
 
-	logger := logging.Component("http")
+	logger := logging.Component("runtime")
 	if logger.Enabled(req.Context(), slog.LevelDebug) {
+		redactFull := logging.ShouldRedactOutboundPath(req.Context())
 		redactedURL := logging.RedactURL(req.URL)
-		if logging.ShouldRedactOutboundPath(req.Context()) && req.URL != nil {
+		if redactFull && req.URL != nil {
 			redactedURL = logging.RedactWebhookURL(req.URL.String())
 		}
 		if err != nil {
@@ -31,7 +32,7 @@ func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 				"method", req.Method,
 				"url", redactedURL,
 				"durationMs", time.Since(start).Milliseconds(),
-				"err", err,
+				"err", logging.RedactError(err, redactFull),
 			)
 		} else {
 			logger.Debug("outbound http request",

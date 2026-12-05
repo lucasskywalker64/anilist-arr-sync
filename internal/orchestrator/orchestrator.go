@@ -378,6 +378,7 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 
 		// Step 2: Skip titles present in ignored_titles table before resolution
 		if ignoredSet[entry.Media.ID] {
+			logging.Component("orchestrator").Debug("skipping ignored title", "anilistId", entry.Media.ID, "mediaType", mediaType)
 			if err := o.upsertSyncedMedia(ctx, entry, mediaType, "NONE", nil, nil, "", "IGNORED", "", false); err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("upsert synced media %d: %v", entry.Media.ID, err))
 			}
@@ -429,6 +430,13 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		}
 
 		// Dispatch to Servarr service and record to synced_media
+		logging.Component("orchestrator").Debug("dispatching resolved title",
+			"anilistId", entry.Media.ID,
+			"status", string(status),
+			"targetService", res.TargetService,
+			"targetId", res.TargetID,
+			"dryRun", o.cfg.DryRunMode,
+		)
 		switch res.TargetService {
 		case "RADARR":
 			outcome := o.dispatchRadarr(ctx, entry, res, report)

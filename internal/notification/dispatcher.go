@@ -96,7 +96,7 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 						"connectionName", c.Name,
 						"connectionId", c.ID,
 						"provider", c.Provider,
-						"err", sendErr,
+						"err", logging.RedactError(sendErr, true),
 					)
 				} else {
 					logging.Component("notification").Info("notification sent",

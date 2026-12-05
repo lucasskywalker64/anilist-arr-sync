@@ -78,6 +78,7 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	}
 	c, err := e.discover(ctx, cfg.UpdateBranch)
 	if err != nil {
+		logging.Component("updater").Warn("update discovery failed", "channel", cfg.UpdateBranch, "err", err)
 		s.Reason = err.Error()
 		return s, nil, err
 	}
@@ -110,11 +111,16 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 }
 
 // Apply authenticates everything before staging executable bytes or snapshotting.
-func (e *Engine) Apply(ctx context.Context) error {
+func (e *Engine) Apply(ctx context.Context) (applyErr error) {
 	if !e.mu.TryLock() {
 		return errors.New("update operation already in progress")
 	}
 	defer e.mu.Unlock()
+	defer func() {
+		if applyErr != nil {
+			logging.Component("updater").Error("update apply failed", "err", applyErr)
+		}
+	}()
 	s, c, err := e.status(ctx)
 	if err != nil {
 		return err
@@ -195,7 +201,6 @@ func (e *Engine) Apply(ctx context.Context) error {
 	}
 	if err := e.Launch(ctx, path); err != nil {
 		workerOwnsState = errors.Is(err, ErrWorkerActive)
-		logging.Component("updater").Error("failed to launch update worker", "toVersion", c.Version, "err", err)
 		return err
 	}
 	workerOwnsState = true

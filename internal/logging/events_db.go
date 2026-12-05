@@ -199,16 +199,11 @@ func (s *EventStore) Query(ctx context.Context, q EventQuery) (EventPage, error)
 
 	var levelFilter string
 	if raw := strings.TrimSpace(q.Level); raw != "" {
-		switch strings.ToLower(raw) {
-		case "info":
-			levelFilter = "Info"
-		case "warn":
-			levelFilter = "Warn"
-		case "error":
-			levelFilter = "Error"
-		default:
+		canonical, ok := ParseOperationalLevel(raw)
+		if !ok {
 			return EventPage{}, fmt.Errorf("invalid level filter %q (expected info, warn, or error)", raw)
 		}
+		levelFilter = canonical
 	}
 
 	s.mu.Lock()

@@ -55,9 +55,7 @@ func (s *Server) handleListLogEvents(w http.ResponseWriter, r *http.Request) {
 		q.PageSize = ps
 	}
 	if q.Level != "" {
-		switch strings.ToLower(q.Level) {
-		case "info", "warn", "error":
-		default:
+		if _, ok := logging.ParseOperationalLevel(q.Level); !ok {
 			s.writeJSONError(w, http.StatusBadRequest, "level must be info, warn, or error")
 			return
 		}

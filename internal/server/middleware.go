@@ -111,6 +111,13 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// 3. Local LAN address bypass
 		clientIP := s.getClientIP(r)
+		if logger.Enabled(r.Context(), logging.LevelTrace) {
+			logger.Log(r.Context(), logging.LevelTrace, "resolved client ip via trusted networks",
+				"path", path,
+				"clientIp", clientIPString(clientIP),
+				"hasForwardedFor", r.Header.Get("X-Forwarded-For") != "",
+			)
+		}
 		if s.getAuthRequired() == "DisabledForLocalAddresses" {
 			local := clientIP != nil && IsLocalIP(clientIP)
 			logger.Log(r.Context(), logging.LevelTrace, "evaluated local address auth bypass",

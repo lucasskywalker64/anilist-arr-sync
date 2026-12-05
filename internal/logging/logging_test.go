@@ -118,10 +118,9 @@ func TestRotatingFileAndAllowlist(t *testing.T) {
 	if files[0].Filename != logging.ActiveLogFilename {
 		t.Fatalf("expected active log file first, got %q", files[0].Filename)
 	}
-	for _, f := range files[1:] {
-		if !strings.HasPrefix(f.Filename, "anilist-arr-sync-2026-12-05T17-00-00Z") {
-			t.Fatalf("unexpected rotated filename %q", f.Filename)
-		}
+	// Same-second rotations create .log, .1.log, .2.log; pruning to 2 must keep the two newest (.2.log, .1.log) in newest-first order.
+	if files[1].Filename != "anilist-arr-sync-2026-12-05T17-00-00Z.2.log" || files[2].Filename != "anilist-arr-sync-2026-12-05T17-00-00Z.1.log" {
+		t.Fatalf("expected newest same-second archives retained newest-first, got %+v", files)
 	}
 
 	// Lowering LogRotate live immediately prunes excess archives.
@@ -250,6 +249,16 @@ func TestRedactURL(t *testing.T) {
 		if got := logging.RedactURL(u); got != tc.want {
 			t.Fatalf("RedactURL(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+
+	urlErr := &url.Error{
+		Op:  "Post",
+		URL: "https://discord.com/api/webhooks/123456/secret-webhook-token",
+		Err: errors.New("proxyconnect tcp: dial tcp https://user:secretpass@proxy.example:8080 failed"),
+	}
+	sanitized := logging.RedactError(urlErr, true)
+	if strings.Contains(sanitized, "secret-webhook-token") || strings.Contains(sanitized, "secretpass") {
+		t.Fatalf("RedactError leaked secrets: %q", sanitized)
 	}
 }
 

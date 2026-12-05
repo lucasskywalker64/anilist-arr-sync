@@ -41,17 +41,20 @@ func CanonicalLevel(raw string) (string, bool) {
 
 // LevelName returns the uppercase text tag for a slog.Level.
 func LevelName(level slog.Level) string {
-	switch {
-	case level <= LevelTrace:
-		return "TRACE"
-	case level < slog.LevelInfo:
-		return "DEBUG"
-	case level < slog.LevelWarn:
-		return "INFO"
-	case level < slog.LevelError:
-		return "WARN"
+	return strings.ToUpper(LevelTitle(level))
+}
+
+// ParseOperationalLevel validates and canonicalizes an events-table level filter (Info, Warn, Error).
+func ParseOperationalLevel(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "info":
+		return "Info", true
+	case "warn":
+		return "Warn", true
+	case "error":
+		return "Error", true
 	default:
-		return "ERROR"
+		return "", false
 	}
 }
 

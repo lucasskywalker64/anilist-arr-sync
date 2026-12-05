@@ -193,7 +193,7 @@ func postJSON(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("http request failed: %w", err)
+		return fmt.Errorf("http request failed: %s", logging.RedactError(err, true))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
