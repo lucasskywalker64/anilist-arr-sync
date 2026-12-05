@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2919,11 +2920,11 @@ func TestSync_WatchedEpisodeUnmonitoringAndPruning(t *testing.T) {
 
 func TestSync_SingleAniListFetchWhenSyncedMediaEmpty(t *testing.T) {
 	db := setupTestDB(t)
+	var mu sync.Mutex
 	var requestCount int
 	var capturedStatusIn []anilist.MediaListStatus
 
 	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
 		var req struct {
 			Variables struct {
 				StatusIn []anilist.MediaListStatus `json:"statusIn"`
@@ -2932,7 +2933,10 @@ func TestSync_SingleAniListFetchWhenSyncedMediaEmpty(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
+		mu.Lock()
+		requestCount++
 		capturedStatusIn = req.Variables.StatusIn
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
 	}))
@@ -2951,11 +2955,15 @@ func TestSync_SingleAniListFetchWhenSyncedMediaEmpty(t *testing.T) {
 	if report.Status != orchestrator.SyncStatusSuccess {
 		t.Fatalf("unexpected status %s: %v", report.Status, report.Errors)
 	}
-	if requestCount != 1 {
-		t.Fatalf("expected exactly 1 AniList request when synced_media is empty, got %d", requestCount)
+	mu.Lock()
+	gotCount := requestCount
+	gotStatuses := capturedStatusIn
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("expected exactly 1 AniList request when synced_media is empty, got %d", gotCount)
 	}
-	if !slices.Equal(capturedStatusIn, []anilist.MediaListStatus{anilist.StatusCurrent}) {
-		t.Fatalf("expected filtered statusIn=[CURRENT], got %v", capturedStatusIn)
+	if !slices.Equal(gotStatuses, []anilist.MediaListStatus{anilist.StatusCurrent}) {
+		t.Fatalf("expected filtered statusIn=[CURRENT], got %v", gotStatuses)
 	}
 }
 
@@ -2975,11 +2983,11 @@ func TestSync_SingleUnfilteredFetchReconcilesAndFiltersInMemory(t *testing.T) {
 		t.Fatalf("seed synced_media: %v", err)
 	}
 
+	var mu sync.Mutex
 	var requestCount int
 	var capturedStatusIn []anilist.MediaListStatus
 
 	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
 		var req struct {
 			Variables struct {
 				StatusIn []anilist.MediaListStatus `json:"statusIn"`
@@ -2988,7 +2996,10 @@ func TestSync_SingleUnfilteredFetchReconcilesAndFiltersInMemory(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
+		mu.Lock()
+		requestCount++
 		capturedStatusIn = req.Variables.StatusIn
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{
@@ -3038,11 +3049,15 @@ func TestSync_SingleUnfilteredFetchReconcilesAndFiltersInMemory(t *testing.T) {
 	if report.Status != orchestrator.SyncStatusSuccess {
 		t.Fatalf("unexpected status %s: %v", report.Status, report.Errors)
 	}
-	if requestCount != 1 {
-		t.Fatalf("expected single consolidated AniList request, got %d", requestCount)
+	mu.Lock()
+	gotCount := requestCount
+	gotStatuses := capturedStatusIn
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("expected single consolidated AniList request, got %d", gotCount)
 	}
-	if len(capturedStatusIn) != 0 {
-		t.Fatalf("expected unfiltered AniList fetch (no statusIn), got %v", capturedStatusIn)
+	if len(gotStatuses) != 0 {
+		t.Fatalf("expected unfiltered AniList fetch (no statusIn), got %v", gotStatuses)
 	}
 	if report.ItemsScanned != 1 {
 		t.Fatalf("expected ItemsScanned = 1 (only released CURRENT item 105), got %d", report.ItemsScanned)

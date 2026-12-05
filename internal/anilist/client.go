@@ -310,44 +310,46 @@ func (l *limiter) wait(ctx context.Context) error {
 		l.sem <- struct{}{}
 	}()
 
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := l.checkRateLimitDeadline(ctx); err != nil {
-		return err
-	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := l.checkRateLimitDeadline(ctx); err != nil {
+			return err
+		}
 
-	now := time.Now()
-	l.mu.Lock()
-	interval := l.interval
-	lastExecuted := l.lastExecuted
-	blockedUntil := l.blockedUntil
-	rateLimitedUntil := l.rateLimitedUntil
-	l.mu.Unlock()
+		l.mu.Lock()
+		now := time.Now()
+		var waitDuration time.Duration
+		if l.interval > 0 && !l.lastExecuted.IsZero() {
+			if next := l.lastExecuted.Add(l.interval); next.After(now) {
+				waitDuration = next.Sub(now)
+			}
+		}
+		if l.blockedUntil.After(now) {
+			if blockWait := l.blockedUntil.Sub(now); blockWait > waitDuration {
+				waitDuration = blockWait
+			}
+		}
+		if waitDuration <= 0 {
+			l.lastExecuted = now
+			l.mu.Unlock()
+			return nil
+		}
+		l.mu.Unlock()
 
-	var waitDuration time.Duration
-	if interval > 0 && !lastExecuted.IsZero() {
-		if next := lastExecuted.Add(interval); next.After(now) {
-			waitDuration = next.Sub(now)
+		if err := sleepWithContext(ctx, waitDuration); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				l.mu.Lock()
+				rlUntil := l.rateLimitedUntil
+				l.mu.Unlock()
+				if rlUntil.After(now) {
+					return &RateLimitError{RetryAfter: max(time.Until(rlUntil), time.Second), Err: err}
+				}
+			}
+			return err
 		}
 	}
-	if blockedUntil.After(now) {
-		if blockWait := blockedUntil.Sub(now); blockWait > waitDuration {
-			waitDuration = blockWait
-		}
-	}
-
-	if err := sleepWithContext(ctx, waitDuration); err != nil {
-		if rateLimitedUntil.After(now) && errors.Is(err, context.DeadlineExceeded) {
-			return &RateLimitError{RetryAfter: max(time.Until(rateLimitedUntil), time.Second), Err: err}
-		}
-		return err
-	}
-
-	l.mu.Lock()
-	l.lastExecuted = time.Now()
-	l.mu.Unlock()
-	return nil
 }
 
 // Client is a GraphQL client for interacting with the public AniList API.

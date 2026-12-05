@@ -231,3 +231,52 @@ func TestObserveRemainingZeroWithoutResetAppliesBoundedCooldown(t *testing.T) {
 		t.Fatalf("expected ErrRateLimited fail-fast to survive later non-429 blockUntil, got %v", err)
 	}
 }
+
+func TestLimiter_WaitRechecksCooldownAddedDuringSleep(t *testing.T) {
+	t.Run("fails_fast_when_429_cooldown_added_mid_sleep", func(t *testing.T) {
+		// 600 RPM = 100ms interval.
+		l := newLimiter(600)
+		if err := l.wait(context.Background()); err != nil {
+			t.Fatalf("first wait failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- l.wait(ctx)
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		l.blockUntil(time.Now().Add(30*time.Second), true)
+
+		if err := <-done; !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("expected ErrRateLimited after 429 cooldown added mid-sleep, got %v", err)
+		}
+	})
+
+	t.Run("extends_wait_when_cooldown_added_mid_sleep", func(t *testing.T) {
+		// 1200 RPM = 50ms interval.
+		l := newLimiter(1200)
+		if err := l.wait(context.Background()); err != nil {
+			t.Fatalf("first wait failed: %v", err)
+		}
+
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			done <- l.wait(context.Background())
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		l.blockUntil(start.Add(180*time.Millisecond), false)
+
+		if err := <-done; err != nil {
+			t.Fatalf("wait failed: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed < 160*time.Millisecond {
+			t.Fatalf("expected waiter to observe cooldown added mid-sleep (>=160ms), woke after %v", elapsed)
+		}
+	})
+}
