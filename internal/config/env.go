@@ -17,6 +17,7 @@ func (c *Config) ApplyEnv(environ []string) error {
 		val     string
 	}
 	var perCountry []envEntry
+	var canonicalDryRun []envEntry
 
 	for _, entry := range environ {
 		key, value, found := strings.Cut(entry, "=")
@@ -36,8 +37,18 @@ func (c *Config) ApplyEnv(environ []string) error {
 			perCountry = append(perCountry, envEntry{origKey: key, subKey: subKey, val: val})
 			continue
 		}
+		if subKey == "SYNC__DRYRUNMODE" {
+			canonicalDryRun = append(canonicalDryRun, envEntry{origKey: key, subKey: subKey, val: val})
+			continue
+		}
 
 		if err := c.applyField(key, subKey, val); err != nil {
+			return err
+		}
+	}
+
+	for _, e := range canonicalDryRun {
+		if err := c.applyField(e.origKey, e.subKey, e.val); err != nil {
 			return err
 		}
 	}
@@ -297,12 +308,12 @@ func (c *Config) applyField(origKey, subKey, val string) error {
 			return err
 		}
 		c.DeleteGraceMinutes = v
-	case "SYNC__FIRSTRUNDRYRUN":
+	case "SYNC__DRYRUNMODE", "SYNC__FIRSTRUNDRYRUN":
 		v, err := parseBool()
 		if err != nil {
 			return err
 		}
-		c.FirstRunDryRun = v
+		c.DryRunMode = v
 	default:
 		if target, country, ok := c.perCountryOverrideTarget(subKey); ok {
 			v, err := parseInt()

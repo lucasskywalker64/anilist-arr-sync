@@ -78,7 +78,7 @@ func TestParseXML_ServarrSample(t *testing.T) {
   <UnmonitorWatched>True</UnmonitorWatched>
   <DeleteWatched>True</DeleteWatched>
   <DeleteGraceMinutes>30</DeleteGraceMinutes>
-  <FirstRunDryRun>False</FirstRunDryRun>
+  <DryRunMode>True</DryRunMode>
 </Config>`)
 
 	cfg, err := config.ParseXML(servarrXML)
@@ -101,7 +101,7 @@ func TestParseXML_ServarrSample(t *testing.T) {
 	check("UnmonitorWatched", cfg.UnmonitorWatched, true)
 	check("DeleteWatched", cfg.DeleteWatched, true)
 	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 30)
-	check("FirstRunDryRun", cfg.FirstRunDryRun, false)
+	check("DryRunMode", cfg.DryRunMode, true)
 
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("parsed config failed validation: %v", err)
@@ -205,12 +205,15 @@ func TestToXML_FullRoundTrip_AllFields(t *testing.T) {
 		UnmonitorWatched:              true,
 		DeleteWatched:                 true,
 		DeleteGraceMinutes:            45,
-		FirstRunDryRun:                true,
+		DryRunMode:                    true,
 	}
 
 	data, err := orig.ToXML()
 	if err != nil {
 		t.Fatalf("ToXML failed: %v", err)
+	}
+	if !strings.Contains(string(data), "<DryRunMode>True</DryRunMode>") || strings.Contains(string(data), "FirstRunDryRun") {
+		t.Fatalf("expected canonical <DryRunMode> without legacy <FirstRunDryRun>, got:\n%s", string(data))
 	}
 
 	loaded, err := config.ParseXML(data)
@@ -220,6 +223,24 @@ func TestToXML_FullRoundTrip_AllFields(t *testing.T) {
 
 	if !reflect.DeepEqual(loaded, orig) {
 		t.Errorf("parsed config does not equal original config.\nLoaded: %+v\nOriginal: %+v", loaded, orig)
+	}
+}
+
+func TestParseXML_DryRunModeLegacyAlias(t *testing.T) {
+	legacyOnly, err := config.ParseXML([]byte(`<Config><FirstRunDryRun>True</FirstRunDryRun></Config>`))
+	if err != nil {
+		t.Fatalf("ParseXML legacy alias failed: %v", err)
+	}
+	if !legacyOnly.DryRunMode {
+		t.Fatal("expected legacy <FirstRunDryRun>True</FirstRunDryRun> to populate DryRunMode=true")
+	}
+
+	canonicalWins, err := config.ParseXML([]byte(`<Config><FirstRunDryRun>True</FirstRunDryRun><DryRunMode>False</DryRunMode></Config>`))
+	if err != nil {
+		t.Fatalf("ParseXML canonical precedence failed: %v", err)
+	}
+	if canonicalWins.DryRunMode {
+		t.Fatal("expected <DryRunMode>False</DryRunMode> to take precedence over <FirstRunDryRun>True</FirstRunDryRun>")
 	}
 }
 

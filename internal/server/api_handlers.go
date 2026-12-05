@@ -343,7 +343,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"unmonitorWatched":              sanitized.UnmonitorWatched,
 		"deleteWatched":                 sanitized.DeleteWatched,
 		"deleteGraceMinutes":            sanitized.DeleteGraceMinutes,
-		"firstRunDryRun":                sanitized.FirstRunDryRun,
+		"dryRunMode":                    sanitized.DryRunMode,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -375,6 +375,8 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	next := *s.cfg.Clone()
 	effectiveMechanism := config.EffectiveUpdateMechanism(next.UpdateMechanism)
 	completingSetup := false
+	hasDryRunMode := false
+	var legacyDryRunMode *bool
 
 	// Apply known fields to copy
 	for key, v := range updates {
@@ -554,9 +556,15 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			next.DeleteGraceMinutes = int(num)
+		case "dryrunmode":
+			if b, ok := v.(bool); ok {
+				next.DryRunMode = b
+				hasDryRunMode = true
+			}
 		case "firstrundryrun":
 			if b, ok := v.(bool); ok {
-				next.FirstRunDryRun = b
+				val := b
+				legacyDryRunMode = &val
 			}
 		case "wizardcompleted":
 			if b, ok := v.(bool); ok && b {
@@ -644,6 +652,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !hasDryRunMode && legacyDryRunMode != nil {
+		next.DryRunMode = *legacyDryRunMode
+	}
+
 	if effectiveMechanism != config.UpdateMechanismBuiltIn {
 		next.UpdateAutomatically = false
 	}
@@ -657,6 +669,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 	if err := next.Validate(); err != nil {
 		s.writeJSONError(w, http.StatusBadRequest, "invalid configuration: "+err.Error())
+		return
+	}
+	if err := next.ValidateCompletedCleanupConflict(); err != nil {
+		s.writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -762,7 +778,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	prevCfg := *s.cfg
 	*s.cfg = next
+	s.invalidateServarrOptionsCache(prevCfg, next)
 	s.trustedNets = newTrustedNets
 	if activateBackupSettings != nil {
 		activateBackupSettings()

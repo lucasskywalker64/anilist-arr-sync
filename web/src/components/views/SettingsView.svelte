@@ -24,7 +24,7 @@
   import FolderBrowserModal from "../common/FolderBrowserModal.svelte";
   import Alert from "../common/Alert.svelte";
   import Label from "../common/Label.svelte";
-  import AniListStatusPicker from "./AniListStatusPicker.svelte";
+  import AniListStatusPicker, { hasListStatus } from "./AniListStatusPicker.svelte";
   import CountryProfileOverrides from "./CountryProfileOverrides.svelte";
   import { api } from "../../lib/api";
   import type { AppConfig, NotificationItem, ServarrConnectionOptions } from "../../lib/types";
@@ -40,8 +40,22 @@
   ] as const;
   type ServarrService = (typeof servarrServices)[number];
 
-  let servarrOptions: Partial<Record<ServarrService["kind"], ServarrConnectionOptions>> = {};
-  let testingServarr: ServarrService["kind"] | null = null;
+  interface ServarrLoadState {
+    options?: ServarrConnectionOptions;
+    loading: boolean;
+    error?: string;
+    requestId: number;
+  }
+
+  function createServarrLoadState(requestId = 0): ServarrLoadState {
+    return { loading: false, requestId };
+  }
+
+  let servarrState: Record<ServarrService["kind"], ServarrLoadState> = {
+    sonarr: createServarrLoadState(),
+    radarr: createServarrLoadState(),
+  };
+  let wasServarrTab = false;
   let overridesResetToken = 0;
 
   let savedConfig: AppConfig | null = null;
@@ -236,6 +250,10 @@
   async function loadConfig() {
     loading = true;
     errorMsg = "";
+    servarrState = {
+      sonarr: createServarrLoadState(servarrState.sonarr.requestId + 1),
+      radarr: createServarrLoadState(servarrState.radarr.requestId + 1),
+    };
     try {
       const loaded = await api.getConfig();
       savedConfig = {
@@ -251,22 +269,103 @@
     }
   }
 
-  async function loadServarrOptions(service: ServarrService) {
+  function patchServarrState(kind: ServarrService["kind"], patch: Partial<ServarrLoadState>) {
+    servarrState = {
+      ...servarrState,
+      [kind]: { ...servarrState[kind], ...patch },
+    };
+  }
+
+  function clearServarrOptions(kind: ServarrService["kind"]) {
+    patchServarrState(kind, {
+      requestId: servarrState[kind].requestId + 1,
+      loading: false,
+      options: undefined,
+      error: undefined,
+    });
+  }
+
+  function usesSavedServarrCredentials(service: ServarrService): boolean {
+    if (!savedConfig) return false;
     const url = formConfig[service.url]?.trim() ?? "";
     const key = formConfig[service.key]?.trim() ?? "";
-    testingServarr = service.kind;
-    errorMsg = "";
+    const savedUrl = savedConfig[service.url]?.trim() ?? "";
+    const savedKey = savedConfig[service.key]?.trim() ?? "";
+    return Boolean(url && key && url === savedUrl && key === savedKey);
+  }
+
+  async function loadServarrOptions(service: ServarrService, refresh = false) {
+    const url = formConfig[service.url]?.trim() ?? "";
+    const key = formConfig[service.key]?.trim() ?? "";
+    if (!url) return;
+
+    const useSavedEndpoint = usesSavedServarrCredentials(service);
+    const requestId = servarrState[service.kind].requestId + 1;
+    patchServarrState(service.kind, { requestId, loading: true, error: undefined });
+
+    const isCurrent = () =>
+      requestId === servarrState[service.kind].requestId &&
+      (formConfig[service.url]?.trim() ?? "") === url &&
+      (formConfig[service.key]?.trim() ?? "") === key;
+
     try {
-      const options = await api.testServarr(service.kind, url, key === "******" ? "" : key);
-      if (formConfig[service.url]?.trim() === url && (formConfig[service.key]?.trim() ?? "") === key) {
-        servarrOptions = { ...servarrOptions, [service.kind]: options };
+      const options = useSavedEndpoint
+        ? await api.getServarrOptions(service.kind, refresh)
+        : await api.testServarr(service.kind, url, key === "******" ? "" : key);
+      if (isCurrent() && options) {
+        patchServarrState(service.kind, { options });
       }
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : `Could not load ${service.name} options.`;
+      if (isCurrent()) {
+        patchServarrState(service.kind, {
+          options: undefined,
+          error: err instanceof Error ? err.message : `Could not load ${service.name} options.`,
+        });
+      }
     } finally {
-      testingServarr = null;
+      if (requestId === servarrState[service.kind].requestId) {
+        patchServarrState(service.kind, { loading: false });
+      }
     }
   }
+
+  function autoLoadSavedServarr() {
+    if (!savedConfig) return;
+    for (const service of servarrServices) {
+      const state = servarrState[service.kind];
+      if (state.options || state.loading) continue;
+      if (usesSavedServarrCredentials(service)) {
+        void loadServarrOptions(service, false);
+      }
+    }
+  }
+
+  $: {
+    const onServarrTab = subTab === "servarr" && Boolean(savedConfig);
+    if (onServarrTab && !wasServarrTab) {
+      wasServarrTab = true;
+      autoLoadSavedServarr();
+    } else if (!onServarrTab) {
+      wasServarrTab = false;
+    }
+  }
+
+  const completedConflictMessage =
+    "Completed cannot be selected in Series or Movie lists while Unmonitor Completed or Delete Completed Files is enabled.";
+
+  $: completedListSelected =
+    hasListStatus(formConfig.aniListTvStatus, "COMPLETED") ||
+    hasListStatus(formConfig.aniListMovieStatus, "COMPLETED");
+  $: completedCleanupEnabled = Boolean(
+    formConfig.unmonitorCompleted || formConfig.deleteCompleted,
+  );
+  $: hasCompletedConflict = completedListSelected && completedCleanupEnabled;
+  $: completedDisabledStatuses = completedCleanupEnabled
+    ? { COMPLETED: completedConflictMessage }
+    : {};
+  $: savedTagName = savedConfig?.tagName?.trim() ?? "";
+  $: configuredTagName = formConfig.tagName?.trim() ?? "";
+  $: tagNameDirty = Boolean(savedConfig) && savedTagName !== configuredTagName;
 
   let activeSavePromise: Promise<boolean> | null = null;
 
@@ -282,6 +381,10 @@
         errorMsg = "Passwords do not match";
         return false;
       }
+    }
+    if (hasCompletedConflict) {
+      errorMsg = completedConflictMessage;
+      return false;
     }
     saving = true;
     errorMsg = "";
@@ -311,6 +414,9 @@
           formConfig = JSON.parse(submittedEffectiveJson);
           overridesResetToken += 1;
         }
+        if (subTab === "servarr") {
+          autoLoadSavedServarr();
+        }
         if (
           formPassword === submittedPassword &&
           formPasswordConfirm === submittedPasswordConfirm
@@ -339,10 +445,16 @@
   function resetConfig() {
     if (savedConfig) {
       formConfig = JSON.parse(JSON.stringify(savedConfig));
-      servarrOptions = {};
+      servarrState = {
+        sonarr: createServarrLoadState(servarrState.sonarr.requestId + 1),
+        radarr: createServarrLoadState(servarrState.radarr.requestId + 1),
+      };
       overridesResetToken += 1;
       formPassword = "";
       formPasswordConfirm = "";
+      if (subTab === "servarr") {
+        autoLoadSavedServarr();
+      }
     }
   }
 
@@ -1048,7 +1160,7 @@
         {/if}
       {:else if subTab === "sync"}
         <!-- AniList & Sync Settings -->
-        <FieldSet legend="AniList Configuration">
+        <FieldSet legend="AniList & Sync">
           <FormGroup
             label="AniList Username"
             helpText="The AniList user account to sync anime library lists from"
@@ -1063,14 +1175,29 @@
 
           <div class="aniListLists">
             <FormGroup label="Series lists" isDirty={isFieldDirty("aniListTvStatus")}>
-              <AniListStatusPicker label="Series lists" showLegend={false} bind:value={formConfig.aniListTvStatus} />
+              <AniListStatusPicker
+                label="Series lists"
+                showLegend={false}
+                disabledStatuses={completedDisabledStatuses}
+                bind:value={formConfig.aniListTvStatus}
+              />
             </FormGroup>
             <FormGroup
               label="Movie lists"
-              helpText="For both lists, dropped titles are eligible for cleanup only. Completed and dropped cleanup rules still apply."
+              warningText={hasCompletedConflict
+                ? `${completedConflictMessage} Uncheck Completed above or disable Completed cleanup below before saving.`
+                : completedCleanupEnabled
+                  ? "Completed is disabled while Completed cleanup rules are enabled below."
+                  : ""}
+              helpText="Lists selected here are imported into Sonarr and Radarr. Enabling Dropped or Completed cleanup below inspects those AniList lists automatically."
               isDirty={isFieldDirty("aniListMovieStatus")}
             >
-              <AniListStatusPicker label="Movie lists" showLegend={false} bind:value={formConfig.aniListMovieStatus} />
+              <AniListStatusPicker
+                label="Movie lists"
+                showLegend={false}
+                disabledStatuses={completedDisabledStatuses}
+                bind:value={formConfig.aniListMovieStatus}
+              />
             </FormGroup>
           </div>
 
@@ -1087,10 +1214,183 @@
               bind:value={formConfig.syncIntervalHours}
             />
           </FormGroup>
+
+          {#if showAdvanced}
+            <FormGroup
+              label="Dry Run Mode"
+              helpText="Stage all sync actions for manual approval on every sync cycle instead of applying changes automatically until turned off."
+              isAdvanced={true}
+              isDirty={isFieldDirty("dryRunMode")}
+            >
+              <CheckInput
+                ariaLabel="Dry Run Mode"
+                checked={!!formConfig.dryRunMode}
+                on:change={(e) => (formConfig.dryRunMode = e.detail)}
+              />
+            </FormGroup>
+          {/if}
         </FieldSet>
 
-        <FieldSet legend="Matching Rules & Policy">
+        <FieldSet legend="Cleanup Policy">
+          <div class="cleanupOverview">
+            {#if !tagNameDirty}
+              {#if savedTagName}
+                Cleanup rules only modify Sonarr and Radarr items carrying the managed tag
+                <code>{savedTagName}</code> (configured under Settings &gt; Servarr &gt; Arr Tag Name).
+              {:else}
+                <strong>Arr Tag Name is currently blank</strong> (Settings &gt; Servarr &gt; Arr Tag Name),
+                so cleanup rules are inactive until a managed tag is configured.
+              {/if}
+            {:else if configuredTagName}
+              Saving will update the managed tag to <code>{configuredTagName}</code>
+              ({savedTagName ? `currently "${savedTagName}"` : "currently blank, cleanup inactive"}).
+            {:else}
+              <strong>Arr Tag Name is cleared in your unsaved draft</strong>: once saved,
+              cleanup rules will become inactive (currently using <code>{savedTagName}</code>).
+            {/if}
+            Series and movie entries stay in Sonarr/Radarr and are never removed from your library.
+            Delete options do not automatically unmonitor media; pair each Delete option with its
+            matching Unmonitor option to prevent re-downloads.
+          </div>
+
+          <div class="cleanupSubgroup">
+            <div class="cleanupSubgroupHeader">
+              <span class="cleanupSubgroupTitle">Dropped</span>
+              <span class="cleanupSubgroupScope">
+                Sonarr &amp; Radarr &middot; Matched Sonarr season/cour or Radarr movie. Inspects your AniList Dropped list automatically.
+              </span>
+            </div>
+
+            <FormGroup
+              label="Unmonitor Dropped"
+              helpText="Unmonitor the matched Sonarr season/cour or Radarr movie when dropped on AniList."
+              isDirty={isFieldDirty("unmonitorDropped")}
+            >
+              <CheckInput
+                ariaLabel="Unmonitor Dropped"
+                checked={!!formConfig.unmonitorDropped}
+                on:change={(e) => (formConfig.unmonitorDropped = e.detail)}
+              />
+            </FormGroup>
+
+            <FormGroup
+              label="Delete Dropped Files"
+              helpText="Delete downloaded files for the matched Sonarr season/cour or Radarr movie when dropped on AniList."
+              warningText={formConfig.deleteDropped && !formConfig.unmonitorDropped
+                ? "Unmonitor Dropped is off; Sonarr/Radarr may re-download deleted files while media remains monitored."
+                : ""}
+              isDirty={isFieldDirty("deleteDropped")}
+            >
+              <CheckInput
+                ariaLabel="Delete Dropped Files"
+                checked={!!formConfig.deleteDropped}
+                on:change={(e) => (formConfig.deleteDropped = e.detail)}
+              />
+              <span class="destructiveTag">Deletes files</span>
+            </FormGroup>
+          </div>
+
+          <div class="cleanupSubgroup">
+            <div class="cleanupSubgroupHeader">
+              <span class="cleanupSubgroupTitle">Completed</span>
+              <span class="cleanupSubgroupScope">
+                Sonarr &amp; Radarr &middot; Matched Sonarr season/cour or Radarr movie. Inspects your AniList Completed list automatically.
+              </span>
+            </div>
+
+            <FormGroup
+              label="Unmonitor Completed"
+              helpText="Unmonitor the matched Sonarr season/cour or Radarr movie when completed on AniList."
+              warningText={completedListSelected
+                ? "Unavailable while Completed is selected in Series or Movie lists."
+                : ""}
+              isDirty={isFieldDirty("unmonitorCompleted")}
+            >
+              <CheckInput
+                ariaLabel="Unmonitor Completed"
+                checked={!!formConfig.unmonitorCompleted}
+                disabled={!formConfig.unmonitorCompleted && completedListSelected}
+                on:change={(e) => (formConfig.unmonitorCompleted = e.detail)}
+              />
+            </FormGroup>
+
+            <FormGroup
+              label="Delete Completed Files"
+              helpText="Delete downloaded files for the matched Sonarr season/cour or Radarr movie when completed on AniList."
+              warningText={completedListSelected
+                ? "Unavailable while Completed is selected in Series or Movie lists."
+                : formConfig.deleteCompleted && !formConfig.unmonitorCompleted
+                  ? "Unmonitor Completed is off; Sonarr/Radarr may re-download deleted files while media remains monitored."
+                  : ""}
+              isDirty={isFieldDirty("deleteCompleted")}
+            >
+              <CheckInput
+                ariaLabel="Delete Completed Files"
+                checked={!!formConfig.deleteCompleted}
+                disabled={!formConfig.deleteCompleted && completedListSelected}
+                on:change={(e) => (formConfig.deleteCompleted = e.detail)}
+              />
+              <span class="destructiveTag">Deletes files</span>
+            </FormGroup>
+          </div>
+
+          <div class="cleanupSubgroup">
+            <div class="cleanupSubgroupHeader">
+              <span class="cleanupSubgroupTitle">Watched episodes</span>
+              <span class="cleanupSubgroupScope">
+                Sonarr only &middot; Applies to Watching and Completed series with AniList progress &gt; 0, covering the first N episodes in the matched season or split-cour slice.
+              </span>
+            </div>
+
+            <FormGroup
+              label="Unmonitor Watched"
+              helpText="Unmonitor watched episodes in Sonarr based on AniList episode progress."
+              isDirty={isFieldDirty("unmonitorWatched")}
+            >
+              <CheckInput
+                ariaLabel="Unmonitor Watched"
+                checked={!!formConfig.unmonitorWatched}
+                on:change={(e) => (formConfig.unmonitorWatched = e.detail)}
+              />
+            </FormGroup>
+
+            <FormGroup
+              label="Delete Watched Files"
+              helpText="Delete downloaded episode files in Sonarr for episodes watched on AniList."
+              warningText={formConfig.deleteWatched && !formConfig.unmonitorWatched
+                ? "Unmonitor Watched is off; Sonarr may re-download deleted episodes while they remain monitored."
+                : ""}
+              isDirty={isFieldDirty("deleteWatched")}
+            >
+              <CheckInput
+                ariaLabel="Delete Watched Files"
+                checked={!!formConfig.deleteWatched}
+                on:change={(e) => (formConfig.deleteWatched = e.detail)}
+              />
+              <span class="destructiveTag">Deletes files</span>
+            </FormGroup>
+          </div>
+
           {#if showAdvanced}
+            <FormGroup
+              label="Delete Grace Period (Minutes)"
+              helpText="Wait this many minutes after an AniList update before deleting files in Sonarr/Radarr (0 disables deferral)"
+              isAdvanced={true}
+              isDirty={isFieldDirty("deleteGraceMinutes")}
+            >
+              <input
+                type="number"
+                class="formInput"
+                min="0"
+                step="1"
+                bind:value={formConfig.deleteGraceMinutes}
+              />
+            </FormGroup>
+          {/if}
+        </FieldSet>
+
+        {#if showAdvanced}
+          <FieldSet legend="Matching Rules">
             <FormGroup
               label="Date Tolerance (Days)"
               helpText="Maximum allowable divergence in release dates when matching entries"
@@ -1121,102 +1421,8 @@
                 bind:value={formConfig.confidenceThreshold}
               />
             </FormGroup>
-          {/if}
-
-          <FormGroup
-            label="Unmonitor Dropped"
-            helpText="Automatically unmonitor media in Sonarr/Radarr when dropped on AniList"
-            isDirty={isFieldDirty("unmonitorDropped")}
-          >
-            <CheckInput
-              checked={!!formConfig.unmonitorDropped}
-              on:change={(e) => (formConfig.unmonitorDropped = e.detail)}
-            />
-          </FormGroup>
-
-          <FormGroup
-            label="Unmonitor Completed"
-            helpText="Automatically unmonitor media in Sonarr/Radarr when completed on AniList"
-            isDirty={isFieldDirty("unmonitorCompleted")}
-          >
-            <CheckInput
-              checked={!!formConfig.unmonitorCompleted}
-              on:change={(e) => (formConfig.unmonitorCompleted = e.detail)}
-            />
-          </FormGroup>
-
-          <FormGroup
-            label="Delete Dropped Files"
-            helpText="Delete downloaded files in Sonarr/Radarr when media is dropped on AniList"
-            isDirty={isFieldDirty("deleteDropped")}
-          >
-            <CheckInput
-              checked={!!formConfig.deleteDropped}
-              on:change={(e) => (formConfig.deleteDropped = e.detail)}
-            />
-          </FormGroup>
-
-          <FormGroup
-            label="Delete Completed Files"
-            helpText="Delete downloaded files in Sonarr/Radarr when media is completed on AniList"
-            isDirty={isFieldDirty("deleteCompleted")}
-          >
-            <CheckInput
-              checked={!!formConfig.deleteCompleted}
-              on:change={(e) => (formConfig.deleteCompleted = e.detail)}
-            />
-          </FormGroup>
-
-          <FormGroup
-            label="Unmonitor Watched"
-            helpText="Automatically unmonitor watched episodes in Sonarr based on AniList progress"
-            isDirty={isFieldDirty("unmonitorWatched")}
-          >
-            <CheckInput
-              checked={!!formConfig.unmonitorWatched}
-              on:change={(e) => (formConfig.unmonitorWatched = e.detail)}
-            />
-          </FormGroup>
-
-          <FormGroup
-            label="Delete Watched Files"
-            helpText="Delete downloaded episode files in Sonarr for episodes watched on AniList"
-            isDirty={isFieldDirty("deleteWatched")}
-          >
-            <CheckInput
-              checked={!!formConfig.deleteWatched}
-              on:change={(e) => (formConfig.deleteWatched = e.detail)}
-            />
-          </FormGroup>
-
-          {#if showAdvanced}
-            <FormGroup
-              label="Delete Grace Period (Minutes)"
-              helpText="Wait this many minutes after an AniList update before deleting files in Sonarr/Radarr (0 disables deferral)"
-              isAdvanced={true}
-              isDirty={isFieldDirty("deleteGraceMinutes")}
-            >
-              <input
-                type="number"
-                class="formInput"
-                min="0"
-                step="1"
-                bind:value={formConfig.deleteGraceMinutes}
-              />
-            </FormGroup>
-          {/if}
-
-          <FormGroup
-            label="First Run Dry Run"
-            helpText="Stage all actions for approval on the first sync cycle instead of applying immediately"
-            isDirty={isFieldDirty("firstRunDryRun")}
-          >
-            <CheckInput
-              checked={!!formConfig.firstRunDryRun}
-              on:change={(e) => (formConfig.firstRunDryRun = e.detail)}
-            />
-          </FormGroup>
-        </FieldSet>
+          </FieldSet>
+        {/if}
       {:else if subTab === "servarr"}
         <datalist id="anilist-country-codes">
           <option value="CN">China</option>
@@ -1225,21 +1431,31 @@
           <option value="TW">Taiwan</option>
         </datalist>
         {#each servarrServices as service}
-          {@const options = servarrOptions[service.kind]}
+          {@const serviceState = servarrState[service.kind]}
+          {@const options = serviceState.options}
           <FieldSet legend={service.name}>
             <FormGroup label={`${service.name} URL`} forId={`${service.kind}-settings-url`}
               helpText={`Full base URL to your ${service.name} ${service.versions} server (e.g. http://localhost:${service.port})`} isDirty={isFieldDirty(service.url)}>
               <input id={`${service.kind}-settings-url`} type="text" class="formInput" placeholder={`http://localhost:${service.port}`}
-                bind:value={formConfig[service.url]} on:input={() => (servarrOptions[service.kind] = undefined)} />
+                bind:value={formConfig[service.url]} on:input={() => clearServarrOptions(service.kind)} />
             </FormGroup>
             <FormGroup label={`${service.name} API Key`} forId={`${service.kind}-settings-key`}
               helpText={`API key from ${service.name} -> Settings -> General -> Security`} isDirty={isFieldDirty(service.key)}>
               <input id={`${service.kind}-settings-key`} type="text" class="formInput"
-                bind:value={formConfig[service.key]} on:input={() => (servarrOptions[service.kind] = undefined)} />
+                bind:value={formConfig[service.key]} on:input={() => clearServarrOptions(service.kind)} />
             </FormGroup>
-            <FormGroup label="Connection options">
-              <Button disabled={testingServarr !== null || !formConfig[service.url]?.trim()} on:click={() => loadServarrOptions(service)}>
-                {testingServarr === service.kind ? 'Loading...' : `Load ${service.name} profiles and folders`}
+            <FormGroup
+              label="Connection options"
+              hasError={Boolean(serviceState.error)}
+              errorMessage={serviceState.error ?? ""}
+            >
+              <Button disabled={serviceState.loading || !formConfig[service.url]?.trim()} on:click={() => loadServarrOptions(service, true)}>
+                <RefreshCw size={14} class={serviceState.loading ? "spinning" : ""} />
+                {serviceState.loading
+                  ? 'Loading...'
+                  : options
+                    ? `Refresh ${service.name} profiles and folders`
+                    : `Load ${service.name} profiles and folders`}
               </Button>
             </FormGroup>
             <FormGroup label="Quality Profile" forId={`${service.kind}-settings-profile`} isDirty={isFieldDirty(service.profile)}>
@@ -1676,6 +1892,68 @@
 
   .aniListLists {
     padding-block: 8px 12px;
+  }
+
+  .cleanupOverview {
+    max-width: var(--formGroupMediumWidth);
+    margin: 0 0 18px;
+    padding: 10px 14px;
+    border-left: 3px solid var(--sonarrBlue);
+    border-radius: 3px;
+    background-color: var(--cardBackgroundColor);
+    color: var(--helpTextColor);
+    font-size: var(--defaultFontSize);
+    line-height: 1.45;
+  }
+
+  .cleanupOverview code {
+    padding: 1px 5px;
+    border-radius: 3px;
+    background-color: var(--inputBackgroundColor);
+    color: var(--textColor);
+    font-size: var(--smallFontSize);
+  }
+
+  .cleanupSubgroup {
+    max-width: var(--formGroupMediumWidth);
+    margin-bottom: 20px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(229, 229, 229, 0.12);
+  }
+
+  .cleanupSubgroupHeader {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    margin-bottom: 14px;
+  }
+
+  .cleanupSubgroupTitle {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--textColor);
+  }
+
+  .cleanupSubgroupScope {
+    font-size: var(--smallFontSize);
+    color: var(--helpTextColor);
+    line-height: 1.4;
+  }
+
+  .destructiveTag {
+    display: inline-flex;
+    align-items: center;
+    margin-top: 7px;
+    margin-left: 6px;
+    padding: 1px 7px;
+    border: 1px solid rgba(240, 80, 80, 0.45);
+    border-radius: 3px;
+    color: var(--dangerColor);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+    white-space: nowrap;
   }
 
   .stickySaveText {

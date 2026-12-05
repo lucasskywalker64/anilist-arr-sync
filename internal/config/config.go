@@ -112,7 +112,7 @@ type Config struct {
 	UnmonitorWatched    bool    `xml:"UnmonitorWatched"`
 	DeleteWatched       bool    `xml:"DeleteWatched"`
 	DeleteGraceMinutes  int     `xml:"DeleteGraceMinutes"`
-	FirstRunDryRun      bool    `xml:"FirstRunDryRun"`
+	DryRunMode          bool    `xml:"DryRunMode"`
 }
 
 // NewDefault returns a Config initialized with documented defaults.
@@ -181,7 +181,7 @@ func NewDefault() *Config {
 		UnmonitorWatched:           false,
 		DeleteWatched:              false,
 		DeleteGraceMinutes:         60,
-		FirstRunDryRun:             true,
+		DryRunMode:                 false,
 	}
 }
 
@@ -276,6 +276,20 @@ func normalizeQualityProfileOverrides(field string, overrides CountryQualityProf
 func (c *Config) SyncConfigured() bool {
 	return strings.TrimSpace(c.AniListUsername) != "" &&
 		((c.SonarrURL != "" && c.SonarrAPIKey != "") || (c.RadarrURL != "" && c.RadarrAPIKey != ""))
+}
+
+// ValidateCompletedCleanupConflict rejects saving Completed in import lists while
+// Completed cleanup rules are enabled. Kept separate from Validate so existing
+// config.xml files can still start and fall back to cleanup-only resolution.
+func (c *Config) ValidateCompletedCleanupConflict() error {
+	if !c.UnmonitorCompleted && !c.DeleteCompleted {
+		return nil
+	}
+	if slices.Contains(anilist.ParseListStatuses(c.AniListTvStatus), anilist.StatusCompleted) ||
+		slices.Contains(anilist.ParseListStatuses(c.AniListMovieStatus), anilist.StatusCompleted) {
+		return errors.New("cannot select Completed in Series or Movie lists while Unmonitor Completed or Delete Completed Files is enabled")
+	}
+	return nil
 }
 
 // Validate verifies that all configuration values fall within allowable ranges and formats.

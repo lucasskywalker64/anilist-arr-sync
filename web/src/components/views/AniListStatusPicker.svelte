@@ -5,13 +5,20 @@
     { value: 'COMPLETED', label: 'Completed' },
     { value: 'PAUSED', label: 'Paused' },
     { value: 'REPEATING', label: 'Rewatching' },
-    { value: 'DROPPED', label: 'Dropped' },
   ];
 
+  function parseStatuses(value: string | undefined) {
+    return value?.toUpperCase().split(',').map(status => status.trim()) ?? [];
+  }
+
   function selectedStatuses(value: string | undefined) {
-    const configured = value?.toUpperCase().split(',').map(status => status.trim());
-    const selected = statuses.filter(status => configured?.includes(status.value));
-    return selected.length ? selected : statuses.slice(0, 1);
+    const configured = parseStatuses(value).filter(Boolean);
+    if (!configured.length) return statuses.slice(0, 1);
+    return statuses.filter(status => configured.includes(status.value));
+  }
+
+  export function hasListStatus(value: string | undefined, target: string): boolean {
+    return parseStatuses(value).includes(target.toUpperCase());
   }
 
   export function describeListStatuses(value: string | undefined) {
@@ -23,10 +30,12 @@
   export let label: string;
   export let showLegend = true;
   export let value: string | undefined = undefined;
+  export let disabledStatuses: Partial<Record<string, string>> = {};
 
   $: selected = selectedStatuses(value);
 
   function toggle(status: typeof statuses[number], checked: boolean) {
+    if (checked && disabledStatuses[status.value]) return;
     value = statuses.filter(option => option === status ? checked : selected.includes(option))
       .map(option => option.value).join(',');
   }
@@ -37,8 +46,10 @@
   <div class="options">
     {#each statuses as status (status.value)}
       {@const checked = selected.includes(status)}
-      <label class="checkbox">
-        <input type="checkbox" value={status.value} {checked} disabled={checked && selected.length === 1}
+      {@const disabledReason = !checked ? disabledStatuses[status.value] : undefined}
+      {@const isDisabled = (checked && selected.length === 1) || Boolean(disabledReason)}
+      <label class="checkbox" class:disabled={isDisabled} title={disabledReason}>
+        <input type="checkbox" value={status.value} {checked} disabled={isDisabled}
           on:change={event => toggle(status, event.currentTarget.checked)} />
         {status.label}
       </label>
@@ -54,4 +65,5 @@
   .options { display: flex; flex-wrap: wrap; gap: 8px 16px; }
   .aligned .options { column-gap: 10px; }
   label { display: flex; align-items: center; gap: 6px; }
+  label.disabled { opacity: 0.6; cursor: not-allowed; }
 </style>

@@ -89,7 +89,7 @@ func TestOnboardingActivatesSavedSettingsWithoutRestart(t *testing.T) {
 		saved := request("PUT", "/api/v1/config", `{
 			"wizardCompleted":true,"aniListUsername":"viewer","sonarrUrl":"http://sonarr/arr",
 			"sonarrApiKey":"sonarr-secret","sonarrQualityProfileId":7,"sonarrRootFolderPath":"/anime",
-			"sonarrMonitorOnAdd":false,"firstRunDryRun":false,"syncIntervalHours":2
+			"sonarrMonitorOnAdd":false,"syncIntervalHours":2
 		}`)
 		if saved.Code != 200 || !strings.Contains(saved.Body.String(), `"restartRequired":false`) {
 			t.Fatalf("save: %d %s", saved.Code, saved.Body)

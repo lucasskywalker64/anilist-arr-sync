@@ -400,6 +400,10 @@ export const api = {
     return request('/api/v1/servarr/test', { method: 'POST', body: JSON.stringify({ type, baseUrl, apiKey }) });
   },
 
+  async getServarrOptions(type: 'sonarr' | 'radarr', refresh = false): Promise<ServarrConnectionOptions> {
+    return request(`/api/v1/servarr/${type}/options${refresh ? '?refresh=true' : ''}`);
+  },
+
   async updateConfig(config: Partial<AppConfig>): Promise<UpdateConfigResponse> {
     return request('/api/v1/config', {
       method: 'PUT',

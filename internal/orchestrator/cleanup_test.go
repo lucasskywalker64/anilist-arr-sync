@@ -150,7 +150,7 @@ func newCleanupTest(t *testing.T) (*Orchestrator, *cleanupLibrary) {
 	sonarr, _ := servarr.NewSonarrClient(srv.URL, "key")
 	radarr, _ := servarr.NewRadarrClient(srv.URL, "key")
 	cfg := config.NewDefault()
-	cfg.FirstRunDryRun = false
+	cfg.DryRunMode = false
 	cfg.TagName = "anilist-sync"
 	return New(db, cfg, nil, sonarr, radarr), library
 }
@@ -289,7 +289,7 @@ func TestCleanup_SharedFile(t *testing.T) {
 	for _, dryRun := range []bool{false, true} {
 		t.Run(map[bool]string{false: "active", true: "staged"}[dryRun], func(t *testing.T) {
 			o, lib := newCleanupTest(t)
-			o.cfg.DeleteWatched, o.cfg.FirstRunDryRun = true, dryRun
+			o.cfg.DeleteWatched, o.cfg.DryRunMode = true, dryRun
 			lib.episodes[1].EpisodeFileID = 101
 			report := &SyncReport{}
 			o.dispatchSonarr(context.Background(), cleanupEntry(anilist.StatusCurrent), &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
@@ -332,7 +332,7 @@ func TestCleanup_WatchedMonitoringAndFailure(t *testing.T) {
 
 func TestCleanup_DryRunPreservesMonitoring(t *testing.T) {
 	o, _ := newCleanupTest(t)
-	o.cfg.FirstRunDryRun, o.cfg.UnmonitorCompleted = true, true
+	o.cfg.DryRunMode, o.cfg.UnmonitorCompleted = true, true
 	out := o.dispatchSonarr(context.Background(), cleanupEntry(anilist.StatusCompleted), &resolver.Result{TargetID: 10, TVDBSeason: 1}, &SyncReport{})
 	if out.monitoredStatus != "MONITORED" {
 		t.Fatalf("dry run changed monitoring to %s", out.monitoredStatus)
@@ -374,7 +374,7 @@ func TestCleanup_TagErrors(t *testing.T) {
 
 func TestCleanup_StagedOrderingAndTagRemoval(t *testing.T) {
 	o, lib := newCleanupTest(t)
-	o.cfg.FirstRunDryRun, o.cfg.UnmonitorCompleted, o.cfg.DeleteCompleted = true, true, true
+	o.cfg.DryRunMode, o.cfg.UnmonitorCompleted, o.cfg.DeleteCompleted = true, true, true
 	o.dispatchSonarr(context.Background(), cleanupEntry(anilist.StatusCompleted), &resolver.Result{TargetID: 10, TVDBSeason: 1}, &SyncReport{})
 	actions, err := o.GetStagedActions(context.Background(), StagedStatusPending)
 	if err != nil || len(actions) != 2 {
@@ -398,7 +398,7 @@ func TestCleanup_StagedOrderingAndTagRemoval(t *testing.T) {
 
 func TestCleanup_StagedMovieGuards(t *testing.T) {
 	o, lib := newCleanupTest(t)
-	o.cfg.FirstRunDryRun, o.cfg.UnmonitorCompleted, o.cfg.DeleteCompleted = true, true, true
+	o.cfg.DryRunMode, o.cfg.UnmonitorCompleted, o.cfg.DeleteCompleted = true, true, true
 	o.dispatchRadarr(context.Background(), cleanupEntry(anilist.StatusCompleted), &resolver.Result{TargetID: 20}, &SyncReport{})
 	actions, err := o.GetStagedActions(context.Background(), StagedStatusPending)
 	if err != nil || len(actions) != 2 {
@@ -443,7 +443,7 @@ func TestCleanup_StagedFileScopeChanges(t *testing.T) {
 	for _, change := range []string{"shared", "missing"} {
 		t.Run(change, func(t *testing.T) {
 			o, lib := newCleanupTest(t)
-			o.cfg.FirstRunDryRun, o.cfg.DeleteWatched = true, true
+			o.cfg.DryRunMode, o.cfg.DeleteWatched = true, true
 			o.dispatchSonarr(context.Background(), cleanupEntry(anilist.StatusCurrent), &resolver.Result{TargetID: 10, TVDBSeason: 1}, &SyncReport{})
 			actions, err := o.GetStagedActions(context.Background(), StagedStatusPending)
 			if err != nil || len(actions) != 1 {
@@ -514,7 +514,7 @@ func TestCleanup_HistoricalUnmappedTitles(t *testing.T) {
 
 func TestCleanup_StagingFailureStopsDeletion(t *testing.T) {
 	o, lib := newCleanupTest(t)
-	o.cfg.FirstRunDryRun, o.cfg.UnmonitorWatched, o.cfg.DeleteWatched = true, true, true
+	o.cfg.DryRunMode, o.cfg.UnmonitorWatched, o.cfg.DeleteWatched = true, true, true
 	if err := o.db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `CREATE TRIGGER reject_unmonitor BEFORE INSERT ON staged_sync_actions WHEN NEW.action_type = 'UNMONITOR_EPISODE' BEGIN SELECT RAISE(FAIL, 'staging failure'); END`)
 		return err
@@ -533,7 +533,7 @@ func TestCleanup_NewSeriesPrunesBeforeSearch(t *testing.T) {
 	for _, dryRun := range []bool{false, true} {
 		t.Run(map[bool]string{false: "active", true: "staged"}[dryRun], func(t *testing.T) {
 			o, lib := newCleanupTest(t)
-			o.cfg.FirstRunDryRun, o.cfg.UnmonitorWatched, o.cfg.SonarrSearchOnAdd = dryRun, true, true
+			o.cfg.DryRunMode, o.cfg.UnmonitorWatched, o.cfg.SonarrSearchOnAdd = dryRun, true, true
 			lib.newSeries = true
 			for i := range lib.episodes {
 				lib.episodes[i].HasFile = false
@@ -562,7 +562,7 @@ func TestCleanup_NewSeriesPrunesBeforeSearch(t *testing.T) {
 
 func TestCleanup_StagedAdditionRetriesPruningWithoutAddingAgain(t *testing.T) {
 	o, lib := newCleanupTest(t)
-	o.cfg.FirstRunDryRun, o.cfg.UnmonitorWatched, o.cfg.SonarrSearchOnAdd = true, true, true
+	o.cfg.DryRunMode, o.cfg.UnmonitorWatched, o.cfg.SonarrSearchOnAdd = true, true, true
 	lib.newSeries, lib.failUnmonitor = true, true
 	for i := range lib.episodes {
 		lib.episodes[i].HasFile = false
@@ -643,7 +643,7 @@ func TestCleanup_DelayedEpisodesRetainSearch(t *testing.T) {
 		t.Run(map[bool]string{false: "active", true: "staged"}[dryRun], func(t *testing.T) {
 			o, lib := newCleanupTest(t)
 			setupCleanupSync(t, o)
-			o.cfg.FirstRunDryRun, o.cfg.UnmonitorWatched, o.cfg.SonarrSearchOnAdd = dryRun, true, true
+			o.cfg.DryRunMode, o.cfg.UnmonitorWatched, o.cfg.SonarrSearchOnAdd = dryRun, true, true
 			lib.newSeries, lib.emptyEpisodes = true, true
 			for i := range lib.episodes {
 				lib.episodes[i].HasFile = false
@@ -1061,7 +1061,7 @@ func TestCleanup_DeletionGracePeriod(t *testing.T) {
 	t.Run("dry run stages deletions within grace window and staged apply is not blocked", func(t *testing.T) {
 		o, lib := newCleanupTest(t)
 		o.now = func() time.Time { return baseNow }
-		o.cfg.FirstRunDryRun = true
+		o.cfg.DryRunMode = true
 		o.cfg.DeleteGraceMinutes = 60
 		o.cfg.UnmonitorWatched, o.cfg.DeleteWatched = true, true
 		o.cfg.UnmonitorCompleted, o.cfg.DeleteCompleted = true, true
@@ -1095,4 +1095,79 @@ func TestCleanup_DeletionGracePeriod(t *testing.T) {
 			t.Fatalf("staged apply calls = %v, want %v", lib.calls, want)
 		}
 	})
+}
+
+func TestSync_CompletedCleanupUsesResolveForCleanupEvenWhenSelected(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		unmonitor bool
+		del       bool
+		wantCalls []string
+	}{
+		{name: "unmonitor completed", unmonitor: true, wantCalls: []string{"PUT /api/v3/series"}},
+		{name: "delete completed", del: true, wantCalls: []string{"DELETE /api/v3/episodefile/101", "DELETE /api/v3/episodefile/102"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, lib := newCleanupTest(t)
+			o.cfg.AniListUsername = "user"
+			o.cfg.AniListTvStatus = "CURRENT,COMPLETED"
+			o.cfg.AniListMovieStatus = "CURRENT,COMPLETED"
+			o.cfg.UnmonitorCompleted = tc.unmonitor
+			o.cfg.DeleteCompleted = tc.del
+			o.cfg.DeleteGraceMinutes = 0
+
+			entries := []anilist.MediaListEntry{
+				{
+					Status:   anilist.StatusCompleted,
+					Progress: 2,
+					Media:    anilist.Media{ID: 100, Format: "TV", Title: anilist.MediaTitle{Romaji: "Mapped Series"}},
+				},
+				{
+					Status:   anilist.StatusCompleted,
+					Progress: 12,
+					Media:    anilist.Media{ID: 999, Format: "TV", Title: anilist.MediaTitle{Romaji: "Unmapped Completed Series"}},
+				},
+				{
+					Status:   anilist.StatusCompleted,
+					Progress: 1,
+					Media:    anilist.Media{ID: 998, Format: "MOVIE", Title: anilist.MediaTitle{Romaji: "Unmapped Completed Movie"}},
+				},
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+					"lists":        []any{map[string]any{"status": "COMPLETED", "entries": entries}},
+					"hasNextChunk": false,
+				}}})
+			}))
+			t.Cleanup(srv.Close)
+			o.al = anilist.NewClient(srv.URL)
+			if err := o.db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (100, 'SERIES', 10, '1')`)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			report, err := o.Sync(context.Background(), TriggerManualWeb)
+			if err != nil || len(report.Errors) != 0 {
+				t.Fatalf("sync failed: report=%+v err=%v", report, err)
+			}
+			if report.QueuedReview != 0 {
+				t.Fatalf("QueuedReview = %d, want 0 (unmapped COMPLETED titles must use ResolveForCleanup)", report.QueuedReview)
+			}
+			var reviewCount int
+			if err := o.db.Read(context.Background(), func(ctx context.Context, q storage.Querier) error {
+				return q.QueryRowContext(ctx, "SELECT COUNT(*) FROM review_queue").Scan(&reviewCount)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if reviewCount != 0 {
+				t.Fatalf("review_queue count = %d, want 0", reviewCount)
+			}
+			if !reflect.DeepEqual(lib.calls, tc.wantCalls) {
+				t.Fatalf("calls = %v, want %v", lib.calls, tc.wantCalls)
+			}
+		})
+	}
 }

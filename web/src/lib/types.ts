@@ -138,7 +138,7 @@ export interface AppConfig {
   unmonitorWatched?: boolean;
   deleteWatched?: boolean;
   deleteGraceMinutes?: number;
-  firstRunDryRun: boolean;
+  dryRunMode: boolean;
   sonarrUrl: string;
   sonarrApiKey: string;
   sonarrQualityProfileId: number;

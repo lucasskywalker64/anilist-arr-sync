@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 )
@@ -90,6 +92,173 @@ func TestOnboardingConnectionTests(t *testing.T) {
 	}
 }
 
+func TestServarrOptionsCache(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.APIKey = "admin-key"
+	cfg.AuthenticationRequired = "Enabled"
+	cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr", "saved-sonarr-key"
+	cfg.RadarrURL, cfg.RadarrAPIKey = "", ""
+	path := filepath.Join(t.TempDir(), "config.xml")
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(cfg, path, nil, nil, nil)
+	now := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
+	srv.servarrOptionsNow = func() time.Time { return now }
+
+	profileName := "HD"
+	failSonarr := false
+	var calls int
+	srv.SetOutboundHTTPClient(&http.Client{Transport: syncTransportFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if failSonarr {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("boom"))}, nil
+		}
+		var body string
+		switch req.URL.Path {
+		case "/api/v3/system/status":
+			body = `{"appName":"Sonarr"}`
+		case "/api/v3/qualityprofile":
+			body = `[{"id":7,"name":"` + profileName + `"}]`
+		case "/api/v3/rootfolder":
+			body = `[{"id":2,"path":"/tv"}]`
+		default:
+			t.Fatalf("unexpected path %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})})
+
+	// Unauthenticated, invalid type, and unconfigured service
+	if res := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", ""); res.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated: got %d, want 401", res.Code)
+	}
+	if res := onboardingRequest(srv, "GET", "/api/v1/servarr/lidarr/options", "", cfg.APIKey); res.Code != http.StatusBadRequest {
+		t.Fatalf("invalid type: got %d, want 400", res.Code)
+	}
+	if res := onboardingRequest(srv, "GET", "/api/v1/servarr/radarr/options", "", cfg.APIKey); res.Code != http.StatusBadRequest {
+		t.Fatalf("unconfigured radarr: got %d, want 400", res.Code)
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 outbound calls for rejected requests, got %d", calls)
+	}
+
+	// First GET populates the cache
+	res := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"HD"`) || calls != 3 {
+		t.Fatalf("first fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// Second GET within 15m TTL serves cached response without outbound requests
+	profileName = "UHD"
+	now = now.Add(14 * time.Minute)
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"HD"`) || calls != 3 {
+		t.Fatalf("cached fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// ?refresh=true bypasses cache and updates it
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options?refresh=true", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"UHD"`) || calls != 6 {
+		t.Fatalf("refresh fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// TTL expiry triggers fresh fetch
+	profileName = "Remux"
+	now = now.Add(16 * time.Minute)
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"Remux"`) || calls != 9 {
+		t.Fatalf("expired fetch: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// Failed ?refresh=true evicts stale cache entry
+	failSonarr = true
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options?refresh=true", "", cfg.APIKey)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("failed refresh: code=%d body=%s", res.Code, res.Body.String())
+	}
+	failSonarr = false
+	profileName = "Recovered"
+	prevCalls := calls
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"Recovered"`) || calls != prevCalls+3 {
+		t.Fatalf("post-failure fetch should not serve evicted cache: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+
+	// Updating Sonarr URL/API key via PUT /api/v1/config invalidates the cache
+	profileName = "UpdatedConn"
+	putRes := onboardingRequest(srv, "PUT", "/api/v1/config", `{"sonarrApiKey":"new-sonarr-key"}`, cfg.APIKey)
+	if putRes.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/config: code=%d body=%s", putRes.Code, putRes.Body.String())
+	}
+	prevCalls = calls
+	res = onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"name":"UpdatedConn"`) || calls != prevCalls+3 {
+		t.Fatalf("post-config-update fetch should bypass invalidated cache: code=%d calls=%d body=%s", res.Code, calls, res.Body.String())
+	}
+}
+
+func TestServarrOptionsCache_OutOfOrderFetchDoesNotOverwriteRefresh(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.APIKey = "admin-key"
+	cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr", "saved-sonarr-key"
+	srv := NewServer(cfg, "", nil, nil, nil)
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstQualitySeen bool
+	var mu sync.Mutex
+
+	srv.SetOutboundHTTPClient(&http.Client{Transport: syncTransportFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Path {
+		case "/api/v3/system/status":
+			body = `{"appName":"Sonarr"}`
+		case "/api/v3/qualityprofile":
+			mu.Lock()
+			isFirst := !firstQualitySeen
+			if isFirst {
+				firstQualitySeen = true
+			}
+			mu.Unlock()
+			if isFirst {
+				close(firstStarted)
+				<-releaseFirst
+				body = `[{"id":7,"name":"Stale"}]`
+			} else {
+				body = `[{"id":7,"name":"Refreshed"}]`
+			}
+		case "/api/v3/rootfolder":
+			body = `[{"id":2,"path":"/tv"}]`
+		default:
+			t.Fatalf("unexpected path %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})})
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	}()
+
+	<-firstStarted
+	refreshRes := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options?refresh=true", "", cfg.APIKey)
+	if refreshRes.Code != http.StatusOK || !strings.Contains(refreshRes.Body.String(), `"name":"Refreshed"`) {
+		t.Fatalf("refresh request failed: code=%d body=%s", refreshRes.Code, refreshRes.Body.String())
+	}
+
+	close(releaseFirst)
+	firstRes := <-firstDone
+	if firstRes.Code != http.StatusOK {
+		t.Fatalf("first request failed: code=%d body=%s", firstRes.Code, firstRes.Body.String())
+	}
+
+	cachedRes := onboardingRequest(srv, "GET", "/api/v1/servarr/sonarr/options", "", cfg.APIKey)
+	if cachedRes.Code != http.StatusOK || !strings.Contains(cachedRes.Body.String(), `"name":"Refreshed"`) {
+		t.Fatalf("stale out-of-order fetch overwrote refreshed cache: code=%d body=%s", cachedRes.Code, cachedRes.Body.String())
+	}
+}
+
 func TestOnboardingConfig(t *testing.T) {
 	cfg := config.NewDefault()
 	cfg.APIKey = "admin-key"
@@ -133,13 +302,13 @@ func TestOnboardingConfig(t *testing.T) {
 	const setup = `{
 		"wizardCompleted":true,"sonarrApiKey":"sonarr-secret","sonarrQualityProfileId":7,"sonarrRootFolderPath":"/anime","sonarrMonitorOnAdd":false,
 		"radarrUrl":"http://radarr:7878","radarrApiKey":"radarr-secret","radarrQualityProfileId":11,"radarrRootFolderPath":"/movies","radarrMonitorOnAdd":false,
-		"sonarrSearchOnAdd":true,"radarrSearchOnAdd":true,"syncIntervalHours":8,"firstRunDryRun":true
+		"sonarrSearchOnAdd":true,"radarrSearchOnAdd":true,"syncIntervalHours":8
 	}`
 	for _, tc := range []struct {
 		key   string
 		value string
 	}{
-		{"SYNC__FIRSTRUNDRYRUN", "false"},
+		{"SYNC__INTERVALHOURS", "12"},
 		{"SONARR__SEARCHONADD", "false"},
 		{"RADARR__SEARCHONADD", "false"},
 		{"SONARR__QUALITYPROFILEOVERRIDES__CN", "4"},
