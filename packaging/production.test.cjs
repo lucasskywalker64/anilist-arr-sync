@@ -27,7 +27,7 @@ for (const failedCommand of [null, 0, 1]) {
         '--clean',
         '--fail-fast',
         '--timeout=5h',
-        '--skip=checksum,sign,publish,docker',
+        '--skip=sign,publish,docker',
       ]);
       assert.deepEqual(calls[1], ['go', 'run', './cmd/release', 'stage', 'dist']);
     } else {

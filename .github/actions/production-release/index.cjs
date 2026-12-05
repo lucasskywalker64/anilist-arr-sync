@@ -3,7 +3,7 @@
 const { spawnSync } = require('node:child_process');
 
 for (const [command, args] of [
-  ['goreleaser', ['release', '--config', '.goreleaser.yaml', '--clean', '--fail-fast', '--timeout=5h', '--skip=checksum,sign,publish,docker']],
+  ['goreleaser', ['release', '--config', '.goreleaser.yaml', '--clean', '--fail-fast', '--timeout=5h', '--skip=sign,publish,docker']],
   ['go', ['run', './cmd/release', 'stage', 'dist']],
 ]) {
   const result = spawnSync(command, args, { stdio: 'inherit', env: process.env });

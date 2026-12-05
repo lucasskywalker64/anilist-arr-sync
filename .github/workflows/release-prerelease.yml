@@ -119,7 +119,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          goreleaser release --config .goreleaser.yaml --clean --fail-fast --timeout=30m --skip=checksum,sign,publish,docker
+          goreleaser release --config .goreleaser.yaml --clean --fail-fast --timeout=30m --skip=sign,publish,docker
           if ($LASTEXITCODE -ne 0) { throw 'Pre-release packaging failed' }
           go run ./cmd/release stage dist
           if ($LASTEXITCODE -ne 0) { throw 'Staged artifact verification failed' }
