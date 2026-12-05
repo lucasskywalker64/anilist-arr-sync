@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 )
 
@@ -342,4 +344,86 @@ func TestOnboardingConfig(t *testing.T) {
 	if !strings.Contains(loaded.Body.String(), `"sonarrApiKey":"******"`) || strings.Contains(loaded.Body.String(), "sonarr-secret") {
 		t.Fatalf("GET /config did not mask the Sonarr key: %s", loaded.Body)
 	}
+}
+
+func TestAniListTestEndpoint_ReusesSharedClientAndMapsErrors(t *testing.T) {
+	t.Run("429_returns_429_fast_and_shares_cooldown", func(t *testing.T) {
+		var calls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer upstream.Close()
+
+		cfg := config.NewDefault()
+		cfg.APIKey = "admin-key"
+		srv := NewServer(cfg, "", nil, nil, nil)
+		shared := anilist.NewClient(upstream.URL, anilist.WithRateLimit(60000))
+		srv.SetAniListClient(shared)
+
+		start := time.Now()
+		res := onboardingRequest(srv, "POST", "/api/v1/anilist/test", `{"username":"viewer"}`, cfg.APIKey)
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("expected fast 429 fail-fast, took %v", time.Since(start))
+		}
+		if res.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429 (body: %s)", res.Code, res.Body.String())
+		}
+		if res.Header().Get("Retry-After") == "" {
+			t.Fatalf("expected Retry-After header on 429 response")
+		}
+		if !strings.Contains(strings.ToLower(res.Body.String()), "rate") {
+			t.Fatalf("expected rate-limit error message, got %s", res.Body.String())
+		}
+
+		// Second call should reuse the same shared client cooldown without hitting upstream again.
+		res2 := onboardingRequest(srv, "POST", "/api/v1/anilist/test", `{"username":"viewer"}`, cfg.APIKey)
+		if res2.Code != http.StatusTooManyRequests {
+			t.Fatalf("second status = %d, want 429 (body: %s)", res2.Code, res2.Body.String())
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 upstream call via shared client cooldown, got %d", calls.Load())
+		}
+	})
+
+	t.Run("403_outage_maps_to_503_with_message", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"errors":[{"message":"The AniList API has been temporarily disabled.","status":403}]}`))
+		}))
+		defer upstream.Close()
+
+		cfg := config.NewDefault()
+		cfg.APIKey = "admin-key"
+		srv := NewServer(cfg, "", nil, nil, nil)
+		srv.SetAniListClient(anilist.NewClient(upstream.URL, anilist.WithRateLimit(60000)))
+
+		res := onboardingRequest(srv, "POST", "/api/v1/anilist/test", `{"username":"viewer"}`, cfg.APIKey)
+		if res.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (body: %s)", res.Code, res.Body.String())
+		}
+		if !strings.Contains(res.Body.String(), "temporarily disabled") {
+			t.Fatalf("expected outage message in body, got %s", res.Body.String())
+		}
+	})
+
+	t.Run("502_maps_to_503", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html>Bad Gateway</html>"))
+		}))
+		defer upstream.Close()
+
+		cfg := config.NewDefault()
+		cfg.APIKey = "admin-key"
+		srv := NewServer(cfg, "", nil, nil, nil)
+		srv.SetAniListClient(anilist.NewClient(upstream.URL, anilist.WithRateLimit(60000), anilist.WithMaxRetries(0)))
+
+		res := onboardingRequest(srv, "POST", "/api/v1/anilist/test", `{"username":"viewer"}`, cfg.APIKey)
+		if res.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (body: %s)", res.Code, res.Body.String())
+		}
+	})
 }

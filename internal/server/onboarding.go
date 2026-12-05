@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +20,29 @@ import (
 
 // SetOutboundHTTPClient installs the runtime's outbound transport before serving requests.
 func (s *Server) SetOutboundHTTPClient(client *http.Client) {
+	s.anilistClientMu.Lock()
 	s.outboundHTTPClient = client
+	if !s.anilistClientInjected {
+		s.anilistClient = nil
+	}
+	s.anilistClientMu.Unlock()
+}
+
+// SetAniListClient installs the shared AniList client before serving requests.
+func (s *Server) SetAniListClient(client *anilist.Client) {
+	s.anilistClientMu.Lock()
+	s.anilistClient = client
+	s.anilistClientInjected = client != nil
+	s.anilistClientMu.Unlock()
+}
+
+func (s *Server) getAniListClient() *anilist.Client {
+	s.anilistClientMu.Lock()
+	defer s.anilistClientMu.Unlock()
+	if s.anilistClient == nil {
+		s.anilistClient = anilist.NewClient("", anilist.WithHTTPClient(s.outboundHTTPClient))
+	}
+	return s.anilistClient
 }
 
 // SetSyncPreparation installs the mapping prerequisite before serving requests.
@@ -71,12 +94,23 @@ func (s *Server) handleTestAniList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	client := anilist.NewClient("", anilist.WithHTTPClient(s.outboundHTTPClient))
-	profile, err := client.FetchProfile(ctx, username)
+	profile, err := s.getAniListClient().FetchProfile(ctx, username)
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, anilist.ErrProfileNotFound) {
+		switch {
+		case errors.Is(err, anilist.ErrProfileNotFound):
 			status = http.StatusNotFound
+		case errors.Is(err, anilist.ErrRateLimited):
+			status = http.StatusTooManyRequests
+			if rlErr, ok := errors.AsType[*anilist.RateLimitError](err); ok && rlErr.RetryAfter > 0 {
+				secs := max(1, int(rlErr.RetryAfter.Round(time.Second).Seconds()))
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+			}
+		default:
+			if apiErr, ok := errors.AsType[*anilist.APIError](err); ok &&
+				(apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode >= http.StatusInternalServerError) {
+				status = http.StatusServiceUnavailable
+			}
 		}
 		s.writeJSONError(w, status, err.Error())
 		return

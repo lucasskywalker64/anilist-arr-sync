@@ -97,6 +97,7 @@ func bootstrap(ctx context.Context, o options, paths runtimePaths) (*appRuntime,
 		return func() { backups.UpdateSettings(dir, next.BackupRetention) }, nil
 	})
 	srv.SetOutboundHTTPClient(client)
+	srv.SetAniListClient(al)
 	srv.SetListenerOverrides(portOverride, bindOverride)
 	srv.SetVersion(version)
 	srv.SetBuildCommit(commit)

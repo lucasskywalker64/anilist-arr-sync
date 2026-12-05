@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2082,59 +2083,40 @@ func TestSync_WatchlistStatusReconciliation(t *testing.T) {
 		return nil
 	})
 
-	// Setup mock AniList
-	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		q, _ := body["query"].(string)
-
+	// Setup mock AniList returning the user's collection in a single traversal:
+	// 101 -> COMPLETED
+	// 102 -> DROPPED
+	// 103 -> PAUSED
+	// 104 -> missing entirely
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-
-		// Overview query returns:
-		// 101 -> COMPLETED
-		// 102 -> DROPPED
-		// 103 -> PAUSED
-		// 104 -> missing entirely
-		if strings.Contains(q, "mediaId") {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": map[string]any{
-					"MediaListCollection": map[string]any{
-						"hasNextChunk": false,
-						"lists": []map[string]any{
-							{
-								"name":   "Completed",
-								"status": "COMPLETED",
-								"entries": []map[string]any{
-									{"id": 1, "mediaId": 101, "status": "COMPLETED", "progress": 12},
-								},
-							},
-							{
-								"name":   "Dropped",
-								"status": "DROPPED",
-								"entries": []map[string]any{
-									{"id": 2, "mediaId": 102, "status": "DROPPED", "progress": 3},
-								},
-							},
-							{
-								"name":   "Paused",
-								"status": "PAUSED",
-								"entries": []map[string]any{
-									{"id": 3, "mediaId": 103, "status": "PAUSED", "progress": 5},
-								},
-							},
-						},
-					},
-				},
-			})
-			return
-		}
-
-		// Watchlist query for CURRENT returns empty
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{
 				"MediaListCollection": map[string]any{
 					"hasNextChunk": false,
-					"lists":        []map[string]any{},
+					"lists": []map[string]any{
+						{
+							"name":   "Completed",
+							"status": "COMPLETED",
+							"entries": []map[string]any{
+								{"id": 1, "status": "COMPLETED", "progress": 12, "media": map[string]any{"id": 101, "format": "TV", "status": "FINISHED"}},
+							},
+						},
+						{
+							"name":   "Dropped",
+							"status": "DROPPED",
+							"entries": []map[string]any{
+								{"id": 2, "status": "DROPPED", "progress": 3, "media": map[string]any{"id": 102, "format": "TV", "status": "FINISHED"}},
+							},
+						},
+						{
+							"name":   "Paused",
+							"status": "PAUSED",
+							"entries": []map[string]any{
+								{"id": 3, "status": "PAUSED", "progress": 5, "media": map[string]any{"id": 103, "format": "TV", "status": "FINISHED"}},
+							},
+						},
+					},
 				},
 			},
 		})
@@ -2934,4 +2916,183 @@ func TestSync_WatchedEpisodeUnmonitoringAndPruning(t *testing.T) {
 			t.Errorf("expected files 501, 502, 503 deleted exactly once, got %v", appliedDeleteFiles)
 		}
 	})
+}
+
+func TestSync_SingleAniListFetchWhenSyncedMediaEmpty(t *testing.T) {
+	db := setupTestDB(t)
+	var mu sync.Mutex
+	var requestCount int
+	var capturedStatusIn []anilist.MediaListStatus
+
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Variables struct {
+				StatusIn []anilist.MediaListStatus `json:"statusIn"`
+			} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		mu.Lock()
+		requestCount++
+		capturedStatusIn = req.Variables.StatusIn
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
+	}))
+	defer alSrv.Close()
+
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "emptyuser"
+	cfg.AniListTvStatus = "CURRENT"
+	cfg.AniListMovieStatus = "CURRENT"
+
+	orc := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL, anilist.WithRateLimit(60000)), nil, nil)
+	report, err := orc.Sync(context.Background(), orchestrator.TriggerManualWeb)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if report.Status != orchestrator.SyncStatusSuccess {
+		t.Fatalf("unexpected status %s: %v", report.Status, report.Errors)
+	}
+	mu.Lock()
+	gotCount := requestCount
+	gotStatuses := capturedStatusIn
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("expected exactly 1 AniList request when synced_media is empty, got %d", gotCount)
+	}
+	if !slices.Equal(gotStatuses, []anilist.MediaListStatus{anilist.StatusCurrent}) {
+		t.Fatalf("expected filtered statusIn=[CURRENT], got %v", gotStatuses)
+	}
+}
+
+func TestSync_SingleUnfilteredFetchReconcilesAndFiltersInMemory(t *testing.T) {
+	db := setupTestDB(t)
+	if err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		for _, id := range []int{101, 102, 103, 104} {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO synced_media (anilist_id, media_type, title_romaji, anilist_status, target_service, monitored_status)
+				VALUES (?, 'SERIES', 'Seeded', 'CURRENT', 'SONARR', 'MONITORED')
+			`, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed synced_media: %v", err)
+	}
+
+	var mu sync.Mutex
+	var requestCount int
+	var capturedStatusIn []anilist.MediaListStatus
+
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Variables struct {
+				StatusIn []anilist.MediaListStatus `json:"statusIn"`
+			} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		mu.Lock()
+		requestCount++
+		capturedStatusIn = req.Variables.StatusIn
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"MediaListCollection": map[string]any{
+					"hasNextChunk": false,
+					"lists": []map[string]any{
+						{
+							"name":   "Completed",
+							"status": "COMPLETED",
+							"entries": []map[string]any{
+								{"id": 1, "status": "COMPLETED", "media": map[string]any{"id": 101, "format": "TV", "status": "FINISHED", "title": map[string]any{"romaji": "Completed Show"}}},
+							},
+						},
+						{
+							"name":   "Watching",
+							"status": "CURRENT",
+							"entries": []map[string]any{
+								{"id": 2, "status": "CURRENT", "media": map[string]any{"id": 102, "format": "TV", "status": "NOT_YET_RELEASED", "title": map[string]any{"romaji": "Unreleased Show"}}},
+								{"id": 5, "status": "CURRENT", "media": map[string]any{"id": 105, "format": "TV", "status": "RELEASING", "title": map[string]any{"romaji": "New Active Show"}}},
+							},
+						},
+						{
+							"name":   "Paused",
+							"status": "PAUSED",
+							"entries": []map[string]any{
+								{"id": 3, "status": "PAUSED", "media": map[string]any{"id": 103, "format": "TV", "status": "FINISHED", "title": map[string]any{"romaji": "Paused Show"}}},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer alSrv.Close()
+
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "reconcileuser"
+	cfg.AniListTvStatus = "CURRENT"
+	cfg.AniListMovieStatus = "CURRENT"
+	cfg.AniListIncludeUnreleased = false
+
+	orc := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL, anilist.WithRateLimit(60000)), nil, nil)
+	report, err := orc.Sync(context.Background(), orchestrator.TriggerManualWeb)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if report.Status != orchestrator.SyncStatusSuccess {
+		t.Fatalf("unexpected status %s: %v", report.Status, report.Errors)
+	}
+	mu.Lock()
+	gotCount := requestCount
+	gotStatuses := capturedStatusIn
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("expected single consolidated AniList request, got %d", gotCount)
+	}
+	if len(gotStatuses) != 0 {
+		t.Fatalf("expected unfiltered AniList fetch (no statusIn), got %v", gotStatuses)
+	}
+	if report.ItemsScanned != 1 {
+		t.Fatalf("expected ItemsScanned = 1 (only released CURRENT item 105), got %d", report.ItemsScanned)
+	}
+
+	statuses := make(map[int]string)
+	if err := db.Read(context.Background(), func(ctx context.Context, q storage.Querier) error {
+		rows, err := q.QueryContext(ctx, "SELECT anilist_id, anilist_status FROM synced_media")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id int
+			var st string
+			if err := rows.Scan(&id, &st); err != nil {
+				return err
+			}
+			statuses[id] = st
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatalf("query synced_media: %v", err)
+	}
+
+	want := map[int]string{
+		101: "COMPLETED",
+		102: "CURRENT", // unreleased item must NOT be marked REMOVED
+		103: "PAUSED",
+		104: "REMOVED",
+		105: "CURRENT",
+	}
+	for id, wantSt := range want {
+		if statuses[id] != wantSt {
+			t.Errorf("synced_media[%d].anilist_status = %q, want %q", id, statuses[id], wantSt)
+		}
+	}
 }

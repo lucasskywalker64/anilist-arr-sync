@@ -465,23 +465,20 @@ func TestCleanup_StagedFileScopeChanges(t *testing.T) {
 func TestCleanup_OverviewErrorRecordedOnce(t *testing.T) {
 	o, _ := newCleanupTest(t)
 	o.cfg.AniListUsername = "user"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Query string `json:"query"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		w.Header().Set("Content-Type", "application/json")
-		if strings.Contains(req.Query, "mediaId") {
-			http.Error(w, "overview failure", http.StatusUnauthorized)
-			return
-		}
-		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"lists":[],"hasNextChunk":false}}}`))
+	if err := o.db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO synced_media (anilist_id, media_type, title_romaji, anilist_status) VALUES (1, 'SERIES', 'Seeded', 'CURRENT')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "anilist failure", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
-	o.al = anilist.NewClient(srv.URL)
+	o.al = anilist.NewClient(srv.URL, anilist.WithRateLimit(60000))
 	report, err := o.Sync(context.Background(), TriggerManualWeb)
-	if err != nil || len(report.Errors) != 1 {
-		t.Fatalf("expected one error, got %v %v", report, err)
+	if err == nil || report == nil || len(report.Errors) != 1 {
+		t.Fatalf("expected one recorded error on AniList failure, got %v %v", report, err)
 	}
 }
 

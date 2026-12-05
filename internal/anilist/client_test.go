@@ -3,6 +3,7 @@ package anilist_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1278,4 +1279,374 @@ func TestFetchWatchlist_UnmarshalsUpdatedAt(t *testing.T) {
 	if entries[1].UpdatedAt != 0 {
 		t.Errorf("entries[1].UpdatedAt = %d, want 0", entries[1].UpdatedAt)
 	}
+}
+
+func TestFetchWatchlist_AdaptsPacingFromRateLimitLimitHeader(t *testing.T) {
+	var mu sync.Mutex
+	var requestTimes []time.Time
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		requestTimes = append(requestTimes, time.Now())
+		n := len(requestTimes)
+		mu.Unlock()
+
+		// Report nominal 90 RPM -> client should scale up from 25 RPM (2.4s) to 76 RPM (~789ms).
+		w.Header().Set("X-RateLimit-Limit", "90")
+		w.Header().Set("X-RateLimit-Remaining", "89")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"MediaListCollection": map[string]any{
+					"hasNextChunk": n < 2,
+					"lists":        []map[string]any{},
+				},
+			},
+		})
+	}))
+	defer server.Close()
+
+	client := anilist.NewClient(server.URL)
+	if _, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requestTimes) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(requestTimes))
+	}
+	gap := requestTimes[1].Sub(requestTimes[0])
+	if gap < 700*time.Millisecond || gap > 1500*time.Millisecond {
+		t.Fatalf("expected adapted gap ~789ms (not 2.4s default), got %v", gap)
+	}
+}
+
+func TestFetchWatchlist_ProactivelyWaitsWhenRemainingZeroWithReset(t *testing.T) {
+	var mu sync.Mutex
+	var requestTimes []time.Time
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		requestTimes = append(requestTimes, time.Now())
+		n := len(requestTimes)
+		mu.Unlock()
+
+		if n == 1 {
+			w.Header().Set("X-RateLimit-Limit", "30")
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", time.Now().Add(2*time.Second).Unix()))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"MediaListCollection": map[string]any{
+					"hasNextChunk": n < 2,
+					"lists":        []map[string]any{},
+				},
+			},
+		})
+	}))
+	defer server.Close()
+
+	client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000))
+	if _, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requestTimes) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(requestTimes))
+	}
+	gap := requestTimes[1].Sub(requestTimes[0])
+	if gap < 900*time.Millisecond {
+		t.Fatalf("expected proactive pause until X-RateLimit-Reset (>=900ms), got %v", gap)
+	}
+}
+
+func TestFetchWatchlist_HandlesHTTP429WithRateLimitResetFallback(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", time.Now().Add(2*time.Second).Unix()))
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
+	}))
+	defer server.Close()
+
+	client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000), anilist.WithBackoffBase(10*time.Millisecond))
+	start := time.Now()
+	_, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+	}
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("expected wait from X-RateLimit-Reset (>=900ms), got %v", elapsed)
+	}
+}
+
+func TestFetchWatchlist_HTTP429FailsFastOnShortDeadlineAndSharesCooldown(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000))
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel1()
+	start := time.Now()
+	_, err := client.FetchWatchlist(ctx1, anilist.WatchlistFilter{Username: "testuser"})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, anilist.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited, got %v", err)
+	}
+	var rlErr *anilist.RateLimitError
+	if !errors.As(err, &rlErr) || rlErr.RetryAfter < 55*time.Second {
+		t.Fatalf("expected RateLimitError with ~60s RetryAfter, got %#v", err)
+	}
+	if elapsed > 150*time.Millisecond {
+		t.Fatalf("expected fast fail before 200ms deadline, took %v", elapsed)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", calls.Load())
+	}
+
+	// Second call on the same shared client should fail fast from the shared limiter cooldown without hitting upstream.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel2()
+	_, err2 := client.FetchWatchlist(ctx2, anilist.WatchlistFilter{Username: "testuser"})
+	if !errors.Is(err2, anilist.ErrRateLimited) {
+		t.Fatalf("expected second call to fail fast with ErrRateLimited, got %v", err2)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected shared cooldown to prevent second upstream call, got %d calls", calls.Load())
+	}
+}
+
+func TestFetchWatchlist_RetriesTransient5xxWithBoundedCap(t *testing.T) {
+	for _, statusCode := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		t.Run(fmt.Sprintf("recovers_after_%d", statusCode), func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if attempts.Add(1) <= 2 {
+					w.WriteHeader(statusCode)
+					_, _ = w.Write([]byte("<html>edge error</html>"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
+			}))
+			defer server.Close()
+
+			client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000), anilist.WithBackoffBase(5*time.Millisecond))
+			if _, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"}); err != nil {
+				t.Fatalf("expected recovery after transient %d, got %v", statusCode, err)
+			}
+			if attempts.Load() != 3 {
+				t.Fatalf("expected 3 attempts (1 initial + 2 retries), got %d", attempts.Load())
+			}
+		})
+	}
+
+	t.Run("caps_persistent_500_at_two_retries", func(t *testing.T) {
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000), anilist.WithBackoffBase(5*time.Millisecond))
+		_, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"})
+		if err == nil {
+			t.Fatal("expected error on persistent 500")
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("expected 3 attempts (1 initial + 2 retries), got %d", attempts.Load())
+		}
+	})
+
+	t.Run("max_retries_zero_disables_5xx_retries", func(t *testing.T) {
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer server.Close()
+
+		client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000), anilist.WithMaxRetries(0))
+		_, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"})
+		if err == nil {
+			t.Fatal("expected error on 502 with maxRetries=0")
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 1 attempt with maxRetries=0, got %d", attempts.Load())
+		}
+	})
+}
+
+func TestMediaListCollectionQueriesPassPerChunk500(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	var perChunks []float64
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		mu.Lock()
+		queries = append(queries, body.Query)
+		if pc, ok := body.Variables["perChunk"].(float64); ok {
+			perChunks = append(perChunks, pc)
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
+	}))
+	defer server.Close()
+
+	client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000))
+	if _, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"}); err != nil {
+		t.Fatalf("FetchWatchlist error: %v", err)
+	}
+	if _, err := client.FetchUserMediaListOverview(context.Background(), "testuser"); err != nil {
+		t.Fatalf("FetchUserMediaListOverview error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 || len(perChunks) != 2 {
+		t.Fatalf("expected 2 queries with perChunk variable, got queries=%d perChunks=%v", len(queries), perChunks)
+	}
+	for i := range 2 {
+		if !strings.Contains(queries[i], "perChunk: $perChunk") {
+			t.Errorf("query %d missing perChunk: $perChunk:\n%s", i, queries[i])
+		}
+		if perChunks[i] != 500 {
+			t.Errorf("query %d perChunk = %v, want 500", i, perChunks[i])
+		}
+	}
+}
+
+func TestNon200GraphQLErrorParsing(t *testing.T) {
+	t.Run("403_json_outage_message_surfaced", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"errors":[{"message":"The AniList API has been temporarily disabled due to severe stability issues.","status":403}],"data":null}`))
+		}))
+		defer server.Close()
+
+		client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000))
+		_, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"})
+		var apiErr *anilist.APIError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("expected *anilist.APIError, got %T (%v)", err, err)
+		}
+		if apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("StatusCode = %d, want 403", apiErr.StatusCode)
+		}
+		if !strings.Contains(err.Error(), "temporarily disabled") {
+			t.Fatalf("expected outage message in error, got %q", err.Error())
+		}
+
+		_, ovErr := client.FetchUserMediaListOverview(context.Background(), "testuser")
+		if !strings.Contains(ovErr.Error(), "temporarily disabled") {
+			t.Fatalf("expected outage message in overview error, got %q", ovErr.Error())
+		}
+	})
+
+	t.Run("403_html_body_falls_back_to_status_code", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<html><body>Access denied</body></html>`))
+		}))
+		defer server.Close()
+
+		client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000))
+		_, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{Username: "testuser"})
+		var apiErr *anilist.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected *anilist.APIError(403), got %v", err)
+		}
+		if !strings.Contains(err.Error(), "403") {
+			t.Fatalf("expected status code 403 in error, got %q", err.Error())
+		}
+	})
+}
+
+func TestFetchProfile_SurfacesRateLimitAndOutageErrors(t *testing.T) {
+	t.Run("429_preserves_ErrRateLimited", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer server.Close()
+
+		client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000), anilist.WithMaxRetries(0))
+		_, err := client.FetchProfile(context.Background(), "viewer")
+		if !errors.Is(err, anilist.ErrRateLimited) {
+			t.Fatalf("expected ErrRateLimited, got %v", err)
+		}
+		var rlErr *anilist.RateLimitError
+		if !errors.As(err, &rlErr) || rlErr.RetryAfter != 45*time.Second {
+			t.Fatalf("expected RateLimitError(45s), got %#v", err)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "could not reach") {
+			t.Fatalf("rate limit error should not be masked as reachability error: %q", err.Error())
+		}
+	})
+
+	t.Run("403_outage_surfaces_graphql_message", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"errors":[{"message":"The AniList API has been temporarily disabled.","status":403}]}`))
+		}))
+		defer server.Close()
+
+		client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000))
+		_, err := client.FetchProfile(context.Background(), "viewer")
+		var apiErr *anilist.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected *anilist.APIError(403), got %v", err)
+		}
+		if !strings.Contains(err.Error(), "temporarily disabled") {
+			t.Fatalf("expected outage message, got %q", err.Error())
+		}
+	})
+
+	t.Run("502_html_returns_APIError", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html>Bad Gateway</html>"))
+		}))
+		defer server.Close()
+
+		client := anilist.NewClient(server.URL, anilist.WithRateLimit(60000), anilist.WithMaxRetries(0))
+		_, err := client.FetchProfile(context.Background(), "viewer")
+		var apiErr *anilist.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected *anilist.APIError(502), got %v", err)
+		}
+	})
 }

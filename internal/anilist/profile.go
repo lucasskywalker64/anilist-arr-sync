@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // ErrProfileNotFound indicates that the requested AniList user does not exist.
@@ -30,6 +31,17 @@ func (c *Client) FetchProfile(ctx context.Context, username string) (Profile, er
 }`
 	resp, err := c.query(ctx, map[string]any{"query": query, "variables": map[string]string{"username": username}})
 	if err != nil {
+		if rlErr, ok := errors.AsType[*RateLimitError](err); ok {
+			msg := "AniList is rate-limiting requests. Try again shortly."
+			if secs := int(rlErr.RetryAfter.Round(time.Second).Seconds()); secs > 0 {
+				msg = fmt.Sprintf("AniList is rate-limiting requests. Try again in %d seconds.", secs)
+			}
+			return Profile{}, &RateLimitError{
+				RetryAfter: rlErr.RetryAfter,
+				Message:    msg,
+				Err:        rlErr,
+			}
+		}
 		return Profile{}, errors.New("could not reach AniList")
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -37,7 +49,7 @@ func (c *Client) FetchProfile(ctx context.Context, username string) (Profile, er
 		return Profile{}, ErrProfileNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Profile{}, fmt.Errorf("AniList returned HTTP %d", resp.StatusCode)
+		return Profile{}, parseHTTPError(resp)
 	}
 	var result struct {
 		Data struct {
