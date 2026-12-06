@@ -53,6 +53,8 @@ type Result struct {
 	TitleOverride  string
 	Diverted       bool
 	DivertReason   string
+	ReviewID       int64
+	NewlyQueued    bool
 }
 
 // Resolver coordinates two-tier entity resolution and review queue diversion.
@@ -228,6 +230,8 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 	posterURL := media.CoverImageURL()
 	countryOfOrigin := strings.ToUpper(strings.TrimSpace(media.CountryOfOrigin))
 
+	var reviewID int64
+	var newlyQueued bool
 	err = r.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var exists int
 		checkErr := tx.QueryRowContext(ctx, `
@@ -249,14 +253,21 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 			return checkErr
 		}
 
-		_, writeErr := tx.ExecContext(ctx, `
+		res, writeErr := tx.ExecContext(ctx, `
 			INSERT INTO review_queue (
 				anilist_id, media_type, title_romaji, title_english,
 				release_year, poster_url, candidates_json, reason, status, country_of_origin
 			)
 			VALUES (?, ?, ?, ?, ?, ?, '[]', ?, 'PENDING', ?);
 		`, media.ID, queueMediaType, titleRomaji, titleEnglish, media.StartDate.Year, posterURL, reason, countryOfOrigin)
-		return writeErr
+		if writeErr != nil {
+			return writeErr
+		}
+		newlyQueued = true
+		if id, idErr := res.LastInsertId(); idErr == nil {
+			reviewID = id
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("resolver: failed to divert to review_queue: %w", err)
@@ -267,5 +278,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 		Resolved:     false,
 		Diverted:     true,
 		DivertReason: reason,
+		ReviewID:     reviewID,
+		NewlyQueued:  newlyQueued,
 	}, nil
 }

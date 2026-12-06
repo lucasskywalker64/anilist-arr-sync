@@ -310,3 +310,45 @@ export interface LogFileItem {
   lastModified: string;
   url: string;
 }
+
+export type ActivityEventType =
+  | 'ADDED'
+  | 'MONITORED'
+  | 'UNMONITORED'
+  | 'DELETED'
+  | 'STAGED_REJECTED'
+  | 'QUEUED_FOR_REVIEW'
+  | 'REVIEW_RESOLVED'
+  | 'IGNORED'
+  | 'UNIGNORED'
+  | 'OVERRIDE_SAVED'
+  | 'OVERRIDE_DELETED';
+
+export type ActivityTriggerType = 'SCHEDULED' | 'MANUAL' | 'CLI' | 'USER';
+
+export type ActivityTargetService = 'SONARR' | 'RADARR' | 'NONE';
+
+export interface ActivityRecord {
+  id: number;
+  occurredAt: string;
+  eventType: ActivityEventType | string;
+  triggerType: ActivityTriggerType | string;
+  syncRunId?: number | null;
+  anilistId?: number | null;
+  titleRomaji: string;
+  titleEnglish?: string | null;
+  mediaType?: 'MOVIE' | 'SERIES' | string;
+  targetService: ActivityTargetService | string;
+  tvdbId?: number | null;
+  tmdbId?: number | null;
+  servarrId?: number | null;
+  reason: string;
+  details?: Record<string, unknown>;
+}
+
+export interface ActivityPage {
+  page: number;
+  pageSize: number;
+  totalRecords: number;
+  records: ActivityRecord[];
+}

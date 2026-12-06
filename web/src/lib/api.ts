@@ -22,6 +22,7 @@ import type {
   ServarrConnectionOptions,
   LogEventPage,
   LogFileItem,
+  ActivityPage,
 } from './types';
 
 import { writable } from 'svelte/store';
@@ -250,6 +251,23 @@ export const api = {
 
   async getSyncHistory(): Promise<SyncHistoryItem[]> {
     return request('/api/v1/sync/history');
+  },
+
+  async getActivityHistory(params?: {
+    page?: number;
+    pageSize?: number;
+    eventType?: string;
+    target?: string;
+    search?: string;
+  }): Promise<ActivityPage> {
+    const searchParams = new URLSearchParams();
+    if (params?.page) searchParams.set('page', String(params.page));
+    if (params?.pageSize) searchParams.set('pageSize', String(params.pageSize));
+    if (params?.eventType) searchParams.set('eventType', params.eventType);
+    if (params?.target) searchParams.set('target', params.target);
+    if (params?.search && params.search.trim()) searchParams.set('search', params.search.trim());
+    const qs = searchParams.toString();
+    return request<ActivityPage>(`/api/v1/activity/history${qs ? `?${qs}` : ''}`);
   },
 
   // Review Queue
