@@ -78,7 +78,7 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	}
 	c, err := e.discover(ctx, cfg.UpdateBranch)
 	if err != nil {
-		logging.Component("updater").Warn("update discovery failed", "channel", cfg.UpdateBranch, "err", err)
+		logging.Component("updater").Warn("update discovery failed", "channel", cfg.UpdateBranch, "err", logging.RedactError(err, false))
 		s.Reason = err.Error()
 		return s, nil, err
 	}
@@ -118,7 +118,7 @@ func (e *Engine) Apply(ctx context.Context) (applyErr error) {
 	defer e.mu.Unlock()
 	defer func() {
 		if applyErr != nil {
-			logging.Component("updater").Error("update apply failed", "err", applyErr)
+			logging.Component("updater").Error("update apply failed", "err", logging.RedactError(applyErr, false))
 		}
 	}()
 	s, c, err := e.status(ctx)

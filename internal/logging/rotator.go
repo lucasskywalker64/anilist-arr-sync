@@ -183,7 +183,10 @@ func (rf *RotatingFile) rotateLocked() error {
 		return rf.truncateActiveLocked()
 	}
 
-	archivePath := rf.nextArchivePathLocked()
+	archivePath, err := rf.nextArchivePathLocked()
+	if err != nil {
+		return err
+	}
 	active := rf.activePath()
 
 	if err := rf.file.Close(); err != nil {
@@ -216,19 +219,41 @@ func (rf *RotatingFile) rotateLocked() error {
 	return nil
 }
 
-func (rf *RotatingFile) nextArchivePathLocked() string {
+func (rf *RotatingFile) nextArchivePathLocked() (string, error) {
 	ts := rf.nowFn().UTC().Format("2006-01-02T15-04-05Z")
 	base := "anilist-arr-sync-" + ts
-	candidate := filepath.Join(rf.dir, base+".log")
-	if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
-		return candidate
+
+	entries, err := os.ReadDir(rf.dir)
+	if err != nil {
+		return "", fmt.Errorf("logging: read log directory for rotation: %w", err)
 	}
-	for i := 1; ; i++ {
-		candidate = filepath.Join(rf.dir, fmt.Sprintf("%s.%d.log", base, i))
-		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
-			return candidate
+
+	found := false
+	maxSeq := -1
+	for _, entry := range entries {
+		name := entry.Name()
+		m := rotatedLogPattern.FindStringSubmatch(name)
+		if len(m) != 3 || m[1] != ts {
+			continue
+		}
+		seq := 0
+		if m[2] != "" {
+			parsed, parseErr := strconv.Atoi(m[2])
+			if parseErr != nil {
+				continue
+			}
+			seq = parsed
+		}
+		found = true
+		if seq > maxSeq {
+			maxSeq = seq
 		}
 	}
+
+	if !found {
+		return filepath.Join(rf.dir, base+".log"), nil
+	}
+	return filepath.Join(rf.dir, fmt.Sprintf("%s.%d.log", base, maxSeq+1)), nil
 }
 
 // UpdateLimits updates rotation limits and immediately prunes excess rotated archives.

@@ -62,7 +62,7 @@
 
   $: totalEventPages = Math.max(1, Math.ceil(eventsTotal / eventsPageSize));
 
-  async function loadData() {
+  async function loadData(targetEventsPage = eventsPage): Promise<void> {
     const requestId = ++latestRequestId;
     loading = true;
     errorMsg = '';
@@ -72,14 +72,19 @@
         if (requestId === latestRequestId) health = result;
       } else if (subTab === 'events') {
         const result = await api.getLogEvents({
-          page: eventsPage,
+          page: targetEventsPage,
           pageSize: eventsPageSize,
           level: eventsLevelFilter === 'all' ? undefined : eventsLevelFilter,
         });
         if (requestId === latestRequestId) {
-          events = result.records || [];
           eventsTotal = result.totalRecords ?? 0;
-          eventsPage = result.page || 1;
+          const maxPage = Math.max(1, Math.ceil(eventsTotal / eventsPageSize));
+          const returnedPage = result.page || targetEventsPage;
+          if (returnedPage > maxPage) {
+            return loadData(maxPage);
+          }
+          events = result.records || [];
+          eventsPage = returnedPage;
         }
       } else if (subTab === 'backup') {
         const result = await api.getBackups();
@@ -104,15 +109,13 @@
 
   function handleLevelFilterChange(value: string) {
     eventsLevelFilter = value as 'all' | 'info' | 'warn' | 'error';
-    eventsPage = 1;
-    void loadData();
+    void loadData(1);
   }
 
   function goToEventsPage(nextPage: number) {
     const clamped = Math.max(1, Math.min(totalEventPages, nextPage));
     if (clamped === eventsPage) return;
-    eventsPage = clamped;
-    void loadData();
+    void loadData(clamped);
   }
 
   function openEventDetails(item: LogEvent) {
@@ -128,9 +131,8 @@
     try {
       await api.clearLogEvents();
       clearEventsModalOpen = false;
-      eventsPage = 1;
       successMsg = 'Cleared operational events log.';
-      await loadData();
+      await loadData(1);
     } catch (e: any) {
       errorMsg = e.message || 'Failed to clear events';
     } finally {
@@ -231,7 +233,7 @@
       <PageToolbarButton
         label="Refresh"
         disabled={loading}
-        on:click={loadData}
+        on:click={() => loadData()}
       >
         <RefreshCw size={18} class={loading ? 'spinning' : ''} />
       </PageToolbarButton>

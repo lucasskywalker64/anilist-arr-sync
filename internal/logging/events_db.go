@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,24 +55,20 @@ type EventPage struct {
 
 // EventStore persists Info+ operational log events in a dedicated SQLite database.
 type EventStore struct {
-	mu            sync.Mutex
-	db            *sql.DB
-	maxRows       int
-	pruneInterval int
-	inserts       int
-	closed        bool
+	mu       sync.Mutex
+	db       *sql.DB
+	maxRows  int
+	rowCount int
+	closed   bool
 }
 
 // OpenEventStore opens or creates logs.db with WAL mode and initializes the logs table.
-func OpenEventStore(path string, maxRows, pruneInterval int) (*EventStore, error) {
+func OpenEventStore(path string, maxRows, _ int) (*EventStore, error) {
 	if path == "" {
 		return nil, fmt.Errorf("logging: event database path cannot be empty")
 	}
 	if maxRows <= 0 {
 		maxRows = DefaultEventCap
-	}
-	if pruneInterval <= 0 {
-		pruneInterval = DefaultPruneInterval
 	}
 
 	isMemory := path == ":memory:" || strings.HasPrefix(path, "file::memory:") || strings.Contains(path, "mode=memory")
@@ -125,10 +122,23 @@ func OpenEventStore(path string, maxRows, pruneInterval int) (*EventStore, error
 		return nil, fmt.Errorf("logging: initialize logs.db schema: %w", err)
 	}
 
+	var existing int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM logs;`).Scan(&existing); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("logging: count existing logs: %w", err)
+	}
+	if existing > maxRows {
+		if _, err := db.Exec(`DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?);`, maxRows); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("logging: prune logs.db on open: %w", err)
+		}
+		existing = maxRows
+	}
+
 	return &EventStore{
-		db:            db,
-		maxRows:       maxRows,
-		pruneInterval: pruneInterval,
+		db:       db,
+		maxRows:  maxRows,
+		rowCount: existing,
 	}, nil
 }
 
@@ -174,12 +184,14 @@ func (s *EventStore) insert(ts time.Time, level, component, message, errStr stri
 	); err != nil {
 		return
 	}
-	s.inserts++
-	if s.inserts%s.pruneInterval == 0 {
-		_, _ = s.db.Exec(
+	s.rowCount++
+	if s.rowCount > s.maxRows {
+		if _, err := s.db.Exec(
 			`DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?);`,
 			s.maxRows,
-		)
+		); err == nil {
+			s.rowCount = s.maxRows
+		}
 	}
 }
 
@@ -221,6 +233,15 @@ func (s *EventStore) Query(ctx context.Context, q EventQuery) (EventPage, error)
 	}
 	if err != nil {
 		return EventPage{}, fmt.Errorf("logging: count events: %w", err)
+	}
+
+	if total == 0 || page-1 > math.MaxInt/pageSize || (page-1)*pageSize >= total {
+		return EventPage{
+			Page:         page,
+			PageSize:     pageSize,
+			TotalRecords: total,
+			Records:      []Event{},
+		}, nil
 	}
 
 	offset := (page - 1) * pageSize
@@ -283,6 +304,7 @@ func (s *EventStore) Clear(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM logs;`); err != nil {
 		return fmt.Errorf("logging: clear events: %w", err)
 	}
+	s.rowCount = 0
 	return nil
 }
 

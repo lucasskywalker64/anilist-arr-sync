@@ -28,21 +28,28 @@ func ShouldRedactOutboundPath(ctx context.Context) bool {
 }
 
 var sensitiveQueryKeys = map[string]struct{}{
-	"apikey":     {},
-	"api_key":    {},
-	"token":      {},
-	"password":   {},
-	"pass":       {},
-	"secret":     {},
-	"auth":       {},
-	"key":        {},
-	"signature":  {},
-	"sig":        {},
-	"access_key": {},
+	"apikey":               {},
+	"api_key":              {},
+	"token":                {},
+	"access_token":         {},
+	"password":             {},
+	"pass":                 {},
+	"secret":               {},
+	"client_secret":        {},
+	"auth":                 {},
+	"key":                  {},
+	"signature":            {},
+	"sig":                  {},
+	"access_key":           {},
+	"x-amz-signature":      {},
+	"x-amz-credential":     {},
+	"x-amz-security-token": {},
+	"x-goog-signature":     {},
+	"x-goog-credential":    {},
 }
 
 // RedactURL returns a log-safe URL string with userinfo stripped, webhook token paths masked,
-// and sensitive query parameters replaced with [REDACTED].
+// and sensitive query parameters replaced with REDACTED (including semicolon-delimited pairs).
 func RedactURL(u *url.URL) string {
 	if u == nil {
 		return ""
@@ -53,19 +60,41 @@ func RedactURL(u *url.URL) string {
 	cp.RawPath = ""
 
 	if cp.RawQuery != "" {
-		values := cp.Query()
-		changed := false
-		for k := range values {
-			if _, sensitive := sensitiveQueryKeys[strings.ToLower(k)]; sensitive {
-				values.Set(k, "REDACTED")
-				changed = true
-			}
-		}
-		if changed {
-			cp.RawQuery = values.Encode()
-		}
+		cp.RawQuery = redactRawQuery(cp.RawQuery)
 	}
 	return cp.String()
+}
+
+func redactRawQuery(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) && raw[i] != '&' && raw[i] != ';' {
+			continue
+		}
+		seg := raw[start:i]
+		if seg != "" {
+			rawKey, _, hasEq := strings.Cut(seg, "=")
+			key := rawKey
+			if decoded, err := url.QueryUnescape(rawKey); err == nil {
+				key = decoded
+			}
+			if _, sensitive := sensitiveQueryKeys[strings.ToLower(strings.TrimSpace(key))]; sensitive {
+				b.WriteString(rawKey)
+				if hasEq {
+					b.WriteString("=REDACTED")
+				}
+			} else {
+				b.WriteString(seg)
+			}
+		}
+		if i < len(raw) {
+			b.WriteByte(raw[i])
+		}
+		start = i + 1
+	}
+	return b.String()
 }
 
 // RedactURLString parses and redacts a raw URL string for safe logging.

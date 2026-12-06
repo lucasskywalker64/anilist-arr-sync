@@ -489,7 +489,11 @@ func (o *Orchestrator) finishSync(ctx context.Context, report *SyncReport, start
 		"errorCount", len(report.Errors),
 	}
 	if len(report.Errors) > 0 {
-		attrs = append(attrs, "err", strings.Join(report.Errors, "; "))
+		redacted := make([]string, len(report.Errors))
+		for i, msg := range report.Errors {
+			redacted[i] = logging.RedactError(errors.New(msg), false)
+		}
+		attrs = append(attrs, "err", strings.Join(redacted, "; "))
 	}
 	switch report.Status {
 	case SyncStatusFailed:

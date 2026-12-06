@@ -86,13 +86,17 @@ func InitEarly(w io.Writer) {
 // resolves slog.Default on every log call.
 func Component(name string) *slog.Logger {
 	return slog.New(&dynamicDefaultHandler{
-		attrs: []slog.Attr{slog.String("component", name)},
+		ops: []handlerOp{{attrs: []slog.Attr{slog.String("component", name)}}},
 	})
 }
 
+type handlerOp struct {
+	attrs []slog.Attr
+	group string
+}
+
 type dynamicDefaultHandler struct {
-	attrs  []slog.Attr
-	groups []string
+	ops []handlerOp
 }
 
 func (h *dynamicDefaultHandler) resolve() slog.Handler {
@@ -100,11 +104,12 @@ func (h *dynamicDefaultHandler) resolve() slog.Handler {
 	if _, self := base.(*dynamicDefaultHandler); self {
 		return slog.DiscardHandler
 	}
-	if len(h.attrs) > 0 {
-		base = base.WithAttrs(h.attrs)
-	}
-	for _, g := range h.groups {
-		base = base.WithGroup(g)
+	for _, op := range h.ops {
+		if op.group != "" {
+			base = base.WithGroup(op.group)
+		} else if len(op.attrs) > 0 {
+			base = base.WithAttrs(op.attrs)
+		}
 	}
 	return base
 }
@@ -118,26 +123,25 @@ func (h *dynamicDefaultHandler) Handle(ctx context.Context, r slog.Record) error
 }
 
 func (h *dynamicDefaultHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	next := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
-	next = append(next, h.attrs...)
-	next = append(next, attrs...)
-	return &dynamicDefaultHandler{
-		attrs:  next,
-		groups: append([]string(nil), h.groups...),
+	if len(attrs) == 0 {
+		return h
 	}
+	next := make([]handlerOp, 0, len(h.ops)+1)
+	next = append(next, h.ops...)
+	copied := make([]slog.Attr, len(attrs))
+	copy(copied, attrs)
+	next = append(next, handlerOp{attrs: copied})
+	return &dynamicDefaultHandler{ops: next}
 }
 
 func (h *dynamicDefaultHandler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
 	}
-	groups := make([]string, 0, len(h.groups)+1)
-	groups = append(groups, h.groups...)
-	groups = append(groups, name)
-	return &dynamicDefaultHandler{
-		attrs:  append([]slog.Attr(nil), h.attrs...),
-		groups: groups,
-	}
+	next := make([]handlerOp, 0, len(h.ops)+1)
+	next = append(next, h.ops...)
+	next = append(next, handlerOp{group: name})
+	return &dynamicDefaultHandler{ops: next}
 }
 
 // multiHandler fans out records to multiple child handlers.

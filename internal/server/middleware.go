@@ -88,13 +88,14 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 
 		logger := logging.Component("server")
+		safePath := logging.RedactPath(path)
 
 		// 1. API Key authentication via X-Api-Key header
 		reqAPIKey := r.Header.Get("X-Api-Key")
 		apiKey := s.getAPIKey()
 		if reqAPIKey != "" && apiKey != "" {
 			if subtle.ConstantTimeCompare([]byte(reqAPIKey), []byte(apiKey)) == 1 {
-				logger.Log(r.Context(), logging.LevelTrace, "auth allowed via api key", "path", path)
+				logger.Log(r.Context(), logging.LevelTrace, "auth allowed via api key", "path", safePath)
 				ctx := context.WithValue(r.Context(), userContextKey, "apikey_user")
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -103,7 +104,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// 2. Auth disabled globally
 		if s.getAuthRequired() == "Disabled" {
-			logger.Log(r.Context(), logging.LevelTrace, "auth disabled globally", "path", path)
+			logger.Log(r.Context(), logging.LevelTrace, "auth disabled globally", "path", safePath)
 			ctx := context.WithValue(r.Context(), userContextKey, "anonymous")
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
@@ -113,7 +114,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		clientIP := s.getClientIP(r)
 		if logger.Enabled(r.Context(), logging.LevelTrace) {
 			logger.Log(r.Context(), logging.LevelTrace, "resolved client ip via trusted networks",
-				"path", path,
+				"path", safePath,
 				"clientIp", clientIPString(clientIP),
 				"hasForwardedFor", r.Header.Get("X-Forwarded-For") != "",
 			)
@@ -121,7 +122,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if s.getAuthRequired() == "DisabledForLocalAddresses" {
 			local := clientIP != nil && IsLocalIP(clientIP)
 			logger.Log(r.Context(), logging.LevelTrace, "evaluated local address auth bypass",
-				"path", path,
+				"path", safePath,
 				"clientIp", clientIPString(clientIP),
 				"local", local,
 			)
@@ -137,7 +138,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			cookie, err := r.Cookie(sessionCookieName)
 			if err == nil && cookie.Value != "" {
 				if username, ok := s.sessions.Validate(cookie.Value); ok {
-					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via session cookie", "path", path)
+					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via session cookie", "path", safePath)
 					ctx := context.WithValue(r.Context(), userContextKey, username)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
@@ -154,13 +155,13 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 					return q.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE username = ?;", user).Scan(&storedHash)
 				})
 				if err == nil && CheckPassword(pass, storedHash) {
-					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via basic auth", "path", path)
+					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via basic auth", "path", safePath)
 					ctx := context.WithValue(r.Context(), userContextKey, user)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
 				}
 			}
-			logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", path)
+			logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", safePath)
 			w.Header().Set("WWW-Authenticate", `Basic realm="AniList-Arr-Sync"`)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -171,7 +172,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", path)
+		logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", safePath)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]any{

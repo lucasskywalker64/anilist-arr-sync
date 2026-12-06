@@ -83,6 +83,13 @@ func TestLevelsAndTextFormatting(t *testing.T) {
 		if !strings.Contains(buf.String(), " | WARN  | scheduler | tick skipped task=sync") {
 			t.Fatalf("expected dynamic component to route through updated default logger, got: %s", buf.String())
 		}
+
+		// Chained WithGroup().With() must preserve group scope on derived attributes.
+		buf.Reset()
+		comp.WithGroup("req").With("id", 42).Info("handled")
+		if !strings.Contains(buf.String(), " | INFO  | scheduler | handled req.id=42") {
+			t.Fatalf("expected WithGroup().With() to scope attribute under req.id, got: %s", buf.String())
+		}
 	})
 }
 
@@ -95,10 +102,11 @@ func TestRotatingFileAndAllowlist(t *testing.T) {
 	}
 	defer func() { _ = rf.Close() }()
 
-	// Write enough bytes to trigger 3 rotations in the same second -> collision suffixes + retention cap 2.
-	for range 4 {
-		if _, err := rf.Write([]byte(strings.Repeat("a", 45) + "\n")); err != nil {
-			t.Fatalf("Write: %v", err)
+	// Write enough bytes to trigger 4 rotations in the same second -> monotonic sequences (.log, .1.log, .2.log, .3.log) with retention cap 2.
+	for i := range 5 {
+		payload := strings.Repeat(string(rune('a'+i)), 45) + "\n"
+		if _, err := rf.Write([]byte(payload)); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
 		}
 	}
 
@@ -118,9 +126,16 @@ func TestRotatingFileAndAllowlist(t *testing.T) {
 	if files[0].Filename != logging.ActiveLogFilename {
 		t.Fatalf("expected active log file first, got %q", files[0].Filename)
 	}
-	// Same-second rotations create .log, .1.log, .2.log; pruning to 2 must keep the two newest (.2.log, .1.log) in newest-first order.
-	if files[1].Filename != "anilist-arr-sync-2026-12-05T17-00-00Z.2.log" || files[2].Filename != "anilist-arr-sync-2026-12-05T17-00-00Z.1.log" {
+	// Same-second rotations 1..4 create seq 0, 1, 2, 3; pruning to 2 must keep the two newest (.3.log, .2.log) without reusing seq 0.
+	if files[1].Filename != "anilist-arr-sync-2026-12-05T17-00-00Z.3.log" || files[2].Filename != "anilist-arr-sync-2026-12-05T17-00-00Z.2.log" {
 		t.Fatalf("expected newest same-second archives retained newest-first, got %+v", files)
+	}
+	newestArchive, err := os.ReadFile(filepath.Join(dir, files[1].Filename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(newestArchive), "dddd") {
+		t.Fatalf("expected newest archive to contain 4th batch ('d'), got %q", string(newestArchive))
 	}
 
 	// Lowering LogRotate live immediately prunes excess archives.
@@ -153,7 +168,7 @@ func TestRotatingFileAndAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(content), "a") || !strings.Contains(string(content), "b") {
+	if strings.Contains(string(content), "e") || !strings.Contains(string(content), "b") {
 		t.Fatalf("expected in-place truncation when LogRotate=0, got %q", string(content))
 	}
 
@@ -230,6 +245,42 @@ func TestEventStoreQueryFilterCapAndClear(t *testing.T) {
 	if afterClear.TotalRecords != 0 || len(afterClear.Records) != 0 {
 		t.Fatalf("expected empty events after Clear, got %+v", afterClear)
 	}
+
+	// Overflowing page must return an empty slice, never wrap offset back to page 1.
+	logger.With("component", "runtime").Info("overflow-check")
+	overflowPage, err := store.Query(context.Background(), logging.EventQuery{Page: 4611686018427387905, PageSize: 4})
+	if err != nil {
+		t.Fatalf("Query overflow page: %v", err)
+	}
+	if overflowPage.TotalRecords != 1 || len(overflowPage.Records) != 0 {
+		t.Fatalf("expected empty records on overflow page, got %+v", overflowPage)
+	}
+}
+
+func TestEventStoreCapEnforcedAcrossReopens(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "logs.db")
+	for session := range 3 {
+		store, err := logging.OpenEventStore(dbPath, 4, 100)
+		if err != nil {
+			t.Fatalf("OpenEventStore session %d: %v", session, err)
+		}
+		logger := slog.New(store.Handler())
+		for i := range 3 {
+			logger.With("component", "runtime").Info("session-event", "session", session, "i", i)
+		}
+		page, err := store.Query(context.Background(), logging.EventQuery{Page: 1, PageSize: 20})
+		if err != nil {
+			_ = store.Close()
+			t.Fatalf("Query session %d: %v", session, err)
+		}
+		if page.TotalRecords > 4 {
+			_ = store.Close()
+			t.Fatalf("session %d exceeded cap 4: got %d", session, page.TotalRecords)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestRedactURL(t *testing.T) {
@@ -240,6 +291,8 @@ func TestRedactURL(t *testing.T) {
 		{"https://user:secret@proxy.example.com:8080/path", "https://proxy.example.com:8080/path"},
 		{"https://discord.com/api/webhooks/123456/super-secret-token", "https://discord.com/api/webhooks/123456/REDACTED"},
 		{"http://sonarr:8989/api/v3/series?apikey=abc123&tvdbId=42", "http://sonarr:8989/api/v3/series?apikey=REDACTED&tvdbId=42"},
+		{"https://host/path?apikey=secret;v=1", "https://host/path?apikey=REDACTED;v=1"},
+		{"https://s3.example.com/asset.zip?X-Amz-Signature=deadbeef&X-Amz-Credential=cred&ok=1", "https://s3.example.com/asset.zip?X-Amz-Signature=REDACTED&X-Amz-Credential=REDACTED&ok=1"},
 	}
 	for _, tc := range cases {
 		u, err := url.Parse(tc.raw)

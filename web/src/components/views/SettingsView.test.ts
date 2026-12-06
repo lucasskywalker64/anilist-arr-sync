@@ -1133,6 +1133,13 @@ it('exposes Console Log Level and Log Rotate under Advanced settings and submits
 
   const consoleSelect = findGroupControl<HTMLSelectElement>('Console Log Level', 'select');
   const rotateInput = findGroupControl<HTMLInputElement>('Log Rotate', 'input');
+  const sizeInput = findGroupControl<HTMLInputElement>('Log Size Limit', 'input');
+  expect(consoleSelect.id).toBe('logging-console-level');
+  expect(document.querySelector('label[for="logging-console-level"]')?.textContent?.trim()).toBe('Console Log Level');
+  expect(rotateInput.id).toBe('logging-log-rotate');
+  expect(document.querySelector('label[for="logging-log-rotate"]')?.textContent?.trim()).toBe('Log Rotate');
+  expect(sizeInput.id).toBe('logging-size-limit');
+  expect(document.querySelector('label[for="logging-size-limit"]')?.textContent?.trim()).toBe('Log Size Limit');
   expect(consoleSelect.value).toBe('Info');
   expect(rotateInput.value).toBe('5');
 

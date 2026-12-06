@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -84,6 +85,22 @@ func TestLogEventsEndpoints(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid level, got %d", rec.Code)
+	}
+
+	// Overflow page returns empty records (not page 1).
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/logs/events?page=4611686018427387905&pageSize=4", nil)
+	req.Header.Set("X-Api-Key", cfg.APIKey)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET overflow page status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	page = logging.EventPage{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.TotalRecords != 3 || len(page.Records) != 0 {
+		t.Fatalf("expected empty records for overflow page, got %+v", page)
 	}
 
 	// DELETE clears logs.db and leaves it empty.
@@ -274,5 +291,33 @@ func TestConfigLoggingSettingsAPIAndLiveReload(t *testing.T) {
 	}
 	if applyCount != 1 || applied.LogLevel != "Trace" || applied.ConsoleLogLevel != "Debug" || applied.LogSizeLimit != 4 || applied.LogRotate != 0 {
 		t.Fatalf("live reload not applied as expected: count=%d applied=%+v", applyCount, applied)
+	}
+}
+
+func TestAuthMiddlewareRedactsWebhookPathInLogs(t *testing.T) {
+	var buf bytes.Buffer
+	var lvl slog.LevelVar
+	lvl.Set(logging.LevelTrace)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logging.NewTextHandler(&buf, &lvl)))
+	defer slog.SetDefault(prev)
+
+	cfg := config.NewDefault()
+	cfg.APIKey = "secret-key"
+	cfg.AuthenticationMethod = "Forms"
+	cfg.AuthenticationRequired = "Enabled"
+	srv := NewServer(cfg, "", nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/webhooks/123456/very-secret-token", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if strings.Contains(buf.String(), "very-secret-token") {
+		t.Fatalf("auth log leaked webhook token:\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "/api/webhooks/123456/REDACTED") {
+		t.Fatalf("expected redacted webhook path in auth log:\n%s", buf.String())
 	}
 }

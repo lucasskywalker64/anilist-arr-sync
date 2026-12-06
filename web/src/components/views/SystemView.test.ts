@@ -154,3 +154,51 @@ it('renders Log Files with direct inline links and formatted sizes', async () =>
   expect(row.querySelectorAll('td')[1].textContent?.trim()).toBe('2 KiB');
   expect(row.querySelectorAll('td')[2].textContent?.trim()).toBe(new Date(modified).toLocaleString());
 });
+
+it('recovers to the last valid Events page when retention shrinks total records and preserves page on fetch failure', async () => {
+  const t0 = '2026-12-05T17:00:00Z';
+  let total = 75;
+  let failNextPage2 = true;
+  const fetchMock = vi.fn().mockImplementation(async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(url, 'http://localhost');
+    const page = Number(parsed.searchParams.get('page') || '1');
+    if (page === 2 && failNextPage2) {
+      failNextPage2 = false;
+      return new Response(JSON.stringify({ error: 'temporary db error' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const maxPage = Math.max(1, Math.ceil(total / 50));
+    const records =
+      page <= maxPage
+        ? [{ id: page, time: t0, level: 'Info', component: 'runtime', message: `page-${page}-row` }]
+        : [];
+    return new Response(JSON.stringify({ page, pageSize: 50, totalRecords: total, records }), {
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  component = new SystemView({ target: document.body, props: { subTab: 'events' } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain('page-1-row'));
+
+  // Clicking Next when page 2 fails must keep displayed page at 1 so retrying Next requests page 2 (not 3).
+  const nextBtn = () => [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Next'))!;
+  nextBtn().click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('temporary db error'));
+  expect(document.body.textContent).toContain('Page 1 of 2');
+  expect(document.body.textContent).toContain('page-1-row');
+
+  nextBtn().click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('page-2-row'));
+  expect(document.body.textContent).toContain('Page 2 of 2');
+
+  // Shrink total records below 1 page and click Refresh -> must automatically recover to page 1.
+  total = 10;
+  const refreshBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Refresh'))!;
+  refreshBtn.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('page-1-row'));
+  expect(document.body.textContent).toContain('Page 1 of 1 (10 total)');
+});

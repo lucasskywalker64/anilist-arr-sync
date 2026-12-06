@@ -308,6 +308,7 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var anilistID int
+	var resolvedMediaType string
 	saveMapping := func(ctx context.Context, tx *sql.Tx) error {
 		var queueMediaType, titleRomaji string
 		queryErr := tx.QueryRowContext(ctx, `
@@ -323,6 +324,7 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 		if mediaType == "" {
 			mediaType = queueMediaType
 		}
+		resolvedMediaType = mediaType
 		if mediaType == "MOVIE" {
 			tvdbVal = nil
 			if req.TMDBID != nil {
@@ -435,7 +437,7 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 		s.writeJSONError(w, http.StatusInternalServerError, "resolve review item failed")
 		return
 	}
-	logging.Component("server").Info("review item resolved", "reviewId", id, "anilistId", anilistID, "mediaType", req.MediaType)
+	logging.Component("server").Info("review item resolved", "reviewId", id, "anilistId", anilistID, "mediaType", resolvedMediaType)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

@@ -82,7 +82,7 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 						"connectionName", c.Name,
 						"connectionId", c.ID,
 						"provider", c.Provider,
-						"err", provErr,
+						"err", logging.RedactError(provErr, true),
 					)
 					return
 				}

@@ -42,7 +42,7 @@ func NewDiscordProvider(rawURL string, client *http.Client) (*DiscordProvider, e
 	}
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, fmt.Errorf("invalid discord webhook URL: %q", rawURL)
+		return nil, errors.New("invalid discord webhook URL: expected http or https URL")
 	}
 
 	c := client
@@ -101,7 +101,7 @@ func NewWebhookProvider(rawURL string, headers map[string]string, client *http.C
 	}
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, fmt.Errorf("invalid webhook URL: %q", rawURL)
+		return nil, errors.New("invalid webhook URL: expected http or https URL")
 	}
 
 	c := client

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -208,6 +209,16 @@ func TestNewProviderFromConnection(t *testing.T) {
 		_, err := notification.NewProviderFromConnection(conn, nil)
 		if err == nil {
 			t.Fatal("expected error for unsupported provider, got nil")
+		}
+	})
+
+	t.Run("Invalid webhook URLs omit secret tokens from errors", func(t *testing.T) {
+		secret := "super-secret-discord-token-999"
+		if _, err := notification.NewDiscordProvider("discord.com/api/webhooks/123/"+secret, nil); err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatalf("expected sanitized discord validation error, got: %v", err)
+		}
+		if _, err := notification.NewWebhookProvider("webhook.example/hook/"+secret+"%zz", nil, nil); err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatalf("expected sanitized webhook validation error, got: %v", err)
 		}
 	})
 }
