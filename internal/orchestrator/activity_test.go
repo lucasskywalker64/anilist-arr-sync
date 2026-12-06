@@ -508,3 +508,204 @@ func TestActivityHistory_LegacyStagedFallbackAndFailedMutationExcluded(t *testin
 		t.Errorf("expected synced_media fallback anilistId=301 titleEnglish='Legacy English', got %+v", rec)
 	}
 }
+
+func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t *testing.T) {
+	t.Parallel()
+
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	// Part 1: Compound ADD_SERIES with WatchedEntry where first apply defers on empty episodes,
+	// and second apply prunes watched episode 1.
+	seriesAdded := false
+	episodesReady := false
+	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
+			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+			if !seriesAdded {
+				_ = json.NewEncoder(w).Encode([]servarr.Series{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]servarr.Series{{
+				ID:        77,
+				TVDBID:    7701,
+				Title:     "Compound Anime",
+				Monitored: true,
+				Tags:      []int{1},
+				Seasons:   []servarr.Season{{SeasonNumber: 1, Monitored: true}},
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
+			seriesAdded = true
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(servarr.Series{
+				ID:        77,
+				TVDBID:    7701,
+				Title:     "Compound Anime",
+				Monitored: true,
+				Tags:      []int{1},
+				Seasons:   []servarr.Season{{SeasonNumber: 1, Monitored: true}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/77":
+			_ = json.NewEncoder(w).Encode(servarr.Series{
+				ID:        77,
+				TVDBID:    7701,
+				Title:     "Compound Anime",
+				Monitored: true,
+				Tags:      []int{1},
+				Seasons:   []servarr.Season{{SeasonNumber: 1, Monitored: true}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
+			if r.URL.Query().Get("seriesId") == "77" {
+				if !episodesReady {
+					_ = json.NewEncoder(w).Encode([]servarr.Episode{})
+					return
+				}
+				_ = json.NewEncoder(w).Encode([]servarr.Episode{
+					{ID: 701, SeriesID: 77, SeasonNumber: 1, EpisodeNumber: 1, Monitored: true},
+					{ID: 702, SeriesID: 77, SeasonNumber: 1, EpisodeNumber: 2, Monitored: true},
+				})
+				return
+			}
+			// Part 2: series 88 has 3 episodes in scope; ep 1 file was already removed (HasFile=false), ep 2 has file 8002 (deleted), ep 3 has no file.
+			_ = json.NewEncoder(w).Encode([]servarr.Episode{
+				{ID: 801, SeriesID: 88, SeasonNumber: 1, EpisodeNumber: 1, Monitored: false, HasFile: false, EpisodeFileID: 8001},
+				{ID: 802, SeriesID: 88, SeasonNumber: 1, EpisodeNumber: 2, Monitored: false, HasFile: true, EpisodeFileID: 8002},
+				{ID: 803, SeriesID: 88, SeasonNumber: 1, EpisodeNumber: 3, Monitored: false, HasFile: false},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/88":
+			_ = json.NewEncoder(w).Encode(servarr.Series{ID: 88, TVDBID: 8801, Title: "Delete Scope Anime", Tags: []int{1}})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/episode/monitor":
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/episodefile/8001":
+			http.NotFound(w, r)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/episodefile/8002":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(sonarrSrv.Close)
+
+	reqUnmon := true
+	addPayload, _ := json.Marshal(orchestrator.AddSeriesPayload{
+		AddSeriesRequest: servarr.AddSeriesRequest{
+			Title:            "Compound Anime",
+			TVDBID:           7701,
+			QualityProfileID: 6,
+			RootFolderPath:   "/anime",
+			SeriesType:       "anime",
+			Monitored:        true,
+			Seasons:          []servarr.Season{{SeasonNumber: 1, Monitored: true}},
+		},
+		StagedActivityMeta: orchestrator.StagedActivityMeta{
+			TitleRomaji:   "Compound Anime",
+			AnilistStatus: "CURRENT",
+		},
+		AnilistID:    401,
+		TargetSeason: 1,
+		WatchedEntry: &anilist.MediaListEntry{
+			Status:   anilist.StatusCurrent,
+			Progress: 1,
+			Media: anilist.Media{
+				ID:     401,
+				Format: "TV",
+				Title:  anilist.MediaTitle{Romaji: "Compound Anime"},
+			},
+		},
+	})
+	delPayload, _ := json.Marshal(orchestrator.DeleteFilePayload{
+		StagedActivityMeta: orchestrator.StagedActivityMeta{
+			TitleRomaji:   "Delete Scope Anime",
+			AnilistStatus: "DROPPED",
+		},
+		SeriesID:           88,
+		TVDBID:             8801,
+		AnilistID:          402,
+		EpisodeSeason:      1,
+		EpisodeIDs:         []int{801, 802, 803},
+		EpisodeNumbers:     []int{1, 2, 3},
+		EpisodeFileIDs:     []int{8001, 8002},
+		RequireUnmonitored: &reqUnmon,
+		Rule:               "DELETE_DROPPED",
+	})
+
+	var addActionID, delActionID int
+	if err := db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res1, err := tx.ExecContext(ctx, `
+			INSERT INTO staged_sync_actions (action_type, media_type, title, target_service, target_endpoint, payload_json, status)
+			VALUES ('ADD_SERIES', 'SERIES', 'Compound Anime', 'SONARR', ?, ?, 'PENDING');
+		`, sonarrSrv.URL, string(addPayload))
+		if err != nil {
+			return err
+		}
+		id1, _ := res1.LastInsertId()
+		addActionID = int(id1)
+
+		res2, err := tx.ExecContext(ctx, `
+			INSERT INTO staged_sync_actions (action_type, media_type, title, target_service, target_endpoint, payload_json, status)
+			VALUES ('DELETE_FILE', 'SERIES', 'Delete Scope Anime', 'SONARR', ?, ?, 'PENDING');
+		`, sonarrSrv.URL, string(delPayload))
+		if err != nil {
+			return err
+		}
+		id2, _ := res2.LastInsertId()
+		delActionID = int(id2)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed staged actions failed: %v", err)
+	}
+
+	cfg := config.NewDefault()
+	cfg.TagName = "anilist-sync"
+	cfg.UnmonitorWatched = true
+	sonarrClient, err := servarr.NewSonarrClient(sonarrSrv.URL, "key")
+	if err != nil {
+		t.Fatalf("create sonarr client: %v", err)
+	}
+	orch := orchestrator.New(db, cfg, nil, sonarrClient, nil)
+
+	// First apply adds series, then defers waiting for Sonarr episode refresh.
+	if err := orch.ApplyStagedAction(ctx, addActionID); err == nil {
+		t.Fatalf("expected first compound apply to defer while episodes are empty")
+	}
+
+	// Retry after Sonarr finishes refreshing episodes -> unmonitors ep 1 and completes staged action.
+	episodesReady = true
+	if err := orch.ApplyStagedAction(ctx, addActionID); err != nil {
+		t.Fatalf("retry compound apply failed: %v", err)
+	}
+
+	// Apply partial episode delete (file 8001 is 404, file 8002 deleted).
+	if err := orch.ApplyStagedAction(ctx, delActionID); err != nil {
+		t.Fatalf("partial episode delete apply failed: %v", err)
+	}
+
+	page, err := db.QueryActivityHistory(ctx, storage.ActivityQuery{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("query activity failed: %v", err)
+	}
+	// Expect 3 rows newest-first: DELETED (id 3), UNMONITORED (id 2), ADDED (id 1).
+	if page.TotalRecords != 3 {
+		t.Fatalf("expected 3 activity rows (ADDED, UNMONITORED, DELETED), got %d: %+v", page.TotalRecords, page.Records)
+	}
+	if page.Records[2].EventType != storage.ActivityEventAdded || page.Records[1].EventType != storage.ActivityEventUnmonitored {
+		t.Errorf("expected ADDED before UNMONITORED chronologically, got newest-first: %s, %s", page.Records[1].EventType, page.Records[2].EventType)
+	}
+	delRec := page.Records[0]
+	if delRec.EventType != storage.ActivityEventDeleted {
+		t.Fatalf("expected newest row DELETED, got %q", delRec.EventType)
+	}
+	if gotFiles, _ := delRec.Details["filesDeleted"].(float64); gotFiles != 1 {
+		t.Errorf("expected filesDeleted=1, got %+v", delRec.Details["filesDeleted"])
+	}
+	gotEps, _ := delRec.Details["episodes"].([]any)
+	if len(gotEps) != 1 || gotEps[0].(float64) != 2 {
+		t.Errorf("expected episodes=[2] (only actually deleted episode), got %+v", delRec.Details["episodes"])
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -106,4 +107,63 @@ func lookupSyncedMediaMeta(ctx context.Context, q storage.Querier, anilistID int
 		meta.TMDBID = &v
 	}
 	return meta
+}
+
+func buildOverrideActivityEntry(
+	eventType string,
+	anilistID int,
+	meta syncedMediaMeta,
+	mediaType string,
+	tvdbID *int,
+	tmdbID *int,
+	seasons string,
+	episodes []int,
+	titleOverride string,
+	reason string,
+) storage.ActivityEntry {
+	titleRomaji := meta.TitleRomaji
+	if titleRomaji == "" {
+		titleRomaji = strings.TrimSpace(titleOverride)
+	}
+	if titleRomaji == "" {
+		titleRomaji = fmt.Sprintf("AniList #%d", anilistID)
+	}
+	details := map[string]any{
+		"mediaType": mediaType,
+	}
+	var tvdbPtr, tmdbPtr *int
+	if tvdbID != nil && *tvdbID > 0 {
+		v := *tvdbID
+		tvdbPtr = &v
+		details["tvdbId"] = v
+	}
+	if tmdbID != nil && *tmdbID > 0 {
+		v := *tmdbID
+		tmdbPtr = &v
+		details["tmdbId"] = v
+	}
+	if mediaType == "SERIES" {
+		if seasons != "" {
+			details["seasons"] = seasons
+		}
+		if len(episodes) > 0 {
+			details["episodes"] = episodes
+		}
+	}
+	if trimmed := strings.TrimSpace(titleOverride); trimmed != "" {
+		details["titleOverride"] = trimmed
+	}
+	alID := anilistID
+	return storage.ActivityEntry{
+		EventType:    eventType,
+		TriggerType:  storage.ActivityTriggerUser,
+		AniListID:    &alID,
+		TitleRomaji:  titleRomaji,
+		TitleEnglish: meta.TitleEnglish,
+		MediaType:    mediaType,
+		TVDBID:       tvdbPtr,
+		TMDBID:       tmdbPtr,
+		Reason:       reason,
+		Details:      details,
+	}
 }

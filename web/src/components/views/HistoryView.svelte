@@ -15,26 +15,41 @@
   export let completedSyncRunId = 0;
 
   const pageSize = 50;
+  const eventTypeLabels: Record<string, string> = {
+    ADDED: 'Added',
+    MONITORED: 'Monitored',
+    UNMONITORED: 'Unmonitored',
+    DELETED: 'Deleted',
+    STAGED_REJECTED: 'Staged Rejected',
+    QUEUED_FOR_REVIEW: 'Queued for Review',
+    REVIEW_RESOLVED: 'Review Resolved',
+    IGNORED: 'Ignored',
+    UNIGNORED: 'Unignored',
+    OVERRIDE_SAVED: 'Override Saved',
+    OVERRIDE_DELETED: 'Override Deleted',
+  };
+
   const eventTypeOptions = [
     { value: '', label: 'All Events' },
-    { value: 'ADDED', label: 'Added' },
-    { value: 'MONITORED', label: 'Monitored' },
-    { value: 'UNMONITORED', label: 'Unmonitored' },
-    { value: 'DELETED', label: 'Deleted' },
-    { value: 'STAGED_REJECTED', label: 'Staged Rejected' },
-    { value: 'QUEUED_FOR_REVIEW', label: 'Queued for Review' },
-    { value: 'REVIEW_RESOLVED', label: 'Review Resolved' },
-    { value: 'IGNORED', label: 'Ignored' },
-    { value: 'UNIGNORED', label: 'Unignored' },
-    { value: 'OVERRIDE_SAVED', label: 'Override Saved' },
-    { value: 'OVERRIDE_DELETED', label: 'Override Deleted' },
+    ...Object.entries(eventTypeLabels).map(([value, label]) => ({ value, label })),
   ];
+
+  const targetLabels: Record<string, string> = {
+    SONARR: 'Sonarr',
+    RADARR: 'Radarr',
+  };
 
   const targetOptions = [
     { value: '', label: 'All Targets' },
-    { value: 'SONARR', label: 'Sonarr' },
-    { value: 'RADARR', label: 'Radarr' },
+    ...Object.entries(targetLabels).map(([value, label]) => ({ value, label })),
   ];
+
+  const triggerLabels: Record<string, string> = {
+    SCHEDULED: 'Scheduled',
+    MANUAL: 'Manual',
+    CLI: 'CLI',
+    USER: 'User',
+  };
 
   let records: ActivityRecord[] = [];
   let page = 1;
@@ -66,20 +81,7 @@
   }
 
   function eventLabel(eventType: string): string {
-    switch (eventType) {
-      case 'ADDED': return 'Added';
-      case 'MONITORED': return 'Monitored';
-      case 'UNMONITORED': return 'Unmonitored';
-      case 'DELETED': return 'Deleted';
-      case 'STAGED_REJECTED': return 'Staged Rejected';
-      case 'QUEUED_FOR_REVIEW': return 'Queued for Review';
-      case 'REVIEW_RESOLVED': return 'Review Resolved';
-      case 'IGNORED': return 'Ignored';
-      case 'UNIGNORED': return 'Unignored';
-      case 'OVERRIDE_SAVED': return 'Override Saved';
-      case 'OVERRIDE_DELETED': return 'Override Deleted';
-      default: return eventType;
-    }
+    return eventTypeLabels[eventType] ?? eventType;
   }
 
   function eventKind(eventType: string): 'success' | 'info' | 'primary' | 'warning' | 'danger' | 'default' {
@@ -104,21 +106,11 @@
   }
 
   function formatTarget(target: string): string {
-    switch (target) {
-      case 'SONARR': return 'Sonarr';
-      case 'RADARR': return 'Radarr';
-      default: return '-';
-    }
+    return targetLabels[target] ?? '-';
   }
 
   function formatTrigger(trigger: string): string {
-    switch (trigger) {
-      case 'SCHEDULED': return 'Scheduled';
-      case 'MANUAL': return 'Manual';
-      case 'CLI': return 'CLI';
-      case 'USER': return 'User';
-      default: return trigger;
-    }
+    return triggerLabels[trigger] ?? trigger;
   }
 
   function openDetails(record: ActivityRecord) {

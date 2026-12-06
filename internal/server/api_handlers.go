@@ -186,54 +186,24 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		}
 
 		meta := lookupSyncedMediaMeta(ctx, tx, req.AniListID)
-		titleRomaji := meta.TitleRomaji
-		if titleRomaji == "" {
-			titleRomaji = strings.TrimSpace(req.TitleOverride)
-		}
-		if titleRomaji == "" {
-			titleRomaji = fmt.Sprintf("AniList #%d", req.AniListID)
-		}
-		details := map[string]any{
-			"updated":   updated,
-			"mediaType": req.MediaType,
-		}
-		var tvdbPtr, tmdbPtr *int
-		if req.TVDBID != nil && *req.TVDBID > 0 {
-			v := *req.TVDBID
-			tvdbPtr = &v
-			details["tvdbId"] = v
-		}
-		if req.TMDBID != nil && *req.TMDBID > 0 {
-			v := *req.TMDBID
-			tmdbPtr = &v
-			details["tmdbId"] = v
-		}
-		if req.MediaType == "SERIES" {
-			details["seasons"] = seasons
-			if len(req.EpisodeNumbers) > 0 {
-				details["episodes"] = req.EpisodeNumbers
-			}
-		}
-		if trimmed := strings.TrimSpace(req.TitleOverride); trimmed != "" {
-			details["titleOverride"] = trimmed
-		}
 		reason := fmt.Sprintf("Created mapping override (%s)", req.MediaType)
 		if updated {
 			reason = fmt.Sprintf("Updated mapping override (%s)", req.MediaType)
 		}
-		alID := req.AniListID
-		_, actErr := storage.InsertActivityTx(ctx, tx, storage.ActivityEntry{
-			EventType:    storage.ActivityEventOverrideSaved,
-			TriggerType:  storage.ActivityTriggerUser,
-			AniListID:    &alID,
-			TitleRomaji:  titleRomaji,
-			TitleEnglish: meta.TitleEnglish,
-			MediaType:    req.MediaType,
-			TVDBID:       tvdbPtr,
-			TMDBID:       tmdbPtr,
-			Reason:       reason,
-			Details:      details,
-		})
+		entry := buildOverrideActivityEntry(
+			storage.ActivityEventOverrideSaved,
+			req.AniListID,
+			meta,
+			req.MediaType,
+			req.TVDBID,
+			req.TMDBID,
+			seasons,
+			req.EpisodeNumbers,
+			req.TitleOverride,
+			reason,
+		)
+		entry.Details["updated"] = updated
+		_, actErr := storage.InsertActivityTx(ctx, tx, entry)
 		return actErr
 	})
 	if err != nil {
@@ -291,52 +261,32 @@ func (s *Server) handleDeleteOverride(w http.ResponseWriter, r *http.Request) {
 		}
 
 		meta := lookupSyncedMediaMeta(ctx, tx, id)
-		titleRomaji := meta.TitleRomaji
-		if titleRomaji == "" {
-			titleRomaji = strings.TrimSpace(titleOverride.String)
-		}
-		if titleRomaji == "" {
-			titleRomaji = fmt.Sprintf("AniList #%d", id)
-		}
-		details := map[string]any{
-			"mediaType": mediaType,
-		}
 		var tvdbPtr, tmdbPtr *int
 		if tvdbID.Valid && tvdbID.Int64 > 0 {
 			v := int(tvdbID.Int64)
 			tvdbPtr = &v
-			details["tvdbId"] = v
 		}
 		if tmdbID.Valid && tmdbID.Int64 > 0 {
 			v := int(tmdbID.Int64)
 			tmdbPtr = &v
-			details["tmdbId"] = v
 		}
-		if seasons != "" && mediaType == "SERIES" {
-			details["seasons"] = seasons
-		}
+		var eps []int
 		if episodeNumbersJSON.Valid && episodeNumbersJSON.String != "" && episodeNumbersJSON.String != "[]" {
-			var eps []int
-			if json.Unmarshal([]byte(episodeNumbersJSON.String), &eps) == nil && len(eps) > 0 {
-				details["episodes"] = eps
-			}
+			_ = json.Unmarshal([]byte(episodeNumbersJSON.String), &eps)
 		}
-		if trimmed := strings.TrimSpace(titleOverride.String); trimmed != "" {
-			details["titleOverride"] = trimmed
-		}
-		alID := id
-		_, actErr := storage.InsertActivityTx(ctx, tx, storage.ActivityEntry{
-			EventType:    storage.ActivityEventOverrideDeleted,
-			TriggerType:  storage.ActivityTriggerUser,
-			AniListID:    &alID,
-			TitleRomaji:  titleRomaji,
-			TitleEnglish: meta.TitleEnglish,
-			MediaType:    mediaType,
-			TVDBID:       tvdbPtr,
-			TMDBID:       tmdbPtr,
-			Reason:       fmt.Sprintf("Deleted mapping override (%s)", mediaType),
-			Details:      details,
-		})
+		entry := buildOverrideActivityEntry(
+			storage.ActivityEventOverrideDeleted,
+			id,
+			meta,
+			mediaType,
+			tvdbPtr,
+			tmdbPtr,
+			seasons,
+			eps,
+			titleOverride.String,
+			fmt.Sprintf("Deleted mapping override (%s)", mediaType),
+		)
+		_, actErr := storage.InsertActivityTx(ctx, tx, entry)
 		return actErr
 	})
 	if err != nil {
