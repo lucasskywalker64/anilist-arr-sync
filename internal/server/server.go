@@ -522,6 +522,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sync/start", s.handleStartSync)
 	mux.HandleFunc("GET /api/v1/sync/status", s.handleGetSyncStatus)
 	mux.HandleFunc("GET /api/v1/sync/history", s.handleGetSyncHistory)
+	mux.HandleFunc("GET /api/v1/activity/history", s.handleListActivityHistory)
 
 	mux.HandleFunc("GET /api/v1/staged", s.handleListStaged)
 	mux.HandleFunc("POST /api/v1/staged/apply", s.handleApplyStaged)

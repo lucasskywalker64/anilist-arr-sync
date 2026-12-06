@@ -84,11 +84,26 @@ type StagedAction struct {
 	CreatedAt     time.Time          `json:"createdAt"`
 }
 
+// AddMoviePayload wraps AddMovieRequest with item identity and context for Activity History.
+type AddMoviePayload struct {
+	servarr.AddMovieRequest
+	AnilistID      int    `json:"anilistId,omitempty"`
+	TitleRomaji    string `json:"titleRomaji,omitempty"`
+	TitleEnglish   string `json:"titleEnglish,omitempty"`
+	AnilistStatus  string `json:"anilistStatus,omitempty"`
+	ResolutionTier string `json:"resolutionTier,omitempty"`
+}
+
 // AddSeriesPayload retains watched progress when searching must follow pruning.
 type AddSeriesPayload struct {
 	servarr.AddSeriesRequest
-	WatchedEntry *anilist.MediaListEntry `json:"watchedEntry,omitempty"`
-	TargetSeason int                     `json:"targetSeason,omitempty"`
+	WatchedEntry   *anilist.MediaListEntry `json:"watchedEntry,omitempty"`
+	TargetSeason   int                     `json:"targetSeason,omitempty"`
+	AnilistID      int                     `json:"anilistId,omitempty"`
+	TitleRomaji    string                  `json:"titleRomaji,omitempty"`
+	TitleEnglish   string                  `json:"titleEnglish,omitempty"`
+	AnilistStatus  string                  `json:"anilistStatus,omitempty"`
+	ResolutionTier string                  `json:"resolutionTier,omitempty"`
 }
 
 // MonitorSeasonPayload stores parameters for monitoring or unmonitoring a season or episode slice.
@@ -100,13 +115,23 @@ type MonitorSeasonPayload struct {
 	SeasonNumber    int                   `json:"seasonNumber"`
 	EpisodeIDs      []int                 `json:"episodeIds,omitempty"`
 	AnilistID       int                   `json:"anilistId,omitempty"`
+	TitleRomaji     string                `json:"titleRomaji,omitempty"`
+	TitleEnglish    string                `json:"titleEnglish,omitempty"`
+	AnilistStatus   string                `json:"anilistStatus,omitempty"`
+	Rule            string                `json:"rule,omitempty"`
+	SplitCour       bool                  `json:"splitCour,omitempty"`
 }
 
 // UnmonitorMoviePayload stores parameters for unmonitoring a movie in Radarr.
 type UnmonitorMoviePayload struct {
-	MovieID int    `json:"movieId"`
-	TMDBID  int    `json:"tmdbId"`
-	Title   string `json:"title"`
+	MovieID       int    `json:"movieId"`
+	TMDBID        int    `json:"tmdbId"`
+	Title         string `json:"title"`
+	AnilistID     int    `json:"anilistId,omitempty"`
+	TitleRomaji   string `json:"titleRomaji,omitempty"`
+	TitleEnglish  string `json:"titleEnglish,omitempty"`
+	AnilistStatus string `json:"anilistStatus,omitempty"`
+	Rule          string `json:"rule,omitempty"`
 }
 
 // DeleteFilePayload stores parameters for deleting files in Sonarr or Radarr.
@@ -121,6 +146,13 @@ type DeleteFilePayload struct {
 	Title              string                `json:"title,omitempty"`
 	EpisodeIDs         []int                 `json:"episodeIds,omitempty"`
 	RequireUnmonitored *bool                 `json:"requireUnmonitored,omitempty"`
+	AnilistID          int                   `json:"anilistId,omitempty"`
+	TVDBID             int                   `json:"tvdbId,omitempty"`
+	TMDBID             int                   `json:"tmdbId,omitempty"`
+	TitleRomaji        string                `json:"titleRomaji,omitempty"`
+	TitleEnglish       string                `json:"titleEnglish,omitempty"`
+	AnilistStatus      string                `json:"anilistStatus,omitempty"`
+	Rule               string                `json:"rule,omitempty"`
 }
 
 // UnmonitorEpisodePayload stores parameters for unmonitoring episodes in Sonarr.
@@ -131,6 +163,12 @@ type UnmonitorEpisodePayload struct {
 	SeriesID        int                   `json:"seriesId"`
 	EpisodeIDs      []int                 `json:"episodeIds"`
 	Title           string                `json:"title,omitempty"`
+	AnilistID       int                   `json:"anilistId,omitempty"`
+	TVDBID          int                   `json:"tvdbId,omitempty"`
+	TitleRomaji     string                `json:"titleRomaji,omitempty"`
+	TitleEnglish    string                `json:"titleEnglish,omitempty"`
+	AnilistStatus   string                `json:"anilistStatus,omitempty"`
+	Progress        int                   `json:"progress,omitempty"`
 }
 
 // DeleteEpisodeFilePayload stores parameters for deleting episode files in Sonarr.
@@ -143,6 +181,12 @@ type DeleteEpisodeFilePayload struct {
 	Title              string                `json:"title,omitempty"`
 	EpisodeIDs         []int                 `json:"episodeIds,omitempty"`
 	RequireUnmonitored *bool                 `json:"requireUnmonitored,omitempty"`
+	AnilistID          int                   `json:"anilistId,omitempty"`
+	TVDBID             int                   `json:"tvdbId,omitempty"`
+	TitleRomaji        string                `json:"titleRomaji,omitempty"`
+	TitleEnglish       string                `json:"titleEnglish,omitempty"`
+	AnilistStatus      string                `json:"anilistStatus,omitempty"`
+	Progress           int                   `json:"progress,omitempty"`
 }
 
 // EpisodeOverrideScope pins the complete mapping for validation before staged execution.
@@ -360,13 +404,15 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 	}
 
 	var syncUpdateFn func(ctx context.Context, tx *sql.Tx) error
+	var activityEntry *storage.ActivityEntry
 
 	switch action.ActionType {
 	case ActionAddMovie:
-		var req servarr.AddMovieRequest
-		if unmarshalErr := json.Unmarshal([]byte(action.PayloadJSON), &req); unmarshalErr != nil {
+		var payload AddMoviePayload
+		if unmarshalErr := json.Unmarshal([]byte(action.PayloadJSON), &payload); unmarshalErr != nil {
 			return fmt.Errorf("unmarshal add movie payload: %w", unmarshalErr)
 		}
+		req := payload.AddMovieRequest
 		if o.radarr == nil {
 			return errors.New("radarr client is nil")
 		}
@@ -375,9 +421,42 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 				req.Tags = []int{tagID}
 			}
 		}
-		_, addErr := o.radarr.AddMovie(ctx, req)
+		addedMovie, addErr := o.radarr.AddMovie(ctx, req)
 		if addErr != nil {
 			return fmt.Errorf("execute add movie: %w", addErr)
+		}
+		var servarrID *int
+		if addedMovie != nil {
+			servarrID = intPtrIfPositive(addedMovie.ID)
+		}
+		searchRequested := req.AddOptions != nil && req.AddOptions.SearchForMovie
+		details := map[string]any{
+			"qualityProfileId": req.QualityProfileID,
+			"rootFolderPath":   req.RootFolderPath,
+			"monitored":        req.Monitored,
+			"searchRequested":  searchRequested,
+			"stagedActionId":   action.ID,
+			"stagedActionType": string(action.ActionType),
+		}
+		if payload.AnilistStatus != "" {
+			details["anilistStatus"] = payload.AnilistStatus
+		}
+		if payload.ResolutionTier != "" {
+			details["resolutionTier"] = payload.ResolutionTier
+		}
+		reason := "Added movie to Radarr (staged action)"
+		if payload.AnilistStatus != "" {
+			reason = fmt.Sprintf("Added movie to Radarr (%s, staged action)", payload.AnilistStatus)
+		}
+		activityEntry = &storage.ActivityEntry{
+			EventType:     storage.ActivityEventAdded,
+			TriggerType:   storage.ActivityTriggerUser,
+			MediaType:     "MOVIE",
+			TargetService: storage.ActivityTargetRadarr,
+			TMDBID:        intPtrIfPositive(req.TMDBID),
+			ServarrID:     servarrID,
+			Reason:        reason,
+			Details:       details,
 		}
 		monitoredStatus := "UNMONITORED"
 		if req.Monitored {
@@ -414,13 +493,21 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 				return fmt.Errorf("lookup staged series: %w", lookupErr)
 			}
 		}
+		var addedSeries *servarr.Series
+		didAddSeries := false
 		if existing == nil || existing.ID == 0 {
-			if _, addErr := o.sonarr.AddSeries(ctx, req); addErr != nil {
+			var addErr error
+			addedSeries, addErr = o.sonarr.AddSeries(ctx, req)
+			if addErr != nil {
 				return fmt.Errorf("execute add series: %w", addErr)
 			}
+			didAddSeries = true
 		}
 		if payload.WatchedEntry != nil {
-			report := &SyncReport{}
+			report := &SyncReport{
+				stagedActionID:   action.ID,
+				stagedActionType: action.ActionType,
+			}
 			outcome := o.dispatchSonarrWithDryRun(ctx, *payload.WatchedEntry, &resolver.Result{TargetID: req.TVDBID, TVDBSeason: payload.TargetSeason}, report, false, true)
 			if len(report.Errors) > 0 {
 				return fmt.Errorf("prune staged series before search: %s", strings.Join(report.Errors, "; "))
@@ -430,10 +517,51 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 			}
 		}
 		var targetSeasonStr string
+		targetSeasonNum := payload.TargetSeason
 		for _, s := range req.Seasons {
 			if s.Monitored {
 				targetSeasonStr = strconv.Itoa(s.SeasonNumber)
+				if targetSeasonNum == 0 {
+					targetSeasonNum = s.SeasonNumber
+				}
 				break
+			}
+		}
+		if didAddSeries {
+			var servarrID *int
+			if addedSeries != nil {
+				servarrID = intPtrIfPositive(addedSeries.ID)
+			}
+			searchRequested := req.AddOptions != nil && req.AddOptions.SearchForMissingEpisodes
+			details := map[string]any{
+				"qualityProfileId": req.QualityProfileID,
+				"rootFolderPath":   req.RootFolderPath,
+				"monitored":        req.Monitored,
+				"searchRequested":  searchRequested,
+				"seriesType":       req.SeriesType,
+				"season":           targetSeasonNum,
+				"stagedActionId":   action.ID,
+				"stagedActionType": string(action.ActionType),
+			}
+			if payload.AnilistStatus != "" {
+				details["anilistStatus"] = payload.AnilistStatus
+			}
+			if payload.ResolutionTier != "" {
+				details["resolutionTier"] = payload.ResolutionTier
+			}
+			reason := "Added series to Sonarr (staged action)"
+			if payload.AnilistStatus != "" {
+				reason = fmt.Sprintf("Added series to Sonarr (%s, staged action)", payload.AnilistStatus)
+			}
+			activityEntry = &storage.ActivityEntry{
+				EventType:     storage.ActivityEventAdded,
+				TriggerType:   storage.ActivityTriggerUser,
+				MediaType:     "SERIES",
+				TargetService: storage.ActivityTargetSonarr,
+				TVDBID:        intPtrIfPositive(req.TVDBID),
+				ServarrID:     servarrID,
+				Reason:        reason,
+				Details:       details,
 			}
 		}
 		syncUpdateFn = func(ctx context.Context, tx *sql.Tx) error {
@@ -507,12 +635,41 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 				return fmt.Errorf("update series season monitoring: %w", updateErr)
 			}
 		}
-		if o.cfg.SonarrSearchOnAdd && payload.SeriesID > 0 && payload.SeasonNumber >= 0 {
+		searchRequested := o.cfg.SonarrSearchOnAdd && payload.SeriesID > 0 && payload.SeasonNumber >= 0
+		if searchRequested {
 			if len(payload.EpisodeIDs) > 0 {
 				_, _ = o.sonarr.ExecuteCommand(ctx, map[string]any{"name": "EpisodeSearch", "episodeIds": payload.EpisodeIDs})
 			} else {
 				_, _ = o.sonarr.SearchSeason(ctx, payload.SeriesID, payload.SeasonNumber)
 			}
+		}
+		details := map[string]any{
+			"season":           payload.SeasonNumber,
+			"splitCour":        payload.SplitCour,
+			"episodeOverride":  payload.EpisodeOverride != nil,
+			"searchRequested":  searchRequested,
+			"stagedActionId":   action.ID,
+			"stagedActionType": string(action.ActionType),
+		}
+		if payload.AnilistStatus != "" {
+			details["anilistStatus"] = payload.AnilistStatus
+		}
+		reason := fmt.Sprintf("Monitored season %d in Sonarr (staged action)", payload.SeasonNumber)
+		if len(payload.EpisodeNumbers) > 0 {
+			details["episodes"] = payload.EpisodeNumbers
+			reason = fmt.Sprintf("Monitored %d episode(s) in season %d (staged action)", len(payload.EpisodeNumbers), payload.SeasonNumber)
+		} else if len(payload.EpisodeIDs) > 0 {
+			reason = fmt.Sprintf("Monitored %d episode(s) in season %d (staged action)", len(payload.EpisodeIDs), payload.SeasonNumber)
+		}
+		activityEntry = &storage.ActivityEntry{
+			EventType:     storage.ActivityEventMonitored,
+			TriggerType:   storage.ActivityTriggerUser,
+			MediaType:     "SERIES",
+			TargetService: storage.ActivityTargetSonarr,
+			TVDBID:        intPtrIfPositive(payload.TVDBID),
+			ServarrID:     intPtrIfPositive(payload.SeriesID),
+			Reason:        reason,
+			Details:       details,
 		}
 		seasonStr := strconv.Itoa(payload.SeasonNumber)
 		syncUpdateFn = func(ctx context.Context, tx *sql.Tx) error {
@@ -561,6 +718,32 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 				return fmt.Errorf("update series season monitoring: %w", updateErr)
 			}
 		}
+		details := map[string]any{
+			"season":           payload.SeasonNumber,
+			"stagedActionId":   action.ID,
+			"stagedActionType": string(action.ActionType),
+		}
+		if payload.AnilistStatus != "" {
+			details["anilistStatus"] = payload.AnilistStatus
+		}
+		if payload.Rule != "" {
+			details["rule"] = payload.Rule
+		}
+		reason := fmt.Sprintf("Unmonitored season %d in Sonarr (staged action)", payload.SeasonNumber)
+		if len(payload.EpisodeNumbers) > 0 {
+			details["episodes"] = payload.EpisodeNumbers
+			reason = fmt.Sprintf("Unmonitored %d episode(s) in season %d (staged action)", len(payload.EpisodeNumbers), payload.SeasonNumber)
+		}
+		activityEntry = &storage.ActivityEntry{
+			EventType:     storage.ActivityEventUnmonitored,
+			TriggerType:   storage.ActivityTriggerUser,
+			MediaType:     "SERIES",
+			TargetService: storage.ActivityTargetSonarr,
+			TVDBID:        intPtrIfPositive(payload.TVDBID),
+			ServarrID:     intPtrIfPositive(payload.SeriesID),
+			Reason:        reason,
+			Details:       details,
+		}
 		seasonStr := strconv.Itoa(payload.SeasonNumber)
 		syncUpdateFn = func(ctx context.Context, tx *sql.Tx) error {
 			if payload.AnilistID > 0 {
@@ -596,6 +779,30 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 		movie.Monitored = false
 		if _, updateErr := o.radarr.UpdateMovie(ctx, movie); updateErr != nil {
 			return fmt.Errorf("update movie monitoring: %w", updateErr)
+		}
+		details := map[string]any{
+			"stagedActionId":   action.ID,
+			"stagedActionType": string(action.ActionType),
+		}
+		if payload.AnilistStatus != "" {
+			details["anilistStatus"] = payload.AnilistStatus
+		}
+		if payload.Rule != "" {
+			details["rule"] = payload.Rule
+		}
+		reason := "Unmonitored movie in Radarr (staged action)"
+		if payload.AnilistStatus != "" {
+			reason = fmt.Sprintf("Unmonitored movie in Radarr (%s, staged action)", payload.AnilistStatus)
+		}
+		activityEntry = &storage.ActivityEntry{
+			EventType:     storage.ActivityEventUnmonitored,
+			TriggerType:   storage.ActivityTriggerUser,
+			MediaType:     "MOVIE",
+			TargetService: storage.ActivityTargetRadarr,
+			TMDBID:        intPtrIfPositive(payload.TMDBID),
+			ServarrID:     intPtrIfPositive(payload.MovieID),
+			Reason:        reason,
+			Details:       details,
 		}
 		syncUpdateFn = func(ctx context.Context, tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `
@@ -640,8 +847,40 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 				return errors.New("movie file changed since staging")
 			}
 			if payload.MovieFileID > 0 {
-				if err := o.radarr.DeleteMovieFile(ctx, payload.MovieFileID); err != nil && !errors.Is(err, servarr.ErrNotFound) {
-					return fmt.Errorf("execute delete movie file: %w", err)
+				if err := o.radarr.DeleteMovieFile(ctx, payload.MovieFileID); err != nil {
+					if !errors.Is(err, servarr.ErrNotFound) {
+						return fmt.Errorf("execute delete movie file: %w", err)
+					}
+				} else {
+					details := map[string]any{
+						"filesDeleted":     1,
+						"stagedActionId":   action.ID,
+						"stagedActionType": string(action.ActionType),
+					}
+					if payload.AnilistStatus != "" {
+						details["anilistStatus"] = payload.AnilistStatus
+					}
+					if payload.Rule != "" {
+						details["rule"] = payload.Rule
+					}
+					tmdbID := payload.TMDBID
+					if tmdbID == 0 {
+						tmdbID = movie.TMDBID
+					}
+					reason := "Deleted movie file in Radarr (staged action)"
+					if payload.AnilistStatus != "" {
+						reason = fmt.Sprintf("Deleted movie file in Radarr (%s, staged action)", payload.AnilistStatus)
+					}
+					activityEntry = &storage.ActivityEntry{
+						EventType:     storage.ActivityEventDeleted,
+						TriggerType:   storage.ActivityTriggerUser,
+						MediaType:     "MOVIE",
+						TargetService: storage.ActivityTargetRadarr,
+						TMDBID:        intPtrIfPositive(tmdbID),
+						ServarrID:     intPtrIfPositive(payload.MovieID),
+						Reason:        reason,
+						Details:       details,
+					}
 				}
 			}
 		case "SONARR":
@@ -652,9 +891,41 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 			if err != nil {
 				return err
 			}
+			deletedCount := 0
 			for _, fileID := range fileIDs {
-				if err := o.sonarr.DeleteEpisodeFile(ctx, fileID); err != nil && !errors.Is(err, servarr.ErrNotFound) {
-					return fmt.Errorf("execute delete episode file %d: %w", fileID, err)
+				if err := o.sonarr.DeleteEpisodeFile(ctx, fileID); err != nil {
+					if !errors.Is(err, servarr.ErrNotFound) {
+						return fmt.Errorf("execute delete episode file %d: %w", fileID, err)
+					}
+				} else {
+					deletedCount++
+				}
+			}
+			if deletedCount > 0 {
+				details := map[string]any{
+					"season":           payload.EpisodeSeason,
+					"filesDeleted":     deletedCount,
+					"stagedActionId":   action.ID,
+					"stagedActionType": string(action.ActionType),
+				}
+				if len(payload.EpisodeNumbers) > 0 {
+					details["episodes"] = payload.EpisodeNumbers
+				}
+				if payload.AnilistStatus != "" {
+					details["anilistStatus"] = payload.AnilistStatus
+				}
+				if payload.Rule != "" {
+					details["rule"] = payload.Rule
+				}
+				activityEntry = &storage.ActivityEntry{
+					EventType:     storage.ActivityEventDeleted,
+					TriggerType:   storage.ActivityTriggerUser,
+					MediaType:     "SERIES",
+					TargetService: storage.ActivityTargetSonarr,
+					TVDBID:        intPtrIfPositive(payload.TVDBID),
+					ServarrID:     intPtrIfPositive(payload.SeriesID),
+					Reason:        fmt.Sprintf("Deleted %d episode file(s) in season %d (staged action)", deletedCount, payload.EpisodeSeason),
+					Details:       details,
 				}
 			}
 		}
@@ -670,6 +941,31 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 		if len(payload.EpisodeIDs) > 0 {
 			if monErr := o.sonarr.MonitorEpisodes(ctx, payload.EpisodeIDs, false); monErr != nil {
 				return fmt.Errorf("execute unmonitor episodes: %w", monErr)
+			}
+			details := map[string]any{
+				"rule":             "UNMONITOR_WATCHED",
+				"season":           payload.EpisodeSeason,
+				"stagedActionId":   action.ID,
+				"stagedActionType": string(action.ActionType),
+			}
+			if len(payload.EpisodeNumbers) > 0 {
+				details["episodes"] = payload.EpisodeNumbers
+			}
+			if payload.AnilistStatus != "" {
+				details["anilistStatus"] = payload.AnilistStatus
+			}
+			if payload.Progress > 0 {
+				details["progress"] = payload.Progress
+			}
+			activityEntry = &storage.ActivityEntry{
+				EventType:     storage.ActivityEventUnmonitored,
+				TriggerType:   storage.ActivityTriggerUser,
+				MediaType:     "SERIES",
+				TargetService: storage.ActivityTargetSonarr,
+				TVDBID:        intPtrIfPositive(payload.TVDBID),
+				ServarrID:     intPtrIfPositive(payload.SeriesID),
+				Reason:        fmt.Sprintf("Unmonitored %d watched episode(s) in season %d (staged action)", len(payload.EpisodeIDs), payload.EpisodeSeason),
+				Details:       details,
 			}
 		}
 
@@ -688,9 +984,42 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 		if err != nil {
 			return err
 		}
+		deletedCount := 0
 		for _, fid := range fileIDs {
-			if delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil && !errors.Is(delErr, servarr.ErrNotFound) {
-				return fmt.Errorf("execute delete episode file %d: %w", fid, delErr)
+			if delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil {
+				if !errors.Is(delErr, servarr.ErrNotFound) {
+					return fmt.Errorf("execute delete episode file %d: %w", fid, delErr)
+				}
+			} else {
+				deletedCount++
+			}
+		}
+		if deletedCount > 0 {
+			details := map[string]any{
+				"rule":             "DELETE_WATCHED",
+				"season":           payload.EpisodeSeason,
+				"filesDeleted":     deletedCount,
+				"stagedActionId":   action.ID,
+				"stagedActionType": string(action.ActionType),
+			}
+			if len(payload.EpisodeNumbers) > 0 {
+				details["episodes"] = payload.EpisodeNumbers
+			}
+			if payload.AnilistStatus != "" {
+				details["anilistStatus"] = payload.AnilistStatus
+			}
+			if payload.Progress > 0 {
+				details["progress"] = payload.Progress
+			}
+			activityEntry = &storage.ActivityEntry{
+				EventType:     storage.ActivityEventDeleted,
+				TriggerType:   storage.ActivityTriggerUser,
+				MediaType:     "SERIES",
+				TargetService: storage.ActivityTargetSonarr,
+				TVDBID:        intPtrIfPositive(payload.TVDBID),
+				ServarrID:     intPtrIfPositive(payload.SeriesID),
+				Reason:        fmt.Sprintf("Deleted %d watched episode file(s) in season %d (staged action)", deletedCount, payload.EpisodeSeason),
+				Details:       details,
 			}
 		}
 
@@ -717,6 +1046,27 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 		if syncUpdateFn != nil {
 			if updateErr := syncUpdateFn(ctx, tx); updateErr != nil {
 				logging.Component("orchestrator").Warn("update synced_media after staged apply failed", "actionId", id, "err", updateErr)
+			}
+		}
+		if activityEntry != nil {
+			ident := resolveStagedIdentity(ctx, tx, action)
+			if activityEntry.AniListID == nil {
+				activityEntry.AniListID = ident.AniListID
+			}
+			if activityEntry.TitleRomaji == "" {
+				activityEntry.TitleRomaji = ident.TitleRomaji
+			}
+			if activityEntry.TitleEnglish == "" {
+				activityEntry.TitleEnglish = ident.TitleEnglish
+			}
+			if activityEntry.TVDBID == nil {
+				activityEntry.TVDBID = ident.TVDBID
+			}
+			if activityEntry.TMDBID == nil {
+				activityEntry.TMDBID = ident.TMDBID
+			}
+			if _, actErr := storage.InsertActivityTx(ctx, tx, *activityEntry); actErr != nil {
+				return actErr
 			}
 		}
 		return nil
@@ -774,7 +1124,7 @@ func (o *Orchestrator) RejectStagedActions(ctx context.Context, ids []int) ([]in
 	defer o.releaseWork()
 	err := o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, id := range ids {
-			if err := rejectStagedAction(ctx, tx, id); err != nil {
+			if err := RejectStagedActionTx(ctx, tx, id); err != nil {
 				return err
 			}
 		}
@@ -784,23 +1134,4 @@ func (o *Orchestrator) RejectStagedActions(ctx context.Context, ids []int) ([]in
 		return nil, err
 	}
 	return append([]int{}, ids...), nil
-}
-
-func rejectStagedAction(ctx context.Context, tx *sql.Tx, id int) error {
-	res, execErr := tx.ExecContext(ctx, `
-			UPDATE staged_sync_actions
-			SET status = 'REJECTED'
-			WHERE id = ? AND status = 'PENDING';
-		`, id)
-	if execErr != nil {
-		return execErr
-	}
-	rows, rowsErr := res.RowsAffected()
-	if rowsErr != nil {
-		return rowsErr
-	}
-	if rows == 0 {
-		return fmt.Errorf("staged action %d not found or not pending", id)
-	}
-	return nil
 }

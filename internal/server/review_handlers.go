@@ -311,11 +311,12 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 	var resolvedMediaType string
 	saveMapping := func(ctx context.Context, tx *sql.Tx) error {
 		var queueMediaType, titleRomaji string
+		var titleEnglish sql.NullString
 		queryErr := tx.QueryRowContext(ctx, `
-			SELECT anilist_id, media_type, title_romaji
+			SELECT anilist_id, media_type, title_romaji, title_english
 			FROM review_queue
 			WHERE id = ? AND status = 'PENDING';
-		`, id).Scan(&anilistID, &queueMediaType, &titleRomaji)
+		`, id).Scan(&anilistID, &queueMediaType, &titleRomaji, &titleEnglish)
 		if queryErr != nil {
 			return queryErr
 		}
@@ -407,7 +408,42 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 		if rows == 0 {
 			return sql.ErrNoRows
 		}
-		return nil
+
+		details := map[string]any{
+			"reviewId": id,
+		}
+		var tvdbPtr, tmdbPtr *int
+		if mediaType == "MOVIE" && req.TMDBID != nil && *req.TMDBID > 0 {
+			v := *req.TMDBID
+			tmdbPtr = &v
+			details["tmdbId"] = v
+		} else if mediaType == "SERIES" && req.TVDBID != nil && *req.TVDBID > 0 {
+			v := *req.TVDBID
+			tvdbPtr = &v
+			details["tvdbId"] = v
+			details["seasons"] = seasons
+			if len(req.EpisodeNumbers) > 0 {
+				details["episodes"] = req.EpisodeNumbers
+			}
+		}
+		if trimmed := strings.TrimSpace(req.TitleOverride); trimmed != "" {
+			details["titleOverride"] = trimmed
+		}
+		alID := anilistID
+		_, actErr := storage.InsertActivityTx(ctx, tx, storage.ActivityEntry{
+			EventType:     storage.ActivityEventReviewResolved,
+			TriggerType:   storage.ActivityTriggerUser,
+			AniListID:     &alID,
+			TitleRomaji:   titleRomaji,
+			TitleEnglish:  titleEnglish.String,
+			MediaType:     mediaType,
+			TargetService: targetService,
+			TVDBID:        tvdbPtr,
+			TMDBID:        tmdbPtr,
+			Reason:        fmt.Sprintf("Resolved review item #%d (%s)", id, mediaType),
+			Details:       details,
+		})
+		return actErr
 	}
 	if s.orch != nil {
 		tvdbID := 0
@@ -477,12 +513,13 @@ func (s *Server) handleIgnoreReview(w http.ResponseWriter, r *http.Request) {
 
 	var anilistID int
 	err = s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		var titleRomaji string
+		var queueMediaType, titleRomaji string
+		var titleEnglish sql.NullString
 		queryErr := tx.QueryRowContext(ctx, `
-			SELECT anilist_id, title_romaji
+			SELECT anilist_id, media_type, title_romaji, title_english
 			FROM review_queue
 			WHERE id = ? AND status = 'PENDING';
-		`, id).Scan(&anilistID, &titleRomaji)
+		`, id).Scan(&anilistID, &queueMediaType, &titleRomaji, &titleEnglish)
 		if queryErr != nil {
 			return queryErr
 		}
@@ -522,7 +559,22 @@ func (s *Server) handleIgnoreReview(w http.ResponseWriter, r *http.Request) {
 		if rows == 0 {
 			return sql.ErrNoRows
 		}
-		return nil
+
+		alID := anilistID
+		_, actErr := storage.InsertActivityTx(ctx, tx, storage.ActivityEntry{
+			EventType:    storage.ActivityEventIgnored,
+			TriggerType:  storage.ActivityTriggerUser,
+			AniListID:    &alID,
+			TitleRomaji:  titleRomaji,
+			TitleEnglish: titleEnglish.String,
+			MediaType:    queueMediaType,
+			Reason:       reason,
+			Details: map[string]any{
+				"reviewId":     id,
+				"ignoreReason": reason,
+			},
+		})
+		return actErr
 	})
 
 	if err != nil {
@@ -611,6 +663,14 @@ func (s *Server) handleDeleteIgnored(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var titleRomaji string
+		var ignoreReason sql.NullString
+		if scanErr := tx.QueryRowContext(ctx, `
+			SELECT title_romaji, reason FROM ignored_titles WHERE anilist_id = ?;
+		`, id).Scan(&titleRomaji, &ignoreReason); scanErr != nil {
+			return scanErr
+		}
+
 		res, execErr := tx.ExecContext(ctx, "DELETE FROM ignored_titles WHERE anilist_id = ?;", id)
 		if execErr != nil {
 			return execErr
@@ -622,13 +682,42 @@ func (s *Server) handleDeleteIgnored(w http.ResponseWriter, r *http.Request) {
 		if rows == 0 {
 			return sql.ErrNoRows
 		}
-		_, syncErr := tx.ExecContext(ctx, `
+		if _, syncErr := tx.ExecContext(ctx, `
 			UPDATE synced_media
 			SET monitored_status = 'UNMONITORED',
 			    updated_at = CURRENT_TIMESTAMP
 			WHERE anilist_id = ? AND monitored_status = 'IGNORED';
-		`, id)
-		return syncErr
+		`, id); syncErr != nil {
+			return syncErr
+		}
+
+		meta := lookupSyncedMediaMeta(ctx, tx, id)
+		if strings.TrimSpace(titleRomaji) == "" {
+			titleRomaji = meta.TitleRomaji
+		}
+		target := meta.TargetService
+		if target == "" || target == storage.ActivityTargetNone {
+			target = storage.TargetServiceForMediaType(meta.MediaType)
+		}
+		details := map[string]any{}
+		if trimmed := strings.TrimSpace(ignoreReason.String); trimmed != "" {
+			details["ignoreReason"] = trimmed
+		}
+		alID := id
+		_, actErr := storage.InsertActivityTx(ctx, tx, storage.ActivityEntry{
+			EventType:     storage.ActivityEventUnignored,
+			TriggerType:   storage.ActivityTriggerUser,
+			AniListID:     &alID,
+			TitleRomaji:   titleRomaji,
+			TitleEnglish:  meta.TitleEnglish,
+			MediaType:     meta.MediaType,
+			TargetService: target,
+			TVDBID:        meta.TVDBID,
+			TMDBID:        meta.TMDBID,
+			Reason:        "Removed from blocklist",
+			Details:       details,
+		})
+		return actErr
 	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
