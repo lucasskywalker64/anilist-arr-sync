@@ -1015,10 +1015,12 @@
         <FieldSet legend="Logging">
           <FormGroup
             label="Log Level"
+            forId="logging-log-level"
             helpText="Minimum severity level recorded to disk logs"
             isDirty={isFieldDirty("logLevel")}
           >
             <select
+              id="logging-log-level"
               class="formInput"
               value={formConfig.logLevel || "Info"}
               on:change={(e) => (formConfig.logLevel = e.currentTarget.value)}
@@ -1033,18 +1035,57 @@
 
           {#if showAdvanced}
             <FormGroup
+              label="Console Log Level"
+              forId="logging-console-level"
+              helpText="Minimum severity level written to console (stderr)"
+              isAdvanced={true}
+              isDirty={isFieldDirty("consoleLogLevel")}
+            >
+              <select
+                id="logging-console-level"
+                class="formInput"
+                value={formConfig.consoleLogLevel || "Info"}
+                on:change={(e) => (formConfig.consoleLogLevel = e.currentTarget.value)}
+              >
+                <option value="Trace">Trace</option>
+                <option value="Debug">Debug</option>
+                <option value="Info">Info</option>
+                <option value="Warn">Warn</option>
+                <option value="Error">Error</option>
+              </select>
+            </FormGroup>
+
+            <FormGroup
               label="Log Size Limit"
+              forId="logging-size-limit"
               helpText="Maximum log file size in MB before archiving. Default is 1MB."
               isAdvanced={true}
               isDirty={isFieldDirty("logSizeLimit")}
             >
               <input
+                id="logging-size-limit"
                 type="number"
                 min="1"
                 class="formInput hasAddon"
                 bind:value={formConfig.logSizeLimit}
               />
               <span class="formInputAddon">MB</span>
+            </FormGroup>
+
+            <FormGroup
+              label="Log Rotate"
+              forId="logging-log-rotate"
+              helpText="Maximum number of rotated log archives to keep. Set to 0 to keep no archives."
+              isAdvanced={true}
+              isDirty={isFieldDirty("logRotate")}
+            >
+              <input
+                id="logging-log-rotate"
+                type="number"
+                min="0"
+                class="formInput"
+                bind:value={formConfig.logRotate}
+              />
             </FormGroup>
           {/if}
         </FieldSet>

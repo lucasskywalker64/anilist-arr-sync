@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"slices"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/resolver"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
@@ -716,7 +716,7 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 		}
 		if syncUpdateFn != nil {
 			if updateErr := syncUpdateFn(ctx, tx); updateErr != nil {
-				log.Printf("apply staged action %d: update synced_media failed: %v", id, updateErr)
+				logging.Component("orchestrator").Warn("update synced_media after staged apply failed", "actionId", id, "err", updateErr)
 			}
 		}
 		return nil

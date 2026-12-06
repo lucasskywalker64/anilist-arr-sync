@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
@@ -204,7 +204,7 @@ func (s *Server) handleListReview(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		log.Printf("query review queue failed: %v", err)
+		logging.Component("server").Error("query review queue failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "query review queue failed")
 		return
 	}
@@ -308,6 +308,7 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var anilistID int
+	var resolvedMediaType string
 	saveMapping := func(ctx context.Context, tx *sql.Tx) error {
 		var queueMediaType, titleRomaji string
 		queryErr := tx.QueryRowContext(ctx, `
@@ -323,6 +324,7 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 		if mediaType == "" {
 			mediaType = queueMediaType
 		}
+		resolvedMediaType = mediaType
 		if mediaType == "MOVIE" {
 			tvdbVal = nil
 			if req.TMDBID != nil {
@@ -431,10 +433,11 @@ func (s *Server) handleResolveReview(w http.ResponseWriter, r *http.Request) {
 			s.writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		log.Printf("resolve review item %d failed: %v", id, err)
+		logging.Component("server").Error("resolve review item failed", "reviewId", id, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "resolve review item failed")
 		return
 	}
+	logging.Component("server").Info("review item resolved", "reviewId", id, "anilistId", anilistID, "mediaType", resolvedMediaType)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -527,10 +530,11 @@ func (s *Server) handleIgnoreReview(w http.ResponseWriter, r *http.Request) {
 			s.writeJSONError(w, http.StatusNotFound, fmt.Sprintf("review queue item %d not found or already resolved", id))
 			return
 		}
-		log.Printf("ignore review item %d failed: %v", id, err)
+		logging.Component("server").Error("ignore review item failed", "reviewId", id, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "ignore review item failed")
 		return
 	}
+	logging.Component("server").Info("review item ignored", "reviewId", id, "anilistId", anilistID, "reason", reason)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -578,7 +582,7 @@ func (s *Server) handleListIgnored(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		log.Printf("list ignored titles failed: %v", err)
+		logging.Component("server").Error("list ignored titles failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to query ignored titles")
 		return
 	}
@@ -631,7 +635,7 @@ func (s *Server) handleDeleteIgnored(w http.ResponseWriter, r *http.Request) {
 			s.writeJSONError(w, http.StatusNotFound, fmt.Sprintf("ignored title with anilist_id %d not found", id))
 			return
 		}
-		log.Printf("delete ignored title %d failed: %v", id, err)
+		logging.Component("server").Error("delete ignored title failed", "anilistId", id, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to delete ignored title")
 		return
 	}

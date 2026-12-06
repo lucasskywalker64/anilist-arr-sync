@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 	"golang.org/x/mod/semver"
 )
@@ -77,6 +78,7 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	}
 	c, err := e.discover(ctx, cfg.UpdateBranch)
 	if err != nil {
+		logging.Component("updater").Warn("update discovery failed", "channel", cfg.UpdateBranch, "err", logging.RedactError(err, false))
 		s.Reason = err.Error()
 		return s, nil, err
 	}
@@ -91,6 +93,12 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 		s.Reason = "This build is in a 24-hour cooldown after a failed update."
 	}
 	s.CanUpdate = s.UpdateAvailable && !blocked
+	logging.Component("updater").Info("update check completed",
+		"currentVersion", s.CurrentVersion,
+		"latestVersion", s.LatestVersion,
+		"updateAvailable", s.UpdateAvailable,
+		"canUpdate", s.CanUpdate,
+	)
 	return s, c, nil
 }
 
@@ -103,11 +111,16 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 }
 
 // Apply authenticates everything before staging executable bytes or snapshotting.
-func (e *Engine) Apply(ctx context.Context) error {
+func (e *Engine) Apply(ctx context.Context) (applyErr error) {
 	if !e.mu.TryLock() {
 		return errors.New("update operation already in progress")
 	}
 	defer e.mu.Unlock()
+	defer func() {
+		if applyErr != nil {
+			logging.Component("updater").Error("update apply failed", "err", logging.RedactError(applyErr, false))
+		}
+	}()
 	s, c, err := e.status(ctx)
 	if err != nil {
 		return err
@@ -191,6 +204,7 @@ func (e *Engine) Apply(ctx context.Context) error {
 		return err
 	}
 	workerOwnsState = true
+	logging.Component("updater").Info("update started", "fromVersion", e.Current.Version, "toVersion", c.Version)
 	return nil
 }
 

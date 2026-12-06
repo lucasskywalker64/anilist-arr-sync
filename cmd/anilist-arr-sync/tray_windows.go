@@ -2,10 +2,10 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"runtime"
 	"unsafe"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"golang.org/x/sys/windows"
 )
 
@@ -78,7 +78,7 @@ func startTray(configPath string, url func() string, quit func()) (func(), error
 		callback := windows.NewCallback(func(hwnd uintptr, message uint32, wparam, lparam uintptr) uintptr {
 			if uintptr(message) == taskbarCreated {
 				if ok, _, err := notify.Call(0, uintptr(unsafe.Pointer(&icon))); ok == 0 {
-					log.Printf("restore tray icon: %v", err)
+					logging.Component("runtime").Warn("restore tray icon failed", "err", err)
 				}
 				return 0
 			}

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
@@ -127,6 +128,7 @@ func (l *Loader) Sync(ctx context.Context) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("fribb: failed to update last_checked_at on 304: %w", err)
 		}
+		logging.Component("fribb").Info("Fribb mappings up to date", "entryCount", existingMeta.EntryCount, "notModified", true)
 
 		return &Result{
 			NotModified: true,
@@ -159,6 +161,8 @@ func (l *Loader) Sync(ctx context.Context) (*Result, error) {
 		_ = l.clearStaging(ctx)
 		return nil, err
 	}
+	logging.Component("fribb").Log(ctx, logging.LevelTrace, "committed Fribb dataset", "entryCount", count, "etag", etag, "lastModified", lastModified)
+	logging.Component("fribb").Info("Fribb mappings refreshed", "entryCount", count, "notModified", false)
 
 	return &Result{
 		NotModified: false,

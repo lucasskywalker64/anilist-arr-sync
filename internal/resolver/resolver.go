@@ -13,6 +13,7 @@ import (
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/domain/router"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
@@ -116,6 +117,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 		switch overrideMediaType.String {
 		case "MOVIE":
 			if tmdbID.Valid && tmdbID.Int64 > 0 {
+				logging.Component("resolver").Debug("resolved via override", "anilistId", media.ID, "targetService", "RADARR", "targetId", tmdbID.Int64)
 				return &Result{
 					Resolved:      true,
 					Tier:          TierOverride,
@@ -131,6 +133,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 				if err := json.Unmarshal([]byte(episodeNumbersJSON), &episodeNumbers); err != nil {
 					return nil, fmt.Errorf("resolver: invalid override episodes: %w", err)
 				}
+				logging.Component("resolver").Debug("resolved via override", "anilistId", media.ID, "targetService", "SONARR", "targetId", tvdbID.Int64, "season", seasonNum)
 				return &Result{
 					Resolved:       true,
 					Tier:           TierOverride,
@@ -169,6 +172,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 
 			if decision == router.RouteRadarr {
 				if fribbTMDBID.Valid && fribbTMDBID.Int64 > 0 {
+					logging.Component("resolver").Debug("resolved via Fribb", "anilistId", media.ID, "targetService", "RADARR", "targetId", fribbTMDBID.Int64)
 					return &Result{
 						Resolved:      true,
 						Tier:          TierFribb,
@@ -179,6 +183,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 				}
 			} else {
 				if fribbTVDBID.Valid && fribbTVDBID.Int64 > 0 {
+					logging.Component("resolver").Debug("resolved via Fribb", "anilistId", media.ID, "targetService", "SONARR", "targetId", fribbTVDBID.Int64, "season", season)
 					return &Result{
 						Resolved:      true,
 						Tier:          TierFribb,
@@ -256,6 +261,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 	if err != nil {
 		return nil, fmt.Errorf("resolver: failed to divert to review_queue: %w", err)
 	}
+	logging.Component("resolver").Debug("diverted unmapped title to review queue", "anilistId", media.ID, "mediaType", queueMediaType, "reason", reason)
 
 	return &Result{
 		Resolved:     false,

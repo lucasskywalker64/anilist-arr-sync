@@ -7,7 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	licensing "github.com/lucasskywalker64/anilist-arr-sync"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/server"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/updater"
 	"github.com/mattn/go-isatty"
@@ -73,16 +74,17 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 }
 
 func main() {
+	logging.InitEarly(os.Stderr)
 	if len(os.Args) == 3 && os.Args[1] == "--update-worker" {
 		if err := updater.RunWorker(os.Args[2]); err != nil {
-			log.Print(err)
+			logging.Component("updater").Error("update worker failed", "err", err)
 			os.Exit(1)
 		}
 		return
 	}
 	if handled, err := runPlatformService(); handled || err != nil {
 		if err != nil {
-			log.Print(err)
+			logging.Component("runtime").Error("service exited with error", "err", err)
 			os.Exit(1)
 		}
 		return
@@ -90,11 +92,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	prepareConsole(stop)
+	logging.InitEarly(os.Stderr)
 	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
-		log.Print(err)
+		logging.Component("runtime").Error("application exited with error", "err", err)
 		os.Exit(1)
 	}
 }
@@ -136,15 +139,24 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 	sessions := server.NewSessionStore(24 * time.Hour)
 	sessionDatabase := ""
 	sessionSSL := false
+	var logMgr *logging.Manager
+	prevDefaultLogger := slog.Default()
+	defer func() {
+		slog.SetDefault(prevDefaultLogger)
+		if logMgr != nil {
+			_ = logMgr.Close()
+		}
+	}()
 	var handoff *server.RestartHandoff
 	defer func() {
 		if handoff != nil {
 			handoff.Close()
 		}
 	}()
+	logger := logging.Component("runtime")
 	failRestart := func(err error) error {
 		if handoff != nil {
-			log.Printf("restart failed: %v", err)
+			logger.Error("restart failed", "err", err)
 			handoff.Fail()
 			handoff.Wait(ctx)
 		}
@@ -154,7 +166,7 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 		if ctx.Err() != nil {
 			return nil
 		}
-		r, err := bootstrap(ctx, o, paths)
+		r, err := bootstrapWithLogging(ctx, o, paths, service, &logMgr)
 		if err != nil {
 			return failRestart(err)
 		}
@@ -175,7 +187,7 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 			// Publish before shortcuts can discover the tray window or running service.
 			path := dashboardEndpointPath(paths.config, uint32(os.Getpid()))
 			if err := publishDashboardEndpoint(path, url); err != nil {
-				log.Printf("publish dashboard URL: %v", err)
+				logger.Warn("publish dashboard URL failed", "err", err)
 			} else {
 				removeDashboard = func() { _ = os.Remove(path) }
 			}
@@ -196,15 +208,22 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 		ready()
 		if handoff != nil {
 			if err := handoff.Ready(ctx, r.server); err != nil {
-				log.Printf("restart readiness: %v", err)
+				logger.Warn("restart readiness handoff failed", "err", err)
 			}
 		}
 		r.start()
-		log.Printf("listening at %s", url)
+		logger.Info("server listening",
+			"url", url,
+			"version", version,
+			"commit", commit,
+			"dataDir", paths.data,
+			"logLevel", r.cfg.LogLevel,
+			"consoleLogLevel", r.cfg.ConsoleLogLevel,
+		)
 		if openTrayDashboard || (r.listenerCfg.LaunchBrowser && !o.noBrowser && out == os.Stdout && (runtime.GOOS == "windows" || isatty.IsTerminal(os.Stdout.Fd())) && !server.IsContainerized(r.listenerCfg.UpdateMechanism)) {
 			openTrayDashboard = false
 			if err := launchBrowser(url); err != nil {
-				log.Printf("browser: %v", err)
+				logger.Warn("failed to open browser", "err", err)
 			}
 		}
 		var listenerErr error
@@ -216,6 +235,7 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 			case <-ctx.Done():
 				r.server.NotifyLifecycle(server.LifecycleShutdown)
 			case listenerErr = <-r.server.Errors():
+				logger.Error("http listener error", "err", listenerErr)
 				r.server.NotifyLifecycle(server.LifecycleShutdown)
 			case <-stopWatching:
 			}
@@ -233,7 +253,7 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 		<-watched
 		if action == server.LifecycleRestart && ctx.Err() == nil && pendingHandoff != nil {
 			if err := pendingHandoff.Start(ctx); err != nil {
-				log.Printf("restart handoff unavailable: %v", err)
+				logger.Warn("restart handoff unavailable", "err", err)
 				pendingHandoff.Close()
 			} else {
 				handoff = pendingHandoff
@@ -243,9 +263,10 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 			return failRestart(err)
 		}
 		if action != server.LifecycleRestart || ctx.Err() != nil {
+			logger.Info("server shutdown complete")
 			return nil
 		}
-		log.Print("restarting from configuration")
+		logger.Info("restarting from configuration")
 	}
 }
 

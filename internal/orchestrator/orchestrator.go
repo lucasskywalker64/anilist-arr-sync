@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"regexp"
 	"slices"
 	"sort"
@@ -23,6 +22,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/domain/router"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/domain/season"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/resolver"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
@@ -278,6 +278,7 @@ func (o *Orchestrator) runSync(ctx context.Context, trigger TriggerType, dryRun 
 
 func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncReport, error) {
 	startTime := time.Now()
+	logging.Component("orchestrator").Info("sync started", "trigger", string(trigger), "dryRun", o.cfg.DryRunMode)
 	report := &SyncReport{
 		Trigger: trigger,
 		Status:  SyncStatusSuccess,
@@ -377,6 +378,7 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 
 		// Step 2: Skip titles present in ignored_titles table before resolution
 		if ignoredSet[entry.Media.ID] {
+			logging.Component("orchestrator").Debug("skipping ignored title", "anilistId", entry.Media.ID, "mediaType", mediaType)
 			if err := o.upsertSyncedMedia(ctx, entry, mediaType, "NONE", nil, nil, "", "IGNORED", "", false); err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("upsert synced media %d: %v", entry.Media.ID, err))
 			}
@@ -428,6 +430,13 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		}
 
 		// Dispatch to Servarr service and record to synced_media
+		logging.Component("orchestrator").Debug("dispatching resolved title",
+			"anilistId", entry.Media.ID,
+			"status", string(status),
+			"targetService", res.TargetService,
+			"targetId", res.TargetID,
+			"dryRun", o.cfg.DryRunMode,
+		)
 		switch res.TargetService {
 		case "RADARR":
 			outcome := o.dispatchRadarr(ctx, entry, res, report)
@@ -464,6 +473,36 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 
 func (o *Orchestrator) finishSync(ctx context.Context, report *SyncReport, startTime time.Time) {
 	o.recordHistory(ctx, report, startTime)
+
+	logger := logging.Component("orchestrator")
+	attrs := []any{
+		"syncId", report.RunID,
+		"trigger", string(report.Trigger),
+		"status", string(report.Status),
+		"durationMs", report.DurationMs,
+		"itemsScanned", report.ItemsScanned,
+		"addedRadarr", report.AddedRadarr,
+		"monitoredSonarr", report.MonitoredSonarr,
+		"unmonitoredSonarr", report.UnmonitoredSonarr,
+		"unmonitoredRadarr", report.UnmonitoredRadarr,
+		"queuedReview", report.QueuedReview,
+		"errorCount", len(report.Errors),
+	}
+	if len(report.Errors) > 0 {
+		redacted := make([]string, len(report.Errors))
+		for i, msg := range report.Errors {
+			redacted[i] = logging.RedactError(errors.New(msg), false)
+		}
+		attrs = append(attrs, "err", strings.Join(redacted, "; "))
+	}
+	switch report.Status {
+	case SyncStatusFailed:
+		logger.Error("sync failed", attrs...)
+	case SyncStatusPartial:
+		logger.Warn("sync completed with errors", attrs...)
+	default:
+		logger.Info("sync completed", attrs...)
+	}
 
 	if o.notifier != nil {
 		if report.Status == SyncStatusFailed || len(report.Errors) > 0 {
@@ -1648,9 +1687,18 @@ func (o *Orchestrator) shouldDeferDeletion(entry anilist.MediaListEntry, target,
 		return false
 	}
 	if elapsed < 0 {
-		log.Printf("deferring %s deletion for %q (AniList %d): updatedAt is ahead of local clock", target, title, entry.Media.ID)
+		logging.Component("orchestrator").Debug("deferring deletion: updatedAt ahead of local clock",
+			"target", target,
+			"title", title,
+			"anilistId", entry.Media.ID,
+		)
 	} else {
-		log.Printf("deferring %s deletion for %q (AniList %d): grace period has %s remaining", target, title, entry.Media.ID, (grace - elapsed).Round(time.Second))
+		logging.Component("orchestrator").Debug("deferring deletion during grace period",
+			"target", target,
+			"title", title,
+			"anilistId", entry.Media.ID,
+			"remaining", (grace - elapsed).Round(time.Second).String(),
+		)
 	}
 	return true
 }

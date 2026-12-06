@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -15,6 +15,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/scheduler"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
@@ -215,9 +216,11 @@ func TestConfigChangesDuringShutdownDoNotRestartTimers(t *testing.T) {
 func TestBusySyncTicksAreSkippedAndContextCancellationStopsWork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logs bytes.Buffer
-		previous := log.Writer()
-		log.SetOutput(&logs)
-		defer log.SetOutput(previous)
+		var lvl slog.LevelVar
+		lvl.Set(slog.LevelWarn)
+		previous := slog.Default()
+		slog.SetDefault(slog.New(logging.NewTextHandler(&logs, &lvl)))
+		defer slog.SetDefault(previous)
 		cfg := config.NewDefault()
 		cfg.AniListUsername = "testuser"
 		cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr.example", "key"

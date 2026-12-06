@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
 // MediaListStatus represents the status of a media item in a user's AniList watchlist.
@@ -457,6 +459,7 @@ func (c *Client) query(ctx context.Context, request any) (*http.Response, error)
 			_ = resp.Body.Close()
 			wait := c.retryDelay(resp.Header, rateLimitAttempts)
 			c.rateLimiter.blockUntil(time.Now().Add(wait), true)
+			logging.Component("anilist").Warn("AniList rate limited (HTTP 429)", "attempt", rateLimitAttempts+1, "retryAfter", wait.String())
 			if rateLimitAttempts >= c.maxRetries {
 				return nil, &RateLimitError{
 					RetryAfter: wait,
@@ -481,6 +484,7 @@ func (c *Client) query(ctx context.Context, request any) (*http.Response, error)
 				return resp, nil
 			}
 			wait := c.serverErrorDelay(serverErrAttempts)
+			logging.Component("anilist").Warn("AniList transient server error, retrying", "status", resp.StatusCode, "attempt", serverErrAttempts+1, "retryAfter", wait.String())
 			if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
 				return resp, nil
 			}
@@ -781,6 +785,7 @@ func (c *Client) FetchUserMediaListOverview(ctx context.Context, username string
 			Query:     overviewQuery,
 			Variables: vars,
 		}
+		logging.Component("anilist").Log(ctx, logging.LevelTrace, "fetching AniList overview chunk", "username", username, "chunk", chunk, "perChunk", defaultPerChunk)
 
 		resp, err := c.query(ctx, reqBody)
 		if err != nil {
@@ -868,6 +873,12 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 			Query:     watchlistQuery,
 			Variables: vars,
 		}
+		logging.Component("anilist").Log(ctx, logging.LevelTrace, "fetching AniList watchlist chunk",
+			"username", filter.Username,
+			"chunk", chunk,
+			"perChunk", defaultPerChunk,
+			"statusCount", len(filter.Statuses),
+		)
 
 		resp, err := c.query(ctx, reqBody)
 		if err != nil {

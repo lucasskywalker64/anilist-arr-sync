@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"math"
 	"net/http"
 	"os"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
@@ -98,7 +98,7 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		log.Printf("query overrides failed: %v", err)
+		logging.Component("server").Error("query overrides failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "query overrides failed")
 		return
 	}
@@ -182,7 +182,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		return execErr
 	})
 	if err != nil {
-		log.Printf("save override failed: %v", err)
+		logging.Component("server").Error("save override failed", "anilistId", req.AniListID, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "save override failed")
 		return
 	}
@@ -217,7 +217,7 @@ func (s *Server) handleDeleteOverride(w http.ResponseWriter, r *http.Request) {
 		return execErr
 	})
 	if err != nil {
-		log.Printf("delete override failed: %v", err)
+		logging.Component("server").Error("delete override failed", "anilistId", id, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "delete override failed")
 		return
 	}
@@ -280,6 +280,13 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		sonarrOverrides = config.CountryQualityProfiles{}
 	}
 
+	if canonical, ok := logging.CanonicalLevel(sanitized.LogLevel); ok {
+		sanitized.LogLevel = canonical
+	}
+	if canonical, ok := logging.CanonicalLevel(sanitized.ConsoleLogLevel); ok {
+		sanitized.ConsoleLogLevel = canonical
+	}
+
 	// serialize to JSON map
 	m := map[string]any{
 		"bindAddress":                   sanitized.BindAddress,
@@ -305,6 +312,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"logLevel":                      sanitized.LogLevel,
 		"consoleLogLevel":               sanitized.ConsoleLogLevel,
 		"logSizeLimit":                  sanitized.LogSizeLimit,
+		"logRotate":                     sanitized.LogRotate,
 		"instanceName":                  sanitized.InstanceName,
 		"wizardCompleted":               sanitized.WizardCompleted,
 		"restartRequired":               restartRequired,
@@ -472,10 +480,24 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			if str, ok := v.(string); ok {
 				next.LogLevel = str
 			}
-		case "logsizelimit":
-			if num, ok := v.(float64); ok {
-				next.LogSizeLimit = int(num)
+		case "consoleloglevel":
+			if str, ok := v.(string); ok {
+				next.ConsoleLogLevel = str
 			}
+		case "logsizelimit":
+			num, ok := v.(float64)
+			if !ok || math.Trunc(num) != num {
+				s.writeJSONError(w, http.StatusBadRequest, "log size limit must be a whole number of MB")
+				return
+			}
+			next.LogSizeLimit = int(num)
+		case "logrotate":
+			num, ok := v.(float64)
+			if !ok || math.Trunc(num) != num {
+				s.writeJSONError(w, http.StatusBadRequest, "log rotate count must be a whole integer")
+				return
+			}
+			next.LogRotate = int(num)
 		case "instancename":
 			if str, ok := v.(string); ok {
 				next.InstanceName = str
@@ -702,6 +724,14 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var activateLoggingSettings func()
+	if s.prepareLoggingSettings != nil && (s.cfg.LogLevel != next.LogLevel || s.cfg.ConsoleLogLevel != next.ConsoleLogLevel || s.cfg.LogSizeLimit != next.LogSizeLimit || s.cfg.LogRotate != next.LogRotate) {
+		activateLoggingSettings, err = s.prepareLoggingSettings(*s.cfg, next)
+		if err != nil {
+			s.writeJSONError(w, http.StatusBadRequest, "invalid logging settings: "+err.Error())
+			return
+		}
+	}
 
 	// Update user credentials if requested
 	credentialsChanged := hasPasswordUpdate
@@ -762,7 +792,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 				s.writeJSONError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			log.Printf("failed to update user credentials: %v", err)
+			logging.Component("server").Error("failed to update user credentials", "err", err)
 			s.writeJSONError(w, http.StatusInternalServerError, "failed to update user credentials")
 			return
 		}
@@ -772,7 +802,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if s.configPath != "" {
 		if err := config.Save(s.configPath, &next); err != nil {
-			log.Printf("save config failed: %v", err)
+			logging.Component("server").Error("save config failed", "err", err)
 			s.writeJSONError(w, http.StatusInternalServerError, "save config failed")
 			return
 		}
@@ -785,6 +815,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if activateBackupSettings != nil {
 		activateBackupSettings()
 	}
+	if activateLoggingSettings != nil {
+		activateLoggingSettings()
+	}
 	if s.orch != nil {
 		if connectionsChanged {
 			s.orch.UpdateServarrConfig(next, sonarrClient, radarrClient)
@@ -795,6 +828,13 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if s.scheduler != nil {
 		s.scheduler.UpdateConfig(next.EffectiveUpdateConfig())
 	}
+	logging.Component("server").Debug("configuration updated",
+		"restartRequired", s.requiresRestart(next),
+		"logLevel", next.LogLevel,
+		"consoleLogLevel", next.ConsoleLogLevel,
+		"logSizeLimit", next.LogSizeLimit,
+		"logRotate", next.LogRotate,
+	)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -995,7 +1035,7 @@ func (s *Server) handleGetSyncHistory(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		log.Printf("query sync history failed: %v", err)
+		logging.Component("server").Error("query sync history failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "query sync history failed")
 		return
 	}
@@ -1014,7 +1054,7 @@ func (s *Server) handleListStaged(w http.ResponseWriter, r *http.Request) {
 	if s.orch != nil {
 		actions, err := s.orch.GetStagedActions(r.Context(), orchestrator.StagedStatusPending)
 		if err != nil {
-			log.Printf("query staged actions failed: %v", err)
+			logging.Component("server").Error("query staged actions failed", "err", err)
 			s.writeJSONError(w, http.StatusInternalServerError, "query staged actions failed")
 			return
 		}
@@ -1067,7 +1107,7 @@ func (s *Server) handleListStaged(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		log.Printf("query staged actions failed: %v", err)
+		logging.Component("server").Error("query staged actions failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "query staged actions failed")
 		return
 	}
@@ -1116,7 +1156,7 @@ func (s *Server) handleApplyStaged(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusConflict
 			message = err.Error()
 		} else {
-			log.Printf("apply staged actions failed: %v", err)
+			logging.Component("server").Error("apply staged actions failed", "failedId", failedID, "appliedCount", len(applied), "err", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -1127,6 +1167,7 @@ func (s *Server) handleApplyStaged(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	logging.Component("server").Info("staged actions applied", "count", len(applied))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -1152,7 +1193,7 @@ func (s *Server) handleRejectStaged(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, orchestrator.ErrSyncInProgress) {
 				s.writeJSONError(w, http.StatusConflict, err.Error())
 			} else {
-				log.Printf("reject staged actions failed: %v", err)
+				logging.Component("server").Error("reject staged actions failed", "err", err)
 				s.writeJSONError(w, http.StatusInternalServerError, "reject staged actions failed")
 			}
 			return
@@ -1174,12 +1215,13 @@ func (s *Server) handleRejectStaged(w http.ResponseWriter, r *http.Request) {
 				return nil
 			})
 			if err != nil {
-				log.Printf("reject staged action %d failed: %v", id, err)
+				logging.Component("server").Error("reject staged action failed", "actionId", id, "err", err)
 				s.writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("reject staged action %d failed", id))
 				return
 			}
 		}
 	}
+	logging.Component("server").Info("staged actions rejected", "count", len(rejected))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -1200,7 +1242,7 @@ func (s *Server) handleListBackups(w http.ResponseWriter, _ *http.Request) {
 
 	backups, err := s.backup.List()
 	if err != nil {
-		log.Printf("list backups failed: %v", err)
+		logging.Component("server").Error("list backups failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "list backups failed")
 		return
 	}
@@ -1222,7 +1264,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 
 	info, err := s.backup.Create(r.Context(), backup.TypeManual)
 	if err != nil {
-		log.Printf("create backup failed: %v", err)
+		logging.Component("server").Error("create backup failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "create backup failed")
 		return
 	}
@@ -1262,7 +1304,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 
 	backups, err := s.backup.List()
 	if err != nil {
-		log.Printf("failed to locate backup: %v", err)
+		logging.Component("server").Error("failed to locate backup", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to locate backup")
 		return
 	}
@@ -1281,7 +1323,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.backup.Restore(r.Context(), targetPath); err != nil {
-		log.Printf("restore backup failed: %v", err)
+		logging.Component("server").Error("restore backup failed", "filename", name, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "restore failed")
 		return
 	}
