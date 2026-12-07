@@ -620,9 +620,12 @@ func TestSonarrClient_DeleteEpisodeFile(t *testing.T) {
 			t.Fatalf("NewSonarrClient failed: %v", err)
 		}
 
-		err = client.DeleteEpisodeFile(context.Background(), 42)
+		deleted, err := client.DeleteEpisodeFile(context.Background(), 42)
 		if err != nil {
 			t.Fatalf("DeleteEpisodeFile failed: %v", err)
+		}
+		if !deleted {
+			t.Fatalf("expected deleted=true on HTTP 200")
 		}
 		if deletedFileID != 42 {
 			t.Fatalf("expected deletedFileID 42, got %d", deletedFileID)
@@ -640,9 +643,12 @@ func TestSonarrClient_DeleteEpisodeFile(t *testing.T) {
 			t.Fatalf("NewSonarrClient failed: %v", err)
 		}
 
-		err = client.DeleteEpisodeFile(context.Background(), 999)
+		deleted, err := client.DeleteEpisodeFile(context.Background(), 999)
 		if err != nil {
 			t.Fatalf("expected nil error on 404, got %v", err)
+		}
+		if deleted {
+			t.Fatalf("expected deleted=false on HTTP 404")
 		}
 	})
 
@@ -657,9 +663,12 @@ func TestSonarrClient_DeleteEpisodeFile(t *testing.T) {
 			t.Fatalf("NewSonarrClient failed: %v", err)
 		}
 
-		err = client.DeleteEpisodeFile(context.Background(), 42)
+		deleted, err := client.DeleteEpisodeFile(context.Background(), 42)
 		if err == nil {
 			t.Fatal("expected error on 500, got nil")
+		}
+		if deleted {
+			t.Fatalf("expected deleted=false on HTTP 500")
 		}
 	})
 }

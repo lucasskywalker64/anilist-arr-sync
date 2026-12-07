@@ -396,7 +396,7 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		if !selected || status == anilist.StatusDropped || completedCleanup {
 			res, resErr = o.resolver.ResolveForCleanup(ctx, entry.Media)
 		} else {
-			res, resErr = o.resolver.Resolve(ctx, entry.Media)
+			res, resErr = o.resolver.ResolveWithTrigger(ctx, entry.Media, activityTriggerFor(report.Trigger))
 		}
 		if resErr != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("resolve media %d: %v", entry.Media.ID, resErr))
@@ -405,23 +405,8 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 
 		if res.Diverted {
 			report.QueuedReview++
-			if res.NewlyQueued {
-				romaji, english := entryTitles(entry)
-				details := map[string]any{
-					"queueReason": res.DivertReason,
-				}
-				if res.ReviewID > 0 {
-					details["reviewId"] = res.ReviewID
-				}
-				o.recordActivity(ctx, report, storage.ActivityEntry{
-					EventType:    storage.ActivityEventQueuedForReview,
-					AniListID:    intPtrIfPositive(entry.Media.ID),
-					TitleRomaji:  romaji,
-					TitleEnglish: english,
-					MediaType:    mediaType,
-					Reason:       fmt.Sprintf("Queued for review (%s)", res.DivertReason),
-					Details:      details,
-				})
+			if res.ActivityID > 0 {
+				report.activityIDs = append(report.activityIDs, res.ActivityID)
 			}
 			if err := o.upsertSyncedMedia(ctx, entry, mediaType, "NONE", nil, nil, "", "PENDING_REVIEW", "", false); err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("upsert synced media %d: %v", entry.Media.ID, err))
@@ -663,11 +648,9 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 							return dispatchOutcome{shouldUpsert: false}
 						}
 					} else if !o.shouldDeferDeletion(entry, "Radarr movie file", title) {
-						if delErr := o.radarr.DeleteMovieFile(ctx, movie.MovieFileID); delErr != nil {
-							if !errors.Is(delErr, servarr.ErrNotFound) {
-								report.Errors = append(report.Errors, fmt.Sprintf("delete movie file %d: %v", movie.MovieFileID, delErr))
-							}
-						} else {
+						if deleted, delErr := o.radarr.DeleteMovieFile(ctx, movie.MovieFileID); delErr != nil {
+							report.Errors = append(report.Errors, fmt.Sprintf("delete movie file %d: %v", movie.MovieFileID, delErr))
+						} else if deleted {
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventDeleted,
 								AniListID:     intPtrIfPositive(entry.Media.ID),
@@ -2036,11 +2019,9 @@ type liveEpisodeDeleteSpec struct {
 func (o *Orchestrator) deleteSonarrEpisodeFilesAndRecord(ctx context.Context, spec liveEpisodeDeleteSpec) {
 	var deletedFileIDs []int
 	for _, fid := range spec.fileIDs {
-		if delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil {
-			if !errors.Is(delErr, servarr.ErrNotFound) {
-				spec.report.Errors = append(spec.report.Errors, fmt.Sprintf("%s %d: %v", spec.errPrefix, fid, delErr))
-			}
-		} else {
+		if deleted, delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil {
+			spec.report.Errors = append(spec.report.Errors, fmt.Sprintf("%s %d: %v", spec.errPrefix, fid, delErr))
+		} else if deleted {
 			deletedFileIDs = append(deletedFileIDs, fid)
 		}
 	}

@@ -166,3 +166,67 @@ it('renders item-level activity history columns, filters, debounced search, pagi
   component.$set({ completedSyncRunId: 2 });
   await vi.waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBeforeSync));
 });
+
+it('supports keyboard-focusable title button and keeps page/filter state consistent on fetch failure', async () => {
+  const occurredAt = '2026-12-05T18:30:00Z';
+  const fetchMock = vi.fn().mockImplementation(async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(url, 'http://localhost');
+    const page = Number(parsed.searchParams.get('page') || '1');
+    const eventType = parsed.searchParams.get('eventType') || '';
+
+    if (page === 2 || eventType === 'DELETED') {
+      return new Response(JSON.stringify({ error: 'backend unavailable' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        page: 1,
+        pageSize: 50,
+        totalRecords: 75,
+        records: [
+          {
+            id: 1,
+            occurredAt,
+            eventType: 'ADDED',
+            triggerType: 'SCHEDULED',
+            anilistId: 154587,
+            titleRomaji: 'Sousou no Frieren',
+            targetService: 'SONARR',
+            reason: 'Added series to Sonarr (CURRENT)',
+          },
+        ],
+      }),
+      { headers: { 'content-type': 'application/json' } },
+    );
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  component = new HistoryView({ target: document.body });
+  await vi.waitFor(() => expect(document.querySelectorAll('tbody tr')).toHaveLength(1));
+
+  // Focusable button inside the row opens Activity Details modal.
+  const titleBtn = document.querySelector('tbody tr button.titleButton') as HTMLButtonElement | null;
+  expect(titleBtn).not.toBeNull();
+  titleBtn?.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Activity Details'));
+  const closeBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Close');
+  closeBtn?.click();
+
+  // Failing page-2 navigation retains page-1 rows AND keeps footer at Page 1 of 2.
+  const nextBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Next'));
+  nextBtn?.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('backend unavailable'));
+  expect(document.body.textContent).toContain('Page 1 of 2 (75 total)');
+  expect(document.body.textContent).toContain('Sousou no Frieren');
+
+  // Failing filter change clears stale rows from the previous filter.
+  const eventSelect = document.querySelector('#history-event-filter') as HTMLSelectElement;
+  eventSelect.value = 'DELETED';
+  eventSelect.dispatchEvent(new Event('change'));
+  await vi.waitFor(() => expect(document.querySelectorAll('tbody tr')).toHaveLength(0));
+  expect(document.body.textContent).toContain('backend unavailable');
+});

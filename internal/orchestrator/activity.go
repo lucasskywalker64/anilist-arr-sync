@@ -187,10 +187,35 @@ func resolveStagedIdentity(ctx context.Context, q storage.Querier, action Staged
 				FROM synced_media WHERE anilist_id = ? LIMIT 1;
 			`, *id.AniListID).Scan(&dbAnilist, &dbRomaji, &dbEnglish, &dbTVDB, &dbTMDB)
 		case id.TVDBID != nil:
-			rowErr = q.QueryRowContext(ctx, `
+			// Only use TVDB fallback when a single unique AniList entry maps to this TVDB ID,
+			// so multi-season series do not misattribute a legacy staged action to another season.
+			rows, qErr := q.QueryContext(ctx, `
 				SELECT anilist_id, title_romaji, title_english, tvdb_id, tmdb_id
-				FROM synced_media WHERE tvdb_id = ? ORDER BY updated_at DESC LIMIT 1;
-			`, *id.TVDBID).Scan(&dbAnilist, &dbRomaji, &dbEnglish, &dbTVDB, &dbTMDB)
+				FROM synced_media WHERE tvdb_id = ? LIMIT 2;
+			`, *id.TVDBID)
+			if qErr != nil {
+				rowErr = qErr
+			} else {
+				defer func() { _ = rows.Close() }()
+				matches := 0
+				for rows.Next() {
+					matches++
+					if matches > 1 {
+						break
+					}
+					if scanErr := rows.Scan(&dbAnilist, &dbRomaji, &dbEnglish, &dbTVDB, &dbTMDB); scanErr != nil {
+						rowErr = scanErr
+						break
+					}
+				}
+				if rowErr == nil {
+					if err := rows.Err(); err != nil {
+						rowErr = err
+					} else if matches != 1 {
+						rowErr = sql.ErrNoRows
+					}
+				}
+			}
 		case id.TMDBID != nil:
 			rowErr = q.QueryRowContext(ctx, `
 				SELECT anilist_id, title_romaji, title_english, tvdb_id, tmdb_id

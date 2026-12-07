@@ -319,6 +319,10 @@ func (db *DB) QueryActivityHistory(ctx context.Context, query ActivityQuery) (Ac
 		if result.TotalRecords == 0 {
 			return nil
 		}
+		maxPage := (result.TotalRecords-1)/pageSize + 1
+		if page > maxPage {
+			return nil
+		}
 
 		offset := (page - 1) * pageSize
 		selectSQL := fmt.Sprintf(`

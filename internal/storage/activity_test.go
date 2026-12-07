@@ -261,4 +261,13 @@ func TestActivityHistory_InsertQueryFilterSearchAndPaginate(t *testing.T) {
 	if emptyPage.Records == nil || len(emptyPage.Records) != 0 {
 		t.Fatalf("expected empty non-nil slice, got %#v", emptyPage.Records)
 	}
+
+	// Out-of-range huge page (which would overflow (page-1)*pageSize) returns empty page, not page 1.
+	overflowPage, err := db.QueryActivityHistory(ctx, storage.ActivityQuery{Page: 46116860184273881, PageSize: 200})
+	if err != nil {
+		t.Fatalf("query huge page failed: %v", err)
+	}
+	if overflowPage.TotalRecords != 4 || len(overflowPage.Records) != 0 {
+		t.Fatalf("expected total=4 len=0 for overflowing page, got total=%d len=%d", overflowPage.TotalRecords, len(overflowPage.Records))
+	}
 }

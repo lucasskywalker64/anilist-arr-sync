@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,9 +96,7 @@ func TestActivityHistory_LiveSyncMutationsAndDeduplication(t *testing.T) {
 
 	alSrv := setupMockAniList(t, entries)
 
-	radarrAdded := false
-	radarrUnmonitored := false
-	radarrDeleted := false
+	var radarrAdded, radarrUnmonitored, radarrDeleted atomic.Bool
 	radarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -108,25 +108,25 @@ func TestActivityHistory_LiveSyncMutationsAndDeduplication(t *testing.T) {
 					ID:          22,
 					TMDBID:      502,
 					Title:       "Dropped Movie",
-					Monitored:   !radarrUnmonitored,
-					HasFile:     !radarrDeleted,
+					Monitored:   !radarrUnmonitored.Load(),
+					HasFile:     !radarrDeleted.Load(),
 					MovieFileID: 77,
 					Tags:        []int{1},
 				},
 			}
-			if radarrAdded {
+			if radarrAdded.Load() {
 				movies = append(movies, servarr.Movie{ID: 21, TMDBID: 501, Title: "Kimi no Na wa.", Monitored: true, Tags: []int{1}})
 			}
 			_ = json.NewEncoder(w).Encode(movies)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/movie":
-			radarrAdded = true
+			radarrAdded.Store(true)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(servarr.Movie{ID: 21, TMDBID: 501, Title: "Kimi no Na wa.", Monitored: true})
 		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/movie":
-			radarrUnmonitored = true
+			radarrUnmonitored.Store(true)
 			_ = json.NewEncoder(w).Encode(servarr.Movie{ID: 22, TMDBID: 502, Title: "Dropped Movie", Monitored: false})
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/moviefile/77":
-			radarrDeleted = true
+			radarrDeleted.Store(true)
 			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
@@ -134,8 +134,8 @@ func TestActivityHistory_LiveSyncMutationsAndDeduplication(t *testing.T) {
 	}))
 	t.Cleanup(radarrSrv.Close)
 
-	sonarrAdded := false
-	watchedUnmonitored := false
+	var sonarrAdded, watchedUnmonitored atomic.Bool
+	var watchedMu sync.Mutex
 	watchedDeleted := map[int]bool{}
 	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -153,7 +153,7 @@ func TestActivityHistory_LiveSyncMutationsAndDeduplication(t *testing.T) {
 					Seasons:   []servarr.Season{{SeasonNumber: 1, Monitored: true}},
 				},
 			}
-			if sonarrAdded {
+			if sonarrAdded.Load() {
 				list = append(list, servarr.Series{
 					ID:        33,
 					TVDBID:    603,
@@ -177,7 +177,7 @@ func TestActivityHistory_LiveSyncMutationsAndDeduplication(t *testing.T) {
 					Seasons:   []servarr.Season{{SeasonNumber: 1, Monitored: true}},
 				}})
 			case "tvdb:603":
-				if sonarrAdded {
+				if sonarrAdded.Load() {
 					_ = json.NewEncoder(w).Encode([]servarr.Series{{
 						ID:        33,
 						TVDBID:    603,
@@ -193,24 +193,32 @@ func TestActivityHistory_LiveSyncMutationsAndDeduplication(t *testing.T) {
 				_ = json.NewEncoder(w).Encode([]servarr.Series{})
 			}
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
-			sonarrAdded = true
+			sonarrAdded.Store(true)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(servarr.Series{ID: 33, TVDBID: 603, Title: "Sousou no Frieren", Monitored: true, Tags: []int{1}})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
+			watchedMu.Lock()
+			del901 := watchedDeleted[901]
+			del902 := watchedDeleted[902]
+			watchedMu.Unlock()
 			eps := []servarr.Episode{
-				{ID: 401, SeriesID: 34, SeasonNumber: 1, EpisodeNumber: 1, Monitored: !watchedUnmonitored, HasFile: !watchedDeleted[901], EpisodeFileID: 901},
-				{ID: 402, SeriesID: 34, SeasonNumber: 1, EpisodeNumber: 2, Monitored: !watchedUnmonitored, HasFile: !watchedDeleted[902], EpisodeFileID: 902},
+				{ID: 401, SeriesID: 34, SeasonNumber: 1, EpisodeNumber: 1, Monitored: !watchedUnmonitored.Load(), HasFile: !del901, EpisodeFileID: 901},
+				{ID: 402, SeriesID: 34, SeasonNumber: 1, EpisodeNumber: 2, Monitored: !watchedUnmonitored.Load(), HasFile: !del902, EpisodeFileID: 902},
 				{ID: 403, SeriesID: 34, SeasonNumber: 1, EpisodeNumber: 3, Monitored: true, HasFile: false},
 			}
 			_ = json.NewEncoder(w).Encode(eps)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/episode/monitor":
-			watchedUnmonitored = true
+			watchedUnmonitored.Store(true)
 			w.WriteHeader(http.StatusAccepted)
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/episodefile/901":
+			watchedMu.Lock()
 			watchedDeleted[901] = true
+			watchedMu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/episodefile/902":
+			watchedMu.Lock()
 			watchedDeleted[902] = true
+			watchedMu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
@@ -517,15 +525,14 @@ func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t 
 
 	// Part 1: Compound ADD_SERIES with WatchedEntry where first apply defers on empty episodes,
 	// and second apply prunes watched episode 1.
-	seriesAdded := false
-	episodesReady := false
+	var seriesAdded, episodesReady atomic.Bool
 	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
-			if !seriesAdded {
+			if !seriesAdded.Load() {
 				_ = json.NewEncoder(w).Encode([]servarr.Series{})
 				return
 			}
@@ -538,7 +545,7 @@ func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t 
 				Seasons:   []servarr.Season{{SeasonNumber: 1, Monitored: true}},
 			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
-			seriesAdded = true
+			seriesAdded.Store(true)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(servarr.Series{
 				ID:        77,
@@ -559,7 +566,7 @@ func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t 
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
 			if r.URL.Query().Get("seriesId") == "77" {
-				if !episodesReady {
+				if !episodesReady.Load() {
 					_ = json.NewEncoder(w).Encode([]servarr.Episode{})
 					return
 				}
@@ -569,9 +576,9 @@ func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t 
 				})
 				return
 			}
-			// Part 2: series 88 has 3 episodes in scope; ep 1 file was already removed (HasFile=false), ep 2 has file 8002 (deleted), ep 3 has no file.
+			// Part 2: series 88 has 3 episodes in scope; ep 1 has file 8001 (returns 404 on DELETE), ep 2 has file 8002 (deleted), ep 3 has no file.
 			_ = json.NewEncoder(w).Encode([]servarr.Episode{
-				{ID: 801, SeriesID: 88, SeasonNumber: 1, EpisodeNumber: 1, Monitored: false, HasFile: false, EpisodeFileID: 8001},
+				{ID: 801, SeriesID: 88, SeasonNumber: 1, EpisodeNumber: 1, Monitored: false, HasFile: true, EpisodeFileID: 8001},
 				{ID: 802, SeriesID: 88, SeasonNumber: 1, EpisodeNumber: 2, Monitored: false, HasFile: true, EpisodeFileID: 8002},
 				{ID: 803, SeriesID: 88, SeasonNumber: 1, EpisodeNumber: 3, Monitored: false, HasFile: false},
 			})
@@ -676,12 +683,12 @@ func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t 
 	}
 
 	// Retry after Sonarr finishes refreshing episodes -> unmonitors ep 1 and completes staged action.
-	episodesReady = true
+	episodesReady.Store(true)
 	if err := orch.ApplyStagedAction(ctx, addActionID); err != nil {
 		t.Fatalf("retry compound apply failed: %v", err)
 	}
 
-	// Apply partial episode delete (file 8001 is 404, file 8002 deleted).
+	// Apply partial episode delete (file 8001 returns HTTP 404, file 8002 deleted).
 	if err := orch.ApplyStagedAction(ctx, delActionID); err != nil {
 		t.Fatalf("partial episode delete apply failed: %v", err)
 	}
@@ -707,5 +714,239 @@ func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t 
 	gotEps, _ := delRec.Details["episodes"].([]any)
 	if len(gotEps) != 1 || gotEps[0].(float64) != 2 {
 		t.Errorf("expected episodes=[2] (only actually deleted episode), got %+v", delRec.Details["episodes"])
+	}
+}
+
+func TestActivityHistory_MidBatchDeleteFailureDedupAndAmbiguousTVDBFallback(t *testing.T) {
+	t.Parallel()
+
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	// 1. Mid-batch failure: file 9001 succeeds, file 9002 fails with 500 on first try and succeeds on retry.
+	var file9001Deleted, allowFile9002 atomic.Bool
+	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
+			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/90":
+			_ = json.NewEncoder(w).Encode(servarr.Series{ID: 90, TVDBID: 9090, Title: "Multi Season Show", Tags: []int{1}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
+			_ = json.NewEncoder(w).Encode([]servarr.Episode{
+				{ID: 911, SeriesID: 90, SeasonNumber: 1, EpisodeNumber: 1, Monitored: false, HasFile: !file9001Deleted.Load(), EpisodeFileID: 9001},
+				{ID: 912, SeriesID: 90, SeasonNumber: 1, EpisodeNumber: 2, Monitored: false, HasFile: true, EpisodeFileID: 9002},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/episodefile/9001":
+			file9001Deleted.Store(true)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/episodefile/9002":
+			if !allowFile9002.Load() {
+				http.Error(w, "temporary error", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/series":
+			_ = json.NewEncoder(w).Encode(servarr.Series{ID: 90, TVDBID: 9090, Title: "Multi Season Show", Monitored: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(sonarrSrv.Close)
+
+	// Radarr mock for 404 delete (must emit 0 DELETED rows) and legacy ADD_MOVIE dedup.
+	radarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
+			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie":
+			_ = json.NewEncoder(w).Encode([]servarr.Movie{})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie/95":
+			_ = json.NewEncoder(w).Encode(servarr.Movie{ID: 95, TMDBID: 9501, Title: "Gone Movie", Monitored: false, HasFile: true, MovieFileID: 9502, Tags: []int{1}})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/moviefile/9502":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(radarrSrv.Close)
+
+	reqUnmon := true
+	midBatchPayload, _ := json.Marshal(orchestrator.DeleteFilePayload{
+		StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Mid Batch Anime", AnilistStatus: "DROPPED"},
+		SeriesID:           90,
+		TVDBID:             9090,
+		AnilistID:          501,
+		EpisodeSeason:      1,
+		EpisodeIDs:         []int{911, 912},
+		EpisodeNumbers:     []int{1, 2},
+		EpisodeFileIDs:     []int{9001, 9002},
+		RequireUnmonitored: &reqUnmon,
+		Rule:               "DELETE_DROPPED",
+	})
+	radarr404Payload, _ := json.Marshal(orchestrator.DeleteFilePayload{
+		StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Gone Movie", AnilistStatus: "DROPPED"},
+		MovieID:            95,
+		MovieFileID:        9502,
+		TMDBID:             9501,
+		AnilistID:          502,
+		RequireUnmonitored: &reqUnmon,
+		Rule:               "DELETE_DROPPED",
+	})
+	// Legacy bare AddMovieRequest staged before upgrade (must dedup with enriched AddMoviePayload).
+	legacyAddMovieJSON, _ := json.Marshal(servarr.AddMovieRequest{
+		Title:               "Dedup Movie",
+		TMDBID:              9601,
+		QualityProfileID:    4,
+		RootFolderPath:      "/movies",
+		Monitored:           true,
+		MinimumAvailability: "announced",
+		AddOptions:          &servarr.AddMovieOptions{SearchForMovie: false},
+	})
+
+	var midBatchID, radarr404ID, ambiguousTVDBID int
+	if err := db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// Two synced_media rows sharing tvdb_id = 9090 (Season 1 and Season 2).
+		stmts := []string{
+			`INSERT INTO synced_media (anilist_id, media_type, title_romaji, anilist_status, target_service, tvdb_id, monitored_status) VALUES (601, 'SERIES', 'Show S1', 'CURRENT', 'SONARR', 9090, 'MONITORED');`,
+			`INSERT INTO synced_media (anilist_id, media_type, title_romaji, anilist_status, target_service, tvdb_id, monitored_status) VALUES (602, 'SERIES', 'Show S2', 'CURRENT', 'SONARR', 9090, 'MONITORED');`,
+			`INSERT INTO fribb_entries (anilist_id, tmdb_id, media_type) VALUES (603, 9601, 'MOVIE');`,
+		}
+		for _, s := range stmts {
+			if _, err := tx.ExecContext(ctx, s); err != nil {
+				return err
+			}
+		}
+		res1, err := tx.ExecContext(ctx, `
+			INSERT INTO staged_sync_actions (action_type, media_type, title, target_service, target_endpoint, payload_json, status)
+			VALUES ('DELETE_FILE', 'SERIES', 'Mid Batch Anime', 'SONARR', ?, ?, 'PENDING');
+		`, sonarrSrv.URL, string(midBatchPayload))
+		if err != nil {
+			return err
+		}
+		id1, _ := res1.LastInsertId()
+		midBatchID = int(id1)
+
+		res2, err := tx.ExecContext(ctx, `
+			INSERT INTO staged_sync_actions (action_type, media_type, title, target_service, target_endpoint, payload_json, status)
+			VALUES ('DELETE_FILE', 'MOVIE', 'Gone Movie', 'RADARR', ?, ?, 'PENDING');
+		`, radarrSrv.URL, string(radarr404Payload))
+		if err != nil {
+			return err
+		}
+		id2, _ := res2.LastInsertId()
+		radarr404ID = int(id2)
+
+		// Legacy pre-upgrade ADD_MOVIE row without audit metadata.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO staged_sync_actions (action_type, media_type, title, target_service, target_endpoint, payload_json, status)
+			VALUES ('ADD_MOVIE', 'MOVIE', 'Dedup Movie', 'RADARR', '', ?, 'PENDING');
+		`, string(legacyAddMovieJSON)); err != nil {
+			return err
+		}
+
+		// Legacy TVDB-only MONITOR_SEASON without anilistId where tvdb_id=9090 matches 2 seasons.
+		res3, err := tx.ExecContext(ctx, `
+			INSERT INTO staged_sync_actions (action_type, media_type, title, target_service, target_endpoint, payload_json, status)
+			VALUES ('MONITOR_SEASON', 'SERIES', 'Show S2', 'SONARR', ?, '{"seriesId":90,"tvdbId":9090,"seasonNumber":2}', 'PENDING');
+		`, sonarrSrv.URL)
+		if err != nil {
+			return err
+		}
+		id3, _ := res3.LastInsertId()
+		ambiguousTVDBID = int(id3)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	alSrv := setupMockAniList(t, []anilist.MediaListEntry{
+		{
+			Status: anilist.StatusCurrent,
+			Media: anilist.Media{
+				ID:     603,
+				Format: "MOVIE",
+				Title:  anilist.MediaTitle{Romaji: "Dedup Movie", English: "Dedup Movie EN"},
+			},
+		},
+	})
+
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "tester"
+	cfg.DryRunMode = true
+	cfg.AniListMovieStatus = "CURRENT"
+	cfg.TagName = "anilist-sync"
+	cfg.RadarrQualityProfileID = 4
+	cfg.RadarrRootFolderPath = "/movies"
+	cfg.RadarrMonitorOnAdd = true
+	cfg.RadarrSearchOnAdd = false
+
+	sonarrClient, err := servarr.NewSonarrClient(sonarrSrv.URL, "key")
+	if err != nil {
+		t.Fatalf("create sonarr client: %v", err)
+	}
+	radarrClient, err := servarr.NewRadarrClient(radarrSrv.URL, "key")
+	if err != nil {
+		t.Fatalf("create radarr client: %v", err)
+	}
+	orch := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL), sonarrClient, radarrClient)
+
+	// A. Dry-run sync must deduplicate against the pre-upgrade ADD_MOVIE row (total ADD_MOVIE pending stays 1).
+	if _, err := orch.Sync(ctx, orchestrator.TriggerManualWeb); err != nil {
+		t.Fatalf("dry-run sync failed: %v", err)
+	}
+	pending, err := orch.GetStagedActions(ctx, orchestrator.StagedStatusPending)
+	if err != nil {
+		t.Fatalf("get pending staged actions failed: %v", err)
+	}
+	addMovieCount := 0
+	for _, a := range pending {
+		if a.ActionType == orchestrator.ActionAddMovie {
+			addMovieCount++
+		}
+	}
+	if addMovieCount != 1 {
+		t.Fatalf("expected legacy ADD_MOVIE to deduplicate (count=1), got %d", addMovieCount)
+	}
+
+	// B. Mid-batch delete failure must record partial DELETED for ep 1 immediately, then retry records ep 2.
+	if err := orch.ApplyStagedAction(ctx, midBatchID); err == nil {
+		t.Fatalf("expected mid-batch delete to fail on file 9002")
+	}
+	allowFile9002.Store(true)
+	if err := orch.ApplyStagedAction(ctx, midBatchID); err != nil {
+		t.Fatalf("retry mid-batch delete failed: %v", err)
+	}
+
+	// C. Radarr DELETE returning HTTP 404 must emit zero DELETED events.
+	if err := orch.ApplyStagedAction(ctx, radarr404ID); err != nil {
+		t.Fatalf("radarr 404 delete apply failed: %v", err)
+	}
+
+	// D. Ambiguous legacy TVDB-only staged action must leave anilistId nil rather than guessing a season.
+	if err := orch.ApplyStagedAction(ctx, ambiguousTVDBID); err != nil {
+		t.Fatalf("ambiguous TVDB apply failed: %v", err)
+	}
+
+	page, err := db.QueryActivityHistory(ctx, storage.ActivityQuery{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("query activity failed: %v", err)
+	}
+	// Expect 3 rows newest-first: MONITORED (ambiguous TVDB), DELETED (ep 2), DELETED (ep 1). Zero rows for Gone Movie (404).
+	if page.TotalRecords != 3 {
+		t.Fatalf("expected 3 activity rows, got %d: %+v", page.TotalRecords, page.Records)
+	}
+	if page.Records[0].EventType != storage.ActivityEventMonitored || page.Records[0].AniListID != nil {
+		t.Errorf("expected ambiguous TVDB fallback to leave anilistId=nil, got %+v", page.Records[0])
+	}
+	if eps2, _ := page.Records[1].Details["episodes"].([]any); len(eps2) != 1 || eps2[0].(float64) != 2 {
+		t.Errorf("expected retry delete episodes=[2], got %+v", page.Records[1].Details)
+	}
+	if eps1, _ := page.Records[2].Details["episodes"].([]any); len(eps1) != 1 || eps1[0].(float64) != 1 {
+		t.Errorf("expected partial delete episodes=[1], got %+v", page.Records[2].Details)
 	}
 }

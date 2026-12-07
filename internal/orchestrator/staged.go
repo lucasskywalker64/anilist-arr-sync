@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -239,19 +240,19 @@ func (o *Orchestrator) stageAction(
 
 	return o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-			SELECT target_endpoint FROM staged_sync_actions
-			WHERE action_type = ? AND target_service = ? AND payload_json = ? AND status = 'PENDING';
-		`, string(actionType), targetService, string(payloadBytes))
+			SELECT target_endpoint, payload_json FROM staged_sync_actions
+			WHERE action_type = ? AND target_service = ? AND status = 'PENDING';
+		`, string(actionType), targetService)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {
-			var storedEndpoint string
-			if err := rows.Scan(&storedEndpoint); err != nil {
+			var storedEndpoint, storedPayload string
+			if err := rows.Scan(&storedEndpoint, &storedPayload); err != nil {
 				return err
 			}
-			if stagedEndpointKey(storedEndpoint) == endpoint {
+			if stagedEndpointKey(storedEndpoint) == endpoint && stagedMutationEqual(actionType, storedPayload, string(payloadBytes)) {
 				return nil
 			}
 		}
@@ -267,6 +268,44 @@ func (o *Orchestrator) stageAction(
 		`, string(actionType), mediaType, title, targetService, endpoint, string(payloadBytes))
 		return execErr
 	})
+}
+
+var stagedAuditOnlyKeys = []string{
+	"anilistId",
+	"titleRomaji",
+	"titleEnglish",
+	"anilistStatus",
+	"reason",
+	"resolutionTier",
+	"rule",
+	"progress",
+	"splitCour",
+}
+
+func stagedMutationEqual(actionType StagedActionType, a, b string) bool {
+	if a == b {
+		return true
+	}
+	var mapA, mapB map[string]any
+	if err := json.Unmarshal([]byte(a), &mapA); err != nil {
+		return false
+	}
+	if err := json.Unmarshal([]byte(b), &mapB); err != nil {
+		return false
+	}
+	stripAuditKeys := func(m map[string]any) {
+		for _, k := range stagedAuditOnlyKeys {
+			delete(m, k)
+		}
+		switch actionType {
+		case ActionDeleteFile, ActionUnmonitorEpisode, ActionDeleteEpisodeFile:
+			delete(m, "tvdbId")
+			delete(m, "tmdbId")
+		}
+	}
+	stripAuditKeys(mapA)
+	stripAuditKeys(mapB)
+	return reflect.DeepEqual(mapA, mapB)
 }
 
 // GetStagedActions retrieves staged actions matching the given status.
@@ -553,15 +592,7 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 			// Record ADDED immediately before watched-episode pruning so the event
 			// preserves chronological order and is not lost if Sonarr refresh defers retry.
 			if addedEntry != nil {
-				var ident stagedItemIdentity
-				_ = o.db.Read(ctx, func(ctx context.Context, q storage.Querier) error {
-					ident = resolveStagedIdentity(ctx, q, action)
-					return nil
-				})
-				fillStagedActivityIdentity(addedEntry, ident)
-				if _, actErr := o.db.InsertActivity(ctx, *addedEntry); actErr != nil {
-					logging.Component("orchestrator").Warn("record staged add series activity failed", "actionId", action.ID, "err", actErr)
-				}
+				o.recordStagedActivityImmediate(ctx, action, addedEntry)
 			}
 			report := &SyncReport{
 				stagedActionID:   action.ID,
@@ -860,11 +891,11 @@ func (o *Orchestrator) applyStagedAction(ctx context.Context, id int) error {
 				return errors.New("movie file changed since staging")
 			}
 			if payload.MovieFileID > 0 {
-				if err := o.radarr.DeleteMovieFile(ctx, payload.MovieFileID); err != nil {
-					if !errors.Is(err, servarr.ErrNotFound) {
-						return fmt.Errorf("execute delete movie file: %w", err)
-					}
-				} else {
+				deleted, err := o.radarr.DeleteMovieFile(ctx, payload.MovieFileID)
+				if err != nil {
+					return fmt.Errorf("execute delete movie file: %w", err)
+				}
+				if deleted {
 					details := map[string]any{
 						"filesDeleted":     1,
 						"stagedActionId":   action.ID,
@@ -1033,24 +1064,22 @@ type stagedEpisodeDeleteSpec struct {
 	reasonTemplate     string
 }
 
-func (o *Orchestrator) applyStagedSonarrEpisodeDelete(ctx context.Context, action StagedAction, spec stagedEpisodeDeleteSpec) (*storage.ActivityEntry, error) {
-	fileIDs, episodes, err := o.validateEpisodeDeletion(ctx, spec.seriesID, spec.episodeIDs, spec.fileIDs, spec.requireUnmonitored)
-	if err != nil {
-		return nil, err
+func (o *Orchestrator) recordStagedActivityImmediate(ctx context.Context, action StagedAction, entry *storage.ActivityEntry) {
+	if entry == nil || o.db == nil {
+		return
 	}
-	var deletedFileIDs []int
-	for _, fid := range fileIDs {
-		if delErr := o.sonarr.DeleteEpisodeFile(ctx, fid); delErr != nil {
-			if !errors.Is(delErr, servarr.ErrNotFound) {
-				return nil, fmt.Errorf("execute delete episode file %d: %w", fid, delErr)
-			}
-		} else {
-			deletedFileIDs = append(deletedFileIDs, fid)
-		}
+	var ident stagedItemIdentity
+	_ = o.db.Read(ctx, func(ctx context.Context, q storage.Querier) error {
+		ident = resolveStagedIdentity(ctx, q, action)
+		return nil
+	})
+	fillStagedActivityIdentity(entry, ident)
+	if _, actErr := o.db.InsertActivity(ctx, *entry); actErr != nil {
+		logging.Component("orchestrator").Warn("record staged activity failed", "actionId", action.ID, "eventType", entry.EventType, "err", actErr)
 	}
-	if len(deletedFileIDs) == 0 {
-		return nil, nil
-	}
+}
+
+func buildStagedSonarrDeleteActivity(action StagedAction, spec stagedEpisodeDeleteSpec, episodes []servarr.Episode, deletedFileIDs []int) *storage.ActivityEntry {
 	details := map[string]any{
 		"season":           spec.season,
 		"filesDeleted":     len(deletedFileIDs),
@@ -1078,7 +1107,32 @@ func (o *Orchestrator) applyStagedSonarrEpisodeDelete(ctx context.Context, actio
 		ServarrID:     intPtrIfPositive(spec.seriesID),
 		Reason:        fmt.Sprintf(spec.reasonTemplate, len(deletedFileIDs), spec.season),
 		Details:       details,
-	}, nil
+	}
+}
+
+func (o *Orchestrator) applyStagedSonarrEpisodeDelete(ctx context.Context, action StagedAction, spec stagedEpisodeDeleteSpec) (*storage.ActivityEntry, error) {
+	fileIDs, episodes, err := o.validateEpisodeDeletion(ctx, spec.seriesID, spec.episodeIDs, spec.fileIDs, spec.requireUnmonitored)
+	if err != nil {
+		return nil, err
+	}
+	var deletedFileIDs []int
+	for _, fid := range fileIDs {
+		deleted, delErr := o.sonarr.DeleteEpisodeFile(ctx, fid)
+		if delErr != nil {
+			if len(deletedFileIDs) > 0 {
+				partial := buildStagedSonarrDeleteActivity(action, spec, episodes, deletedFileIDs)
+				o.recordStagedActivityImmediate(ctx, action, partial)
+			}
+			return nil, fmt.Errorf("execute delete episode file %d: %w", fid, delErr)
+		}
+		if deleted {
+			deletedFileIDs = append(deletedFileIDs, fid)
+		}
+	}
+	if len(deletedFileIDs) == 0 {
+		return nil, nil
+	}
+	return buildStagedSonarrDeleteActivity(action, spec, episodes, deletedFileIDs), nil
 }
 
 func fillStagedActivityIdentity(entry *storage.ActivityEntry, ident stagedItemIdentity) {

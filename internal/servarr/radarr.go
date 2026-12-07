@@ -173,21 +173,21 @@ func (c *RadarrClient) UpdateMovie(ctx context.Context, movie *Movie) (*Movie, e
 }
 
 // DeleteMovieFile deletes a movie file from Radarr.
-// HTTP 404 responses are treated as idempotent successes.
-func (c *RadarrClient) DeleteMovieFile(ctx context.Context, movieFileID int) error {
+// Returns (true, nil) when removed, (false, nil) on HTTP 404 (idempotent), or (false, err) on failure.
+func (c *RadarrClient) DeleteMovieFile(ctx context.Context, movieFileID int) (bool, error) {
 	endpoint := fmt.Sprintf("/api/v3/moviefile/%d", movieFileID)
 	req, err := c.newRequest(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	_, err = c.do(req, nil)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("delete movie file %d: %w", movieFileID, err)
+		return false, fmt.Errorf("delete movie file %d: %w", movieFileID, err)
 	}
 
-	return nil
+	return true, nil
 }

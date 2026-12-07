@@ -64,13 +64,14 @@
   let isDetailModalOpen = false;
 
   let loadSeq = 0;
+  let loadedFilterKey = '';
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let seenSyncRunId = completedSyncRunId;
 
   $: totalPages = Math.max(1, Math.ceil(totalRecords / pageSize));
   $: if (completedSyncRunId !== seenSyncRunId) {
     seenSyncRunId = completedSyncRunId;
-    loadData();
+    loadData(page);
   }
 
   function clearSearchDebounce() {
@@ -118,49 +119,59 @@
     isDetailModalOpen = true;
   }
 
+  function currentFilterKey(): string {
+    return `${eventFilter}|${targetFilter}|${searchQuery.trim()}`;
+  }
+
   function handleFilterChange() {
-    page = 1;
-    loadData();
+    loadData(1);
   }
 
   function handleSearchInput() {
     clearSearchDebounce();
     searchDebounceTimer = setTimeout(() => {
-      page = 1;
-      loadData();
+      loadData(1);
     }, 250);
   }
 
   function goToPage(nextPage: number) {
     if (nextPage < 1 || nextPage > totalPages || nextPage === page) return;
-    page = nextPage;
-    loadData();
+    loadData(nextPage);
   }
 
-  async function loadData() {
+  async function loadData(requestedPage = page) {
     const seq = ++loadSeq;
+    const filterKey = currentFilterKey();
     loading = true;
     errorMsg = '';
     try {
       const res = await api.getActivityHistory({
-        page,
+        page: requestedPage,
         pageSize,
         eventType: eventFilter || undefined,
         target: targetFilter || undefined,
         search: searchQuery.trim() || undefined,
       });
       if (seq !== loadSeq) return;
-      totalRecords = res.totalRecords ?? 0;
-      const maxPage = Math.max(1, Math.ceil(totalRecords / pageSize));
-      if (page > maxPage) {
-        page = maxPage;
-        await loadData();
+      const nextTotal = res.totalRecords ?? 0;
+      const maxPage = Math.max(1, Math.ceil(nextTotal / pageSize));
+      if (requestedPage > maxPage) {
+        await loadData(maxPage);
         return;
       }
+      page = requestedPage;
+      totalRecords = nextTotal;
       records = res.records ?? [];
+      loadedFilterKey = filterKey;
     } catch (e: any) {
       if (seq !== loadSeq) return;
       errorMsg = e.message || 'Failed to load activity history';
+      if (filterKey !== loadedFilterKey) {
+        page = 1;
+        totalRecords = 0;
+        records = [];
+        loadedFilterKey = filterKey;
+      }
     } finally {
       if (seq === loadSeq) {
         loading = false;
@@ -169,7 +180,7 @@
   }
 
   onMount(() => {
-    loadData();
+    loadData(1);
   });
 
   onDestroy(() => {
@@ -183,7 +194,7 @@
       <PageToolbarButton
         label="Refresh"
         disabled={loading}
-        on:click={loadData}
+        on:click={() => loadData(page)}
       >
         <RefreshCw size={18} class={loading ? 'spinning' : ''} />
       </PageToolbarButton>
@@ -268,10 +279,16 @@
                   </Label>
                 </td>
                 <td class="titleCell">
-                  <div class="titleRomaji">{item.titleRomaji || '-'}</div>
-                  {#if item.titleEnglish && item.titleEnglish !== item.titleRomaji}
-                    <div class="titleEnglish">{item.titleEnglish}</div>
-                  {/if}
+                  <button
+                    type="button"
+                    class="titleButton"
+                    on:click|stopPropagation={() => openDetails(item)}
+                  >
+                    <span class="titleRomaji">{item.titleRomaji || '-'}</span>
+                    {#if item.titleEnglish && item.titleEnglish !== item.titleRomaji}
+                      <span class="titleEnglish">{item.titleEnglish}</span>
+                    {/if}
+                  </button>
                 </td>
                 <td>
                   {#if item.targetService === 'SONARR' || item.targetService === 'RADARR'}
@@ -486,6 +503,26 @@
 
   .titleCell {
     min-width: 220px;
+  }
+
+  .titleButton {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    width: 100%;
+    padding: 0;
+    border: none;
+    background: none;
+    text-align: left;
+    cursor: pointer;
+    font: inherit;
+    color: inherit;
+  }
+
+  .titleButton:focus-visible {
+    outline: 2px solid var(--themeBlue);
+    outline-offset: 2px;
+    border-radius: 3px;
   }
 
   .titleRomaji {
