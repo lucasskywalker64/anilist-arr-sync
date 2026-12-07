@@ -458,7 +458,7 @@
         on:refresh={loadGlobalData}
       />
     {:else if currentRoute === '/activity/history'}
-      <HistoryView />
+      <HistoryView {completedSyncRunId} />
     {:else if currentRoute === '/activity/blocklist' || currentRoute === '/activity/ignored'}
       <BlocklistView />
     {:else if isSettingsRoute(currentRoute)}

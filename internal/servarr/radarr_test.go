@@ -353,9 +353,12 @@ func TestRadarrClient_DeleteMovieFile(t *testing.T) {
 			t.Fatalf("NewRadarrClient failed: %v", err)
 		}
 
-		err = client.DeleteMovieFile(context.Background(), 88)
+		deleted, err := client.DeleteMovieFile(context.Background(), 88)
 		if err != nil {
 			t.Fatalf("DeleteMovieFile failed: %v", err)
+		}
+		if !deleted {
+			t.Fatalf("expected deleted=true on HTTP 200")
 		}
 		if deletedFileID != 88 {
 			t.Fatalf("expected deletedFileID 88, got %d", deletedFileID)
@@ -373,9 +376,12 @@ func TestRadarrClient_DeleteMovieFile(t *testing.T) {
 			t.Fatalf("NewRadarrClient failed: %v", err)
 		}
 
-		err = client.DeleteMovieFile(context.Background(), 999)
+		deleted, err := client.DeleteMovieFile(context.Background(), 999)
 		if err != nil {
 			t.Fatalf("expected nil error on 404, got %v", err)
+		}
+		if deleted {
+			t.Fatalf("expected deleted=false on HTTP 404")
 		}
 	})
 
@@ -390,9 +396,12 @@ func TestRadarrClient_DeleteMovieFile(t *testing.T) {
 			t.Fatalf("NewRadarrClient failed: %v", err)
 		}
 
-		err = client.DeleteMovieFile(context.Background(), 88)
+		deleted, err := client.DeleteMovieFile(context.Background(), 88)
 		if err == nil {
 			t.Fatal("expected error on 500, got nil")
+		}
+		if deleted {
+			t.Fatalf("expected deleted=false on HTTP 500")
 		}
 	})
 }

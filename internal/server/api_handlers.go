@@ -160,6 +160,9 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var existing int
+		updated := tx.QueryRowContext(ctx, "SELECT 1 FROM mapping_overrides WHERE anilist_id = ?;", req.AniListID).Scan(&existing) == nil
+
 		_, execErr := tx.ExecContext(ctx, `
 			INSERT INTO mapping_overrides (
 				anilist_id, media_type, tvdb_id, tmdb_id, seasons, title_override, episode_numbers, updated_at
@@ -178,8 +181,30 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		if execErr != nil {
 			return execErr
 		}
-		_, execErr = tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = ? WHERE anilist_id = ?;", titleVal, req.AniListID)
-		return execErr
+		if _, execErr = tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = ? WHERE anilist_id = ?;", titleVal, req.AniListID); execErr != nil {
+			return execErr
+		}
+
+		meta := lookupSyncedMediaMeta(ctx, tx, req.AniListID)
+		reason := fmt.Sprintf("Created mapping override (%s)", req.MediaType)
+		if updated {
+			reason = fmt.Sprintf("Updated mapping override (%s)", req.MediaType)
+		}
+		entry := buildOverrideActivityEntry(
+			storage.ActivityEventOverrideSaved,
+			req.AniListID,
+			meta,
+			req.MediaType,
+			req.TVDBID,
+			req.TMDBID,
+			seasons,
+			req.EpisodeNumbers,
+			req.TitleOverride,
+			reason,
+		)
+		entry.Details["updated"] = updated
+		_, actErr := storage.InsertActivityTx(ctx, tx, entry)
+		return actErr
 	})
 	if err != nil {
 		logging.Component("server").Error("save override failed", "anilistId", req.AniListID, "err", err)
@@ -210,11 +235,59 @@ func (s *Server) handleDeleteOverride(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		if _, execErr := tx.ExecContext(ctx, "DELETE FROM mapping_overrides WHERE anilist_id = ?;", id); execErr != nil {
+		var (
+			mediaType, seasons string
+			tvdbID, tmdbID     sql.NullInt64
+			titleOverride      sql.NullString
+			episodeNumbersJSON sql.NullString
+		)
+		hadExisting := tx.QueryRowContext(ctx, `
+			SELECT media_type, tvdb_id, tmdb_id, COALESCE(seasons, ''), title_override, episode_numbers
+			FROM mapping_overrides
+			WHERE anilist_id = ?;
+		`, id).Scan(&mediaType, &tvdbID, &tmdbID, &seasons, &titleOverride, &episodeNumbersJSON) == nil
+
+		res, execErr := tx.ExecContext(ctx, "DELETE FROM mapping_overrides WHERE anilist_id = ?;", id)
+		if execErr != nil {
 			return execErr
 		}
-		_, execErr := tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = NULL WHERE anilist_id = ?;", id)
-		return execErr
+		if _, execErr = tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = NULL WHERE anilist_id = ?;", id); execErr != nil {
+			return execErr
+		}
+
+		rowsAffected, _ := res.RowsAffected()
+		if !hadExisting || rowsAffected == 0 {
+			return nil
+		}
+
+		meta := lookupSyncedMediaMeta(ctx, tx, id)
+		var tvdbPtr, tmdbPtr *int
+		if tvdbID.Valid && tvdbID.Int64 > 0 {
+			v := int(tvdbID.Int64)
+			tvdbPtr = &v
+		}
+		if tmdbID.Valid && tmdbID.Int64 > 0 {
+			v := int(tmdbID.Int64)
+			tmdbPtr = &v
+		}
+		var eps []int
+		if episodeNumbersJSON.Valid && episodeNumbersJSON.String != "" && episodeNumbersJSON.String != "[]" {
+			_ = json.Unmarshal([]byte(episodeNumbersJSON.String), &eps)
+		}
+		entry := buildOverrideActivityEntry(
+			storage.ActivityEventOverrideDeleted,
+			id,
+			meta,
+			mediaType,
+			tvdbPtr,
+			tmdbPtr,
+			seasons,
+			eps,
+			titleOverride.String,
+			fmt.Sprintf("Deleted mapping override (%s)", mediaType),
+		)
+		_, actErr := storage.InsertActivityTx(ctx, tx, entry)
+		return actErr
 	})
 	if err != nil {
 		logging.Component("server").Error("delete override failed", "anilistId", id, "err", err)
@@ -1201,17 +1274,17 @@ func (s *Server) handleRejectStaged(w http.ResponseWriter, r *http.Request) {
 	} else if s.db != nil {
 		for _, id := range req.IDs {
 			err := s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
-				res, execErr := tx.ExecContext(ctx, "UPDATE staged_sync_actions SET status = 'REJECTED' WHERE id = ? AND status = 'PENDING';", id)
-				if execErr != nil {
-					return execErr
+				var exists int
+				if scanErr := tx.QueryRowContext(ctx, "SELECT 1 FROM staged_sync_actions WHERE id = ? AND status = 'PENDING';", id).Scan(&exists); scanErr != nil {
+					if errors.Is(scanErr, sql.ErrNoRows) {
+						return nil
+					}
+					return scanErr
 				}
-				rows, rowsErr := res.RowsAffected()
-				if rowsErr != nil {
-					return rowsErr
+				if rejectErr := orchestrator.RejectStagedActionTx(ctx, tx, id); rejectErr != nil {
+					return rejectErr
 				}
-				if rows > 0 {
-					rejected = append(rejected, id)
-				}
+				rejected = append(rejected, id)
 				return nil
 			})
 			if err != nil {
