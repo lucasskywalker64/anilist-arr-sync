@@ -181,7 +181,7 @@ it('shows green up-to-date banner on Docker when current and warning banner on e
     updateOwner: 'Docker',
     reason: 'Updates are managed by container image replacement.',
     releasesSource: 'embedded',
-    releasesError: 'GitHub API rate limit exceeded (HTTP 403)',
+    releasesError: 'GitHub API rate limit reached. Try again later.',
     releases: [{ version: 'v1.0.1', branch: 'main', releaseDate: '2026-11-27T00:00:00Z', installed: true, latest: true, installable: false }],
   }), { headers: { 'content-type': 'application/json' } })));
 
@@ -189,7 +189,7 @@ it('shows green up-to-date banner on Docker when current and warning banner on e
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain('Unable to check for updates. Showing bundled release history.'),
   );
-  expect(document.body.textContent).toContain('GitHub API rate limit exceeded (HTTP 403)');
+  expect(document.body.textContent).toContain('GitHub API rate limit reached. Try again later.');
   expect(document.body.textContent).not.toContain('The latest version of AniList-Arr-Sync is already installed');
 });
 

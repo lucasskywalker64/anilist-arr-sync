@@ -3,8 +3,10 @@ package updater
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -226,5 +228,32 @@ func TestEngineFetchReleases_RateLimitAndUnconfiguredErrors(t *testing.T) {
 	unconfigured := &Engine{}
 	if _, err := unconfigured.FetchReleases(context.Background(), "main"); err == nil {
 		t.Fatal("expected error for unconfigured engine")
+	}
+}
+
+func TestFriendlyReleaseFeedError_HidesRawTransportDetails(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"rate limit", ErrRateLimited, "GitHub API rate limit reached. Try again later."},
+		{"unconfigured", ErrFeedUnconfigured, "Update checks are not configured for this build."},
+		{"invalid json", ErrFeedResponseInvalid, "Received an unreadable release response from GitHub."},
+		{"server 502", &httpStatusError{code: http.StatusBadGateway}, "GitHub is temporarily unavailable. Try again later."},
+		{"client 404", &httpStatusError{code: http.StatusNotFound}, "GitHub returned an unexpected response (HTTP 404)."},
+		{"timeout", context.DeadlineExceeded, "Connection to GitHub timed out. Check your internet connection or proxy settings."},
+		{"proxy refused", &url.Error{Op: "Get", URL: "https://api.github.com/repos/example/releases", Err: errors.New("proxyconnect tcp: dial tcp 127.0.0.1:1: connect: connection refused")}, "Could not connect to GitHub. Check your internet connection or proxy settings."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FriendlyReleaseFeedError(tc.err)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, "https://") || strings.Contains(got, "dial tcp") || strings.Contains(got, "proxyconnect") {
+				t.Fatalf("leaked raw transport detail: %q", got)
+			}
+		})
 	}
 }

@@ -81,8 +81,8 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 	if feedErr != nil {
 		releases = updater.EmbeddedReleases()
 		releasesSource = "embedded"
-		releasesError = logging.RedactError(feedErr, false)
-		logging.Component("updater").Warn("release feed fetch failed", "branch", branch, "err", releasesError)
+		releasesError = updater.FriendlyReleaseFeedError(feedErr)
+		logging.Component("updater").Warn("release feed fetch failed", "branch", branch, "err", logging.RedactError(feedErr, false))
 	}
 
 	status.Branch = branch

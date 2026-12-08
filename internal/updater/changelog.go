@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -294,6 +296,57 @@ func sortReleaseEntries(entries []ReleaseEntry) {
 	})
 }
 
+var (
+	// ErrRateLimited indicates GitHub rejected a release feed request due to rate limiting.
+	ErrRateLimited = errors.New("GitHub API rate limit exceeded")
+	// ErrFeedUnconfigured indicates the updater has no HTTP client or release API base URL.
+	ErrFeedUnconfigured = errors.New("release feed is not configured")
+	// ErrFeedResponseInvalid indicates GitHub returned an unreadable or oversized release payload.
+	ErrFeedResponseInvalid = errors.New("invalid release feed response")
+)
+
+type httpStatusError struct {
+	code int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("GitHub API returned HTTP %d", e.code)
+}
+
+// FriendlyReleaseFeedError maps a release-feed fetch error to a plain,
+// user-facing message without exposing raw transport, URL, or socket details.
+func FriendlyReleaseFeedError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrRateLimited) {
+		return "GitHub API rate limit reached. Try again later."
+	}
+	if errors.Is(err, ErrFeedUnconfigured) {
+		return "Update checks are not configured for this build."
+	}
+	if errors.Is(err, ErrFeedResponseInvalid) {
+		return "Received an unreadable release response from GitHub."
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		if statusErr.code >= http.StatusInternalServerError {
+			return "GitHub is temporarily unavailable. Try again later."
+		}
+		return fmt.Sprintf("GitHub returned an unexpected response (HTTP %d).", statusErr.code)
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return "Connection to GitHub timed out. Check your internet connection or proxy settings."
+	}
+	var urlErr *url.Error
+	var opErr *net.OpError
+	if errors.As(err, &urlErr) || errors.As(err, &opErr) {
+		return "Could not connect to GitHub. Check your internet connection or proxy settings."
+	}
+	return "Could not reach GitHub right now. Try again later."
+}
+
 // FetchReleases fetches read-only release metadata from GitHub for the selected
 // branch without modifying Engine.Status() restrictions.
 func (e *Engine) FetchReleases(ctx context.Context, branch string) ([]ReleaseEntry, error) {
@@ -301,10 +354,10 @@ func (e *Engine) FetchReleases(ctx context.Context, branch string) ([]ReleaseEnt
 		return nil, errors.New("unsupported update branch")
 	}
 	if e.Client == nil || strings.TrimSpace(e.APIBase) == "" {
-		return nil, errors.New("release feed is not configured")
+		return nil, ErrFeedUnconfigured
 	}
-	url := strings.TrimRight(e.APIBase, "/") + "/releases?per_page=25"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	reqURL := strings.TrimRight(e.APIBase, "/") + "/releases?per_page=25"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -322,10 +375,10 @@ func (e *Engine) FetchReleases(ctx context.Context, branch string) ([]ReleaseEnt
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusTooManyRequests ||
 		(resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0") {
-		return nil, fmt.Errorf("GitHub API rate limit exceeded (HTTP %d)", resp.StatusCode)
+		return nil, fmt.Errorf("%w (HTTP %d)", ErrRateLimited, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+		return nil, &httpStatusError{code: resp.StatusCode}
 	}
 	const limit = 4 << 20
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -333,11 +386,11 @@ func (e *Engine) FetchReleases(ctx context.Context, branch string) ([]ReleaseEnt
 		return nil, err
 	}
 	if int64(len(body)) > limit {
-		return nil, errors.New("release feed exceeds size limit")
+		return nil, fmt.Errorf("%w: exceeds size limit", ErrFeedResponseInvalid)
 	}
 	var raw []githubReleaseEntry
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrFeedResponseInvalid, err)
 	}
 
 	entries := make([]ReleaseEntry, 0, len(raw))

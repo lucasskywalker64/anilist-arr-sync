@@ -476,8 +476,8 @@ func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
 	// Live refresh failure falls back directly to embedded CHANGELOG.md and clears stale cache.
 	failNext = true
 	fallback := getStatus("/api/v1/update/status?refresh=true")
-	if fallback.ReleasesSource != "embedded" || !strings.Contains(strings.ToLower(fallback.ReleasesError), "rate limit") {
-		t.Fatalf("expected embedded fallback on rate limit: source=%q err=%q", fallback.ReleasesSource, fallback.ReleasesError)
+	if fallback.ReleasesSource != "embedded" || fallback.ReleasesError != "GitHub API rate limit reached. Try again later." {
+		t.Fatalf("expected friendly embedded fallback on rate limit: source=%q err=%q", fallback.ReleasesSource, fallback.ReleasesError)
 	}
 	if len(fallback.Releases) == 0 || fallback.Releases[0].Version != "v1.0.1" {
 		t.Fatalf("expected embedded v1.0.1 release, got %+v", fallback.Releases)
