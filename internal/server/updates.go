@@ -43,12 +43,16 @@ func (s *Server) updateStatusSlotLocked(branch string) *updateStatusSlot {
 	return slot
 }
 
-func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.Status {
-	cfg := s.Config()
-	branch := strings.TrimSpace(cfg.UpdateBranch)
+func normalizeUpdateBranch(branch string) string {
+	branch = strings.TrimSpace(branch)
 	if branch == "" {
-		branch = "main"
+		return "main"
 	}
+	return branch
+}
+
+func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.Status {
+	branch := normalizeUpdateBranch(s.Config().UpdateBranch)
 	owner, _ := s.updater.EffectiveOwnership()
 	now := s.currentUpdateStatusTime()
 
@@ -91,13 +95,9 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 	}
 
 	cacheable := releasesSource == "github" &&
-		(status.Owner == "Docker" || (statusErr == nil && status.LatestCommit != "") || !s.updater.HasPublicKey())
+		(status.Owner == "Docker" || (statusErr == nil && status.LatestCommit != "") || s.updater.PublicKey == "")
 	if cacheable {
-		currentBranch := strings.TrimSpace(s.Config().UpdateBranch)
-		if currentBranch == "" {
-			currentBranch = "main"
-		}
-		if currentBranch == branch {
+		if normalizeUpdateBranch(s.Config().UpdateBranch) == branch {
 			s.updateStatusMu.Lock()
 			slot := s.updateStatusSlotLocked(branch)
 			if reqSeq >= slot.minWriteSeq {
@@ -127,6 +127,9 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 }
 
 func (s *Server) applyRestartRestriction(status *updater.Status) {
+	if status.Owner == "Docker" {
+		return
+	}
 	if reason := s.updateRestriction(); reason != "" {
 		status.CanUpdate = false
 		status.Reason = reason
@@ -134,22 +137,9 @@ func (s *Server) applyRestartRestriction(status *updater.Status) {
 }
 
 func decorateReleaseFlags(s *updater.Status) {
-	if len(s.Releases) == 0 {
-		return
-	}
-	latestIdx := -1
-	for i := range s.Releases {
-		if s.Releases[i].Version == s.LatestVersion {
-			latestIdx = i
-			break
-		}
-	}
-	if latestIdx == -1 {
-		latestIdx = 0
-	}
 	for i := range s.Releases {
 		s.Releases[i].Installed = s.Releases[i].Version == s.CurrentVersion
-		s.Releases[i].Latest = i == latestIdx
+		s.Releases[i].Latest = s.LatestVersion != "" && s.Releases[i].Version == s.LatestVersion
 		s.Releases[i].Installable = s.Releases[i].Latest && s.CanUpdate
 	}
 }

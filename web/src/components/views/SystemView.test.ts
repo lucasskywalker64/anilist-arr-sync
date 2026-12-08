@@ -193,6 +193,27 @@ it('shows green up-to-date banner on Docker when current and warning banner on e
   expect(document.body.textContent).not.toContain('The latest version of AniList-Arr-Sync is already installed');
 });
 
+it('shows BuiltIn blocked warning banner when restart or verification prevents updating', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    currentVersion: 'v1.0.1',
+    latestVersion: 'v1.1.0',
+    branch: 'main',
+    updateAvailable: true,
+    canUpdate: false,
+    updateOwner: 'BuiltIn',
+    reason: 'A restart is required before updating to apply pending settings.',
+    releasesSource: 'github',
+    releases: [{ version: 'v1.1.0', branch: 'main', releaseDate: '2026-12-06T00:00:00Z', installed: false, latest: true, installable: false }],
+  }), { headers: { 'content-type': 'application/json' } })));
+
+  component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain('A restart is required before updating to apply pending settings.'),
+  );
+  expect(document.body.textContent).not.toContain('Install Latest');
+  expect(document.body.textContent).not.toContain('The latest version of AniList-Arr-Sync is already installed');
+});
+
 it('renders Events with Level, Time, Component, Message columns, filter, details modal, and clear confirmation', async () => {
   const eventTime = '2026-12-05T17:00:00Z';
   let cleared = false;

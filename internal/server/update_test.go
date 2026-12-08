@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -446,6 +447,32 @@ func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
 		t.Fatalf("expected TTL expiry to hit GitHub, got hits=%d", hits)
 	}
 
+	// Switching branch keys cache independently (main vs develop).
+	putBranch := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(`{"updateBranch":"develop"}`))
+	putBranch.Header.Set("X-Api-Key", cfg.APIKey)
+	putBranchRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(putBranchRec, putBranch)
+	if putBranchRec.Code != http.StatusOK {
+		t.Fatalf("PUT updateBranch: %d %s", putBranchRec.Code, putBranchRec.Body.String())
+	}
+	devStatus := getStatus("/api/v1/update/status")
+	if hits != 4 || devStatus.Branch != "develop" {
+		t.Fatalf("expected branch switch to miss cache: hits=%d branch=%q", hits, devStatus.Branch)
+	}
+
+	// Pending restart on Docker must preserve Docker ownership reason instead of overwriting it.
+	putPort := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(`{"port":8181}`))
+	putPort.Header.Set("X-Api-Key", cfg.APIKey)
+	putPortRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(putPortRec, putPort)
+	if putPortRec.Code != http.StatusOK {
+		t.Fatalf("PUT port: %d %s", putPortRec.Code, putPortRec.Body.String())
+	}
+	dockerRestart := getStatus("/api/v1/update/status")
+	if dockerRestart.Reason != "Updates are managed by container image replacement." {
+		t.Fatalf("Docker reason overwritten by pending restart: %q", dockerRestart.Reason)
+	}
+
 	// Live refresh failure falls back directly to embedded CHANGELOG.md and clears stale cache.
 	failNext = true
 	fallback := getStatus("/api/v1/update/status?refresh=true")
@@ -597,6 +624,34 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 		t.Fatalf("expected recovered status after removing lock: %+v", unlocked)
 	}
 
+	// Failure cooldown inserted into update_history must apply immediately on cached status with 0 extra GitHub hits.
+	if err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO update_history(version,status,rolled_back,error_message,cooldown_until) VALUES(?,?,?,?,?)`,
+			"main:v2.0.0:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"FAILED",
+			true,
+			"startup failed",
+			time.Now().Add(2*time.Hour).UTC().Format(time.RFC3339Nano),
+		)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cooled := getStatus("/api/v1/update/status")
+	if githubHits != hitsAfterFirst {
+		t.Fatalf("expected cache hit with cooldown row, hits went %d -> %d", hitsAfterFirst, githubHits)
+	}
+	if cooled.CanUpdate || !strings.Contains(cooled.Reason, "24-hour cooldown") || cooled.Releases[0].Installable {
+		t.Fatalf("expected 24-hour cooldown on cached status: %+v", cooled)
+	}
+	if err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM update_history`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Pending restart must also apply immediately on cached status with 0 extra GitHub hits.
 	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(`{"port":8181}`))
 	putReq.Header.Set("X-Api-Key", cfg.APIKey)
@@ -611,5 +666,20 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 	}
 	if restartStatus.CanUpdate || !strings.Contains(restartStatus.Reason, "restart") || restartStatus.Releases[0].Installable {
 		t.Fatalf("expected restart restriction on cached status: %+v", restartStatus)
+	}
+}
+
+func TestDecorateReleaseFlags_DoesNotMarkOlderReleaseLatestOrInstallable(t *testing.T) {
+	st := updater.Status{
+		CurrentVersion: "v1.0.1",
+		LatestVersion:  "v2.0.0",
+		CanUpdate:      true,
+		Releases: []updater.ReleaseEntry{
+			{Version: "v1.0.1", Branch: "main"},
+		},
+	}
+	decorateReleaseFlags(&st)
+	if !st.Releases[0].Installed || st.Releases[0].Latest || st.Releases[0].Installable {
+		t.Fatalf("older release was wrongly marked latest/installable: %+v", st.Releases[0])
 	}
 }

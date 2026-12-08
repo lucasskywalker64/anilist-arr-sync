@@ -57,7 +57,7 @@ var (
 	changelogHeadingRe = regexp.MustCompile(`^##\s+\[?(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\]?(?:\s+-\s+(\d{4}-\d{2}-\d{2}))?\s*$`)
 	linkRefRe          = regexp.MustCompile(`^\[([^\]]+)\]:\s+(\S+)\s*$`)
 	fullChangelogRe    = regexp.MustCompile(`^\*\*Full Changelog\*\*:\s*(\S+)\s*$`)
-	prSuffixRe         = regexp.MustCompile(`(?:\s+by\s+@[A-Za-z0-9][A-Za-z0-9-]*)?\s+in\s+(https://github\.com/[^\s]+/pull/([1-9][0-9]*))\s*$`)
+	prSuffixRe         = regexp.MustCompile(`(?:\s+by\s+@[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?)?\s+in\s+(https://github\.com/[^\s]+/pull/([1-9][0-9]*))\s*$`)
 )
 
 // IsNewerVersion reports whether candidate should be treated as an available

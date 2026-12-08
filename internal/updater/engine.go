@@ -15,7 +15,11 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
-	"golang.org/x/mod/semver"
+)
+
+const (
+	updateLockReason = "An update worker or incomplete recovery owns staging. Check the worker log before retrying."
+	cooldownReason   = "This build is in a 24-hour cooldown after a failed update."
 )
 
 // Engine is owned by the runtime; settings are read for each operation.
@@ -61,23 +65,14 @@ func Ownership(container bool) (string, string) {
 
 func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	cfg := e.Config()
-	container := false
-	if e.Container != nil {
-		container = e.Container(cfg.UpdateMechanism)
-	} else {
-		container = config.IsContainerized(cfg.UpdateMechanism)
-	}
-	owner, reason := Ownership(container)
+	owner, reason := e.EffectiveOwnership()
 	s := Status{CurrentVersion: e.Current.Version, LatestVersion: e.Current.Version, Branch: cfg.UpdateBranch, Commit: e.Current.Commit,
 		Owner: owner, Reason: reason, LastCheckedAt: time.Now().UTC()}
 	if reason != "" {
 		return s, nil, nil
 	}
-	if _, err := os.Stat(filepath.Join(e.Staging, "update.lock")); err == nil {
-		s.Reason = "An update worker or incomplete recovery owns staging. Check the worker log before retrying."
-		return s, nil, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		s.Reason = err.Error()
+	if lockReason, err := e.stagingLockReason(); lockReason != "" || err != nil {
+		s.Reason = lockReason
 		return s, nil, err
 	}
 	c, err := e.discover(ctx, cfg.UpdateBranch)
@@ -87,14 +82,14 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 		return s, nil, err
 	}
 	s.LatestVersion, s.LatestCommit, s.ReleaseNotes = c.Version, c.Commit, c.notes
-	s.UpdateAvailable = !semver.IsValid(e.Current.Version) || semver.Compare(c.Version, e.Current.Version) > 0
+	s.UpdateAvailable = IsNewerVersion(e.Current.Version, c.Version)
 	blocked, err := Blocked(ctx, e.DB, c.Identity, time.Now())
 	if err != nil {
 		s.Reason = err.Error()
 		return s, nil, err
 	}
 	if blocked {
-		s.Reason = "This build is in a 24-hour cooldown after a failed update."
+		s.Reason = cooldownReason
 	}
 	s.CanUpdate = s.UpdateAvailable && !blocked
 	logging.Component("updater").Info("update check completed",
@@ -104,6 +99,15 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 		"canUpdate", s.CanUpdate,
 	)
 	return s, c, nil
+}
+
+func (e *Engine) stagingLockReason() (string, error) {
+	if _, err := os.Stat(filepath.Join(e.Staging, "update.lock")); err == nil {
+		return updateLockReason, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err.Error(), err
+	}
+	return "", nil
 }
 
 // Status checks the selected channel and reports installation restrictions.
@@ -127,24 +131,15 @@ func (e *Engine) EffectiveOwnership() (string, string) {
 	return Ownership(container)
 }
 
-// HasPublicKey reports whether the engine has a configured Minisign public key.
-func (e *Engine) HasPublicKey() bool {
-	return e.PublicKey != ""
-}
-
 // CheckLocalRestrictions re-evaluates local staging lock and cooldown restrictions
 // against a cached BuiltIn status without making any network calls.
 func (e *Engine) CheckLocalRestrictions(ctx context.Context, s *Status) {
 	if s == nil || s.Owner != "BuiltIn" {
 		return
 	}
-	if _, err := os.Stat(filepath.Join(e.Staging, "update.lock")); err == nil {
+	if lockReason, err := e.stagingLockReason(); lockReason != "" || err != nil {
 		s.CanUpdate = false
-		s.Reason = "An update worker or incomplete recovery owns staging. Check the worker log before retrying."
-		return
-	} else if !errors.Is(err, os.ErrNotExist) {
-		s.CanUpdate = false
-		s.Reason = err.Error()
+		s.Reason = lockReason
 		return
 	}
 	if s.LatestCommit == "" {
@@ -163,7 +158,7 @@ func (e *Engine) CheckLocalRestrictions(ctx context.Context, s *Status) {
 	}
 	if blocked {
 		s.CanUpdate = false
-		s.Reason = "This build is in a 24-hour cooldown after a failed update."
+		s.Reason = cooldownReason
 		return
 	}
 	s.CanUpdate = s.UpdateAvailable

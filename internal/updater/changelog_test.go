@@ -47,6 +47,7 @@ func TestParseReleaseBody_PrereleaseGenerateNotes(t *testing.T) {
 	raw := "## What's Changed\n" +
 		"* feat(web): group sync cleanup policy by @lucasskywalker64 in https://github.com/lucasskywalker64/anilist-arr-sync/pull/115\n" +
 		"* fix(updater): handle `update.lock` cleanly by @contributor-1 in https://github.com/lucasskywalker64/anilist-arr-sync/pull/118\n" +
+		"* chore(deps): bump svelte from 5.57.2 to 5.57.3 by @dependabot[bot] in https://github.com/lucasskywalker64/anilist-arr-sync/pull/120\n" +
 		"* chore: manual note without PR link\n\n\n" +
 		"**Full Changelog**: https://github.com/lucasskywalker64/anilist-arr-sync/compare/v1.1.0-rc.1...v1.1.0-rc.2\n\n" +
 		"---\n\n" +
@@ -61,7 +62,7 @@ func TestParseReleaseBody_PrereleaseGenerateNotes(t *testing.T) {
 	if compareURL != wantCompare {
 		t.Fatalf("compareURL = %q, want %q", compareURL, wantCompare)
 	}
-	if len(sections) != 1 || sections[0].Title != "What's Changed" || len(sections[0].Items) != 3 {
+	if len(sections) != 1 || sections[0].Title != "What's Changed" || len(sections[0].Items) != 4 {
 		t.Fatalf("sections = %+v", sections)
 	}
 	got0 := sections[0].Items[0]
@@ -73,8 +74,12 @@ func TestParseReleaseBody_PrereleaseGenerateNotes(t *testing.T) {
 		t.Fatalf("item[1] = %+v", got1)
 	}
 	got2 := sections[0].Items[2]
-	if got2.Text != "chore: manual note without PR link" || got2.PRNumber != 0 || got2.PRURL != "" {
+	if got2.Text != "chore(deps): bump svelte from 5.57.2 to 5.57.3" || got2.PRNumber != 120 || got2.PRURL != "https://github.com/lucasskywalker64/anilist-arr-sync/pull/120" {
 		t.Fatalf("item[2] = %+v", got2)
+	}
+	got3 := sections[0].Items[3]
+	if got3.Text != "chore: manual note without PR link" || got3.PRNumber != 0 || got3.PRURL != "" {
+		t.Fatalf("item[3] = %+v", got3)
 	}
 }
 

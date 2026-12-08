@@ -199,7 +199,7 @@ export interface UpdateStatus {
   latestCommit?: string;
   releaseNotes?: string;
   lastCheckedAt?: string;
-  releasesSource?: string;
+  releasesSource?: 'github' | 'embedded';
   releasesError?: string;
   releases?: ReleaseEntry[];
 }
