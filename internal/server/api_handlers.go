@@ -1047,18 +1047,33 @@ func formatUTCRFC3339(t time.Time) *string {
 	return &formatted
 }
 
+const (
+	summaryStatusIdle    = "IDLE"
+	summaryStatusRunning = "RUNNING"
+)
+
+func (s *Server) syncSnapshot() (bool, *orchestrator.SyncReport) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	return s.orch != nil && s.orch.IsSyncing(), s.lastSyncReport
+}
+
+func newerSyncReport(current, candidate *orchestrator.SyncReport) *orchestrator.SyncReport {
+	if candidate != nil && (current == nil || candidate.StartTime.After(current.StartTime)) {
+		return candidate
+	}
+	return current
+}
+
 // handleGetSyncStatus returns orchestrator progress and active sync state.
 func (s *Server) handleGetSyncStatus(w http.ResponseWriter, r *http.Request) {
-	s.syncMu.Lock()
-	running := s.orch != nil && s.orch.IsSyncing()
-	lastReport := s.lastSyncReport
-	s.syncMu.Unlock()
+	running, lastReport := s.syncSnapshot()
 
 	if s.db != nil {
 		_ = s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
 			dbReport, err := queryLatestSyncReport(ctx, q)
-			if err == nil && dbReport != nil && (lastReport == nil || dbReport.StartTime.After(lastReport.StartTime)) {
-				lastReport = dbReport
+			if err == nil {
+				lastReport = newerSyncReport(lastReport, dbReport)
 			}
 			return nil
 		})
@@ -1090,15 +1105,13 @@ type SummaryResponse struct {
 // handleGetSummary returns a flat JSON snapshot of sync, review/staged queues,
 // scheduler, and library metrics for dashboard widgets.
 func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.db == nil {
 		s.writeJSONError(w, http.StatusInternalServerError, "database not configured")
 		return
 	}
 
-	s.syncMu.Lock()
-	running := s.orch != nil && s.orch.IsSyncing()
-	lastReport := s.lastSyncReport
-	s.syncMu.Unlock()
+	running, lastReport := s.syncSnapshot()
 
 	var (
 		libraryStats  LibraryStats
@@ -1111,9 +1124,7 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if dbReport != nil && (lastReport == nil || dbReport.StartTime.After(lastReport.StartTime)) {
-			lastReport = dbReport
-		}
+		lastReport = newerSyncReport(lastReport, dbReport)
 		if libraryStats, err = queryLibraryStats(ctx, q); err != nil {
 			return err
 		}
@@ -1140,7 +1151,7 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := SummaryResponse{
-		Status:        "IDLE",
+		Status:        summaryStatusIdle,
 		Running:       running,
 		PendingReview: pendingReview,
 		PendingStaged: pendingStaged,
@@ -1157,11 +1168,10 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 		resp.LastSyncErrorCount = len(lastReport.Errors)
 	}
 	if running {
-		resp.Status = "RUNNING"
+		resp.Status = summaryStatusRunning
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
 }

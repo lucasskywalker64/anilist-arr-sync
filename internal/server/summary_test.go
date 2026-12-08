@@ -14,6 +14,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/scheduler"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
 func TestSummaryEndpoint_FreshDatabaseIdle(t *testing.T) {
@@ -235,6 +236,104 @@ func TestSummaryEndpoint_PopulatedDataAndLiveQueues(t *testing.T) {
 	}
 }
 
+func TestSummaryEndpoint_PersistedSuccessAndFailedStatuses(t *testing.T) {
+	tests := []struct {
+		name           string
+		status         string
+		errorsJSON     sql.NullString
+		wantErrorCount int
+	}{
+		{
+			name:           "persisted SUCCESS with null errors",
+			status:         "SUCCESS",
+			errorsJSON:     sql.NullString{},
+			wantErrorCount: 0,
+		},
+		{
+			name:           "persisted FAILED with recorded errors",
+			status:         "FAILED",
+			errorsJSON:     sql.NullString{String: `["anilist rate limit"]`, Valid: true},
+			wantErrorCount: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestStorage(t)
+			runTime := time.Date(2026, 12, 3, 8, 15, 0, 0, time.UTC)
+			if err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `
+					INSERT INTO sync_history (
+						run_timestamp, duration_ms, status, items_scanned,
+						added_radarr, monitored_sonarr, unmonitored_sonarr, unmonitored_radarr,
+						queued_review, errors_json, trigger_type
+					) VALUES (?, 3210, ?, 99, 0, 0, 0, 0, 0, ?, 'SCHEDULED');
+				`, runTime, tc.status, tc.errorsJSON)
+				return err
+			}); err != nil {
+				t.Fatalf("seed sync_history: %v", err)
+			}
+
+			cfg := config.NewDefault()
+			cfg.APIKey = "summary-key"
+			srv := NewServer(cfg, "", db, nil, nil)
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
+			req.Header.Set("X-Api-Key", cfg.APIKey)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+			}
+			var got SummaryResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if got.Status != tc.status || got.Running || got.LastSyncErrorCount != tc.wantErrorCount {
+				t.Errorf("got status=%q running=%v errors=%d, want %q/false/%d",
+					got.Status, got.Running, got.LastSyncErrorCount, tc.status, tc.wantErrorCount)
+			}
+			if got.LastSyncAt == nil || *got.LastSyncAt != "2026-12-03T08:15:00Z" {
+				t.Errorf("lastSyncAt = %v, want %q", got.LastSyncAt, "2026-12-03T08:15:00Z")
+			}
+		})
+	}
+}
+
+func startBlockingSync(t *testing.T, db *storage.DB, cfg *config.Config) (*Server, func()) {
+	t.Helper()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	client := anilist.NewClient("", anilist.WithHTTPClient(&http.Client{Transport: syncTransportFunc(
+		func(r *http.Request) (*http.Response, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return nil, context.Canceled
+		})}))
+
+	o := orchestrator.New(db, cfg, client, nil, nil)
+	srv := NewServer(cfg, "", db, o, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { _, _ = o.Sync(ctx, orchestrator.TriggerCLI) }()
+	<-entered
+
+	stop := func() {
+		cancel()
+		close(release)
+		time.Sleep(time.Second)
+		synctest.Wait()
+	}
+	return srv, stop
+}
+
 func TestSummaryEndpoint_ActiveSyncRunning(t *testing.T) {
 	t.Run("first run in progress keeps zero metrics and null lastSyncAt", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -242,35 +341,14 @@ func TestSummaryEndpoint_ActiveSyncRunning(t *testing.T) {
 			cfg.APIKey = "summary-key"
 			cfg.AniListUsername = "testuser"
 
-			entered := make(chan struct{}, 1)
-			release := make(chan struct{})
-			client := anilist.NewClient("", anilist.WithHTTPClient(&http.Client{Transport: syncTransportFunc(
-				func(r *http.Request) (*http.Response, error) {
-					select {
-					case entered <- struct{}{}:
-					default:
-					}
-					select {
-					case <-r.Context().Done():
-					case <-release:
-					}
-					return nil, context.Canceled
-				})}))
-
 			db := newTestStorage(t)
-			o := orchestrator.New(db, cfg, client, nil, nil)
-			srv := NewServer(cfg, "", db, o, nil)
-			handler := srv.Handler()
-
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			go func() { _, _ = o.Sync(ctx, orchestrator.TriggerCLI) }()
-			<-entered
+			srv, stop := startBlockingSync(t, db, cfg)
+			defer stop()
 
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
 			req.Header.Set("X-Api-Key", cfg.APIKey)
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			srv.Handler().ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
@@ -285,11 +363,6 @@ func TestSummaryEndpoint_ActiveSyncRunning(t *testing.T) {
 			if got.ItemsScanned != 0 || got.LastSyncDurationMs != 0 || got.LastSyncErrorCount != 0 || got.LastSyncAt != nil {
 				t.Errorf("expected zero/null last-run metrics on first run, got %+v", got)
 			}
-
-			cancel()
-			close(release)
-			time.Sleep(time.Second)
-			synctest.Wait()
 		})
 	})
 
@@ -298,21 +371,6 @@ func TestSummaryEndpoint_ActiveSyncRunning(t *testing.T) {
 			cfg := config.NewDefault()
 			cfg.APIKey = "summary-key"
 			cfg.AniListUsername = "testuser"
-
-			entered := make(chan struct{}, 1)
-			release := make(chan struct{})
-			client := anilist.NewClient("", anilist.WithHTTPClient(&http.Client{Transport: syncTransportFunc(
-				func(r *http.Request) (*http.Response, error) {
-					select {
-					case entered <- struct{}{}:
-					default:
-					}
-					select {
-					case <-r.Context().Done():
-					case <-release:
-					}
-					return nil, context.Canceled
-				})}))
 
 			db := newTestStorage(t)
 			prevRun := time.Date(2026, 12, 1, 10, 30, 45, 0, time.UTC)
@@ -329,19 +387,13 @@ func TestSummaryEndpoint_ActiveSyncRunning(t *testing.T) {
 				t.Fatalf("seed previous run: %v", err)
 			}
 
-			o := orchestrator.New(db, cfg, client, nil, nil)
-			srv := NewServer(cfg, "", db, o, nil)
-			handler := srv.Handler()
-
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			go func() { _, _ = o.Sync(ctx, orchestrator.TriggerCLI) }()
-			<-entered
+			srv, stop := startBlockingSync(t, db, cfg)
+			defer stop()
 
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
 			req.Header.Set("X-Api-Key", cfg.APIKey)
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			srv.Handler().ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
@@ -359,11 +411,6 @@ func TestSummaryEndpoint_ActiveSyncRunning(t *testing.T) {
 			if got.LastSyncAt == nil || *got.LastSyncAt != "2026-12-01T10:30:45Z" {
 				t.Errorf("lastSyncAt = %v, want %q", got.LastSyncAt, "2026-12-01T10:30:45Z")
 			}
-
-			cancel()
-			close(release)
-			time.Sleep(time.Second)
-			synctest.Wait()
 		})
 	})
 
@@ -476,25 +523,32 @@ func TestSummaryEndpoint_NextSyncAt(t *testing.T) {
 }
 
 func TestSummaryEndpoint_ErrorsAndMiddleware(t *testing.T) {
-	t.Run("nil database returns 500 JSON error", func(t *testing.T) {
-		cfg := config.NewDefault()
-		cfg.AuthenticationRequired = "DisabledForLocalAddresses"
-		cfg.APIKey = "summary-key"
-		srv := NewServer(cfg, "", nil, nil, nil)
-
+	assertSummary500 := func(t *testing.T, srv *Server, apiKey string) {
+		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
 		req.RemoteAddr = "127.0.0.1:1234"
-		req.Header.Set("X-Api-Key", cfg.APIKey)
+		req.Header.Set("X-Api-Key", apiKey)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("status = %d, want 500; body = %s", rec.Code, rec.Body.String())
 		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("500 Cache-Control = %q, want %q", got, "no-store")
+		}
 		var errResp map[string]string
 		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp["error"] == "" {
 			t.Errorf("expected JSON error body, got %q (err=%v)", rec.Body.String(), err)
 		}
+	}
+
+	t.Run("nil database returns 500 JSON error", func(t *testing.T) {
+		cfg := config.NewDefault()
+		cfg.AuthenticationRequired = "DisabledForLocalAddresses"
+		cfg.APIKey = "summary-key"
+		srv := NewServer(cfg, "", nil, nil, nil)
+		assertSummary500(t, srv, cfg.APIKey)
 	})
 
 	t.Run("database read error fails closed with 500 instead of IDLE", func(t *testing.T) {
@@ -504,20 +558,7 @@ func TestSummaryEndpoint_ErrorsAndMiddleware(t *testing.T) {
 		cfg.APIKey = "summary-key"
 		srv := NewServer(cfg, "", db, nil, nil)
 		_ = db.Close()
-
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
-		req.RemoteAddr = "127.0.0.1:1234"
-		req.Header.Set("X-Api-Key", cfg.APIKey)
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500; body = %s", rec.Code, rec.Body.String())
-		}
-		var errResp map[string]string
-		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp["error"] == "" {
-			t.Errorf("expected JSON error body, got %q (err=%v)", rec.Body.String(), err)
-		}
+		assertSummary500(t, srv, cfg.APIKey)
 	})
 
 	t.Run("enforces auth middleware, host-header validation, and HEAD", func(t *testing.T) {
