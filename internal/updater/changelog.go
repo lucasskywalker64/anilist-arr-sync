@@ -160,8 +160,8 @@ func ParseReleaseBody(body string) (summary string, sections []ReleaseSection, c
 }
 
 func stripReleaseFooter(lines []string) []string {
-	for i, line := range lines {
-		if strings.TrimSpace(line) != "---" {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "---" {
 			continue
 		}
 		tail := strings.Join(lines[i+1:], "\n")
@@ -356,7 +356,7 @@ func (e *Engine) FetchReleases(ctx context.Context, branch string) ([]ReleaseEnt
 	if e.Client == nil || strings.TrimSpace(e.APIBase) == "" {
 		return nil, ErrFeedUnconfigured
 	}
-	reqURL := strings.TrimRight(e.APIBase, "/") + "/releases?per_page=25"
+	reqURL := strings.TrimRight(e.APIBase, "/") + "/releases?per_page=100"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
@@ -380,7 +380,7 @@ func (e *Engine) FetchReleases(ctx context.Context, branch string) ([]ReleaseEnt
 	if resp.StatusCode != http.StatusOK {
 		return nil, &httpStatusError{code: resp.StatusCode}
 	}
-	const limit = 4 << 20
+	const limit = 16 << 20
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
@@ -430,5 +430,9 @@ func (e *Engine) FetchReleases(ctx context.Context, branch string) ([]ReleaseEnt
 		})
 	}
 	sortReleaseEntries(entries)
+	const maxReleaseFeedEntries = 25
+	if len(entries) > maxReleaseFeedEntries {
+		entries = entries[:maxReleaseFeedEntries]
+	}
 	return entries, nil
 }

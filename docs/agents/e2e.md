@@ -6,6 +6,7 @@ Minimal headless boot recipe for exercising the real built binary against a temp
 
 ```bash
 mkdir -p /tmp/e2e-run/data
+make frontend-build
 go build -ldflags '-X main.version=v1.0.1 -X main.commit=1111111111111111111111111111111111111111' \
   -o /tmp/e2e-run/app ./cmd/anilist-arr-sync
 
@@ -36,5 +37,5 @@ curl -sf -X POST -H 'Content-Type: application/json' \
 
 - **Auth:** `AuthenticationMethod` must be `Forms` or `Basic` (`None` fails validation). With `DisabledForLocalAddresses`, localhost browser visits are authenticated automatically once `/api/v1/auth/setup` completes. Pass `X-Api-Key: e2e-test-key` on direct `PUT`/`POST`/`DELETE` API calls to bypass CSRF checks.
 - **Container mode:** Prefix the binary launch with `IN_DOCKER=1` to test Docker ownership behavior.
-- **Simulated offline / proxy failure:** Add `<UseProxy>true</UseProxy><ProxyType>Http</ProxyType><ProxyHostname>127.0.0.1</ProxyHostname><ProxyPort>1</ProxyPort>` to `config.xml` (outbound requests use config proxy settings rather than `HTTP_PROXY` env vars when `UseProxy` is false).
+- **Simulated offline / proxy failure:** Add `<UseProxy>true</UseProxy><ProxyType>Http</ProxyType><ProxyHostname>127.0.0.1</ProxyHostname><ProxyPort>1</ProxyPort>` to `config.xml` before launch (or restart the instance after editing; the outbound HTTP client captures proxy settings at startup and does not use `HTTP_PROXY` env vars when `UseProxy` is false).
 - **Cleanup:** Kill the background server and remove `/tmp/e2e-run` when finished.

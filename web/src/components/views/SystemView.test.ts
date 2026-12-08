@@ -214,6 +214,40 @@ it('shows BuiltIn blocked warning banner when restart or verification prevents u
   expect(document.body.textContent).not.toContain('The latest version of AniList-Arr-Sync is already installed');
 });
 
+it('keeps Install Latest available on embedded fallback when signed discovery succeeded and tolerates duplicate section titles', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    currentVersion: 'v1.0.1',
+    latestVersion: 'v1.2.0',
+    branch: 'main',
+    updateAvailable: true,
+    canUpdate: true,
+    updateOwner: 'BuiltIn',
+    releasesSource: 'embedded',
+    releasesError: 'GitHub API rate limit reached. Try again later.',
+    releases: [
+      {
+        version: 'v1.0.1',
+        branch: 'main',
+        releaseDate: '2026-11-27T00:00:00Z',
+        installed: true,
+        latest: false,
+        installable: false,
+        sections: [
+          { title: 'Fixed', items: [{ text: 'First fix' }] },
+          { title: 'Fixed', items: [{ text: 'Second fix under repeated heading' }] },
+        ],
+      },
+    ],
+  }), { headers: { 'content-type': 'application/json' } })));
+
+  component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Version v1.2.0 is available.'));
+  expect(document.body.textContent).toContain('Unable to check for updates. Showing bundled release history.');
+  expect(document.body.textContent).toContain('Install Latest');
+  expect(document.body.textContent).toContain('First fix');
+  expect(document.body.textContent).toContain('Second fix under repeated heading');
+});
+
 it('renders Events with Level, Time, Component, Message columns, filter, details modal, and clear confirmation', async () => {
   const eventTime = '2026-12-05T17:00:00Z';
   let cleared = false;

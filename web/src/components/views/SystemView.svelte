@@ -508,7 +508,8 @@
                   {/if}
                 </div>
               </div>
-            {:else if updateStatus.updateAvailable && updateStatus.canUpdate}
+            {/if}
+            {#if updateStatus.updateAvailable && updateStatus.canUpdate}
               <div class="updateBanner updateBanner-info">
                 <Download size={18} class="bannerIcon" />
                 <span>Version {updateStatus.latestVersion} is available.</span>
@@ -518,21 +519,23 @@
                   </Button>
                 </div>
               </div>
-            {:else if updateStatus.updateAvailable && updateStatus.updateOwner === 'Docker'}
-              <div class="updateBanner updateBanner-warning">
-                <AlertTriangle size={18} class="bannerIcon" />
-                <span>Unable to update AniList-Arr-Sync directly. {updateStatus.reason || 'Updates are managed by container image replacement.'}</span>
-              </div>
-            {:else if updateStatus.updateOwner !== 'Docker' && updateStatus.reason}
-              <div class="updateBanner updateBanner-warning">
-                <AlertTriangle size={18} class="bannerIcon" />
-                <span>{updateStatus.reason}</span>
-              </div>
-            {:else}
-              <div class="updateBanner updateBanner-success">
-                <CheckCircle size={18} class="bannerIcon" />
-                <span>The latest version of AniList-Arr-Sync is already installed</span>
-              </div>
+            {:else if updateStatus.releasesSource !== 'embedded'}
+              {#if updateStatus.updateAvailable && updateStatus.updateOwner === 'Docker'}
+                <div class="updateBanner updateBanner-warning">
+                  <AlertTriangle size={18} class="bannerIcon" />
+                  <span>Unable to update AniList-Arr-Sync directly. {updateStatus.reason || 'Updates are managed by container image replacement.'}</span>
+                </div>
+              {:else if updateStatus.updateOwner !== 'Docker' && updateStatus.reason}
+                <div class="updateBanner updateBanner-warning">
+                  <AlertTriangle size={18} class="bannerIcon" />
+                  <span>{updateStatus.reason}</span>
+                </div>
+              {:else}
+                <div class="updateBanner updateBanner-success">
+                  <CheckCircle size={18} class="bannerIcon" />
+                  <span>The latest version of AniList-Arr-Sync is already installed</span>
+                </div>
+              {/if}
             {/if}
           {/if}
 
@@ -575,7 +578,7 @@
                       </p>
                     {/if}
 
-                    {#each release.sections || [] as section (section.title)}
+                    {#each release.sections || [] as section, i (`${i}-${section.title}`)}
                       <div class="releaseSection">
                         <div class="releaseSectionLabel">
                           <Label kind={sectionLabelKind(section.title)} size="medium">{section.title}</Label>

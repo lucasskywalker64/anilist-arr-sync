@@ -74,7 +74,8 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 	s.updateStatusMu.Unlock()
 
 	status, statusErr := s.updater.Status(ctx)
-	releases, feedErr := s.updater.FetchReleases(ctx, branch)
+	statusBranch := normalizeUpdateBranch(status.Branch)
+	releases, feedErr := s.updater.FetchReleases(ctx, statusBranch)
 
 	releasesSource := "github"
 	releasesError := ""
@@ -82,10 +83,10 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 		releases = updater.EmbeddedReleases()
 		releasesSource = "embedded"
 		releasesError = updater.FriendlyReleaseFeedError(feedErr)
-		logging.Component("updater").Warn("release feed fetch failed", "branch", branch, "err", logging.RedactError(feedErr, false))
+		logging.Component("updater").Warn("release feed fetch failed", "branch", statusBranch, "err", logging.RedactError(feedErr, false))
 	}
 
-	status.Branch = branch
+	status.Branch = statusBranch
 	status.ReleasesSource = releasesSource
 	status.ReleasesError = releasesError
 	status.Releases = releases
@@ -95,9 +96,9 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 	}
 
 	cacheable := releasesSource == "github" &&
-		(status.Owner == "Docker" || (statusErr == nil && status.LatestCommit != "") || s.updater.PublicKey == "")
+		(status.Owner == "Docker" || (statusErr == nil && status.LatestCommit != "") || (s.updater.PublicKey == "" && statusErr != nil))
 	if cacheable {
-		if normalizeUpdateBranch(s.Config().UpdateBranch) == branch {
+		if statusBranch == branch && normalizeUpdateBranch(s.Config().UpdateBranch) == branch {
 			s.updateStatusMu.Lock()
 			slot := s.updateStatusSlotLocked(branch)
 			if reqSeq >= slot.minWriteSeq {
@@ -121,6 +122,7 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 		s.updateStatusMu.Unlock()
 	}
 
+	s.updater.CheckLocalRestrictions(ctx, &status)
 	s.applyRestartRestriction(&status)
 	decorateReleaseFlags(&status)
 	return status

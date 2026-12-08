@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -42,6 +44,25 @@ func TestParseReleaseBody_StableKeepAChangelog(t *testing.T) {
 	}
 	if sections[1].Title != "Fixed" || len(sections[1].Items) != 1 || sections[1].Items[0].Text != "Prevent duplicate sync triggers." {
 		t.Fatalf("section[1] = %+v", sections[1])
+	}
+}
+
+func TestParseReleaseBody_PreservesEarlierHorizontalRuleBeforeFooter(t *testing.T) {
+	raw := "### Added\n" +
+		"- First item.\n\n" +
+		"---\n\n" +
+		"### Fixed\n" +
+		"- Must not be truncated by earlier separator.\n\n" +
+		"---\n\n" +
+		"AniList-Arr-Sync v1.0.2 from commit 2222222222222222222222222222222222222222. Final checksums are Minisign-signed.\n\n" +
+		"License: AGPL-3.0-only. No warranty.\n"
+
+	_, sections, _ := ParseReleaseBody(raw)
+	if len(sections) != 2 || sections[0].Title != "Added" || sections[1].Title != "Fixed" {
+		t.Fatalf("sections = %+v, want Added and Fixed preserved", sections)
+	}
+	if len(sections[1].Items) != 1 || sections[1].Items[0].Text != "Must not be truncated by earlier separator." {
+		t.Fatalf("fixed section = %+v", sections[1])
 	}
 }
 
@@ -123,11 +144,14 @@ func TestEmbeddedReleases_ParsesRepoChangelog(t *testing.T) {
 }
 
 func TestEngineFetchReleases_FiltersAndSortsBySemVer(t *testing.T) {
+	var headerMu sync.Mutex
 	var gotPath, gotAccept, gotUA string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headerMu.Lock()
 		gotPath = r.URL.RequestURI()
 		gotAccept = r.Header.Get("Accept")
 		gotUA = r.Header.Get("User-Agent")
+		headerMu.Unlock()
 		payload := []map[string]any{
 			{
 				"tag_name":     "v1.0.2",
@@ -180,11 +204,14 @@ func TestEngineFetchReleases_FiltersAndSortsBySemVer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchReleases(main): %v", err)
 	}
-	if gotPath != "/releases?per_page=25" {
-		t.Fatalf("path = %q, want /releases?per_page=25", gotPath)
+	headerMu.Lock()
+	path, accept, ua := gotPath, gotAccept, gotUA
+	headerMu.Unlock()
+	if path != "/releases?per_page=100" {
+		t.Fatalf("path = %q, want /releases?per_page=100", path)
 	}
-	if gotAccept != "application/vnd.github+json" || !strings.HasPrefix(gotUA, "anilist-arr-sync/") {
-		t.Fatalf("headers: Accept=%q User-Agent=%q", gotAccept, gotUA)
+	if accept != "application/vnd.github+json" || !strings.HasPrefix(ua, "anilist-arr-sync/") {
+		t.Fatalf("headers: Accept=%q User-Agent=%q", accept, ua)
 	}
 	if len(mainEntries) != 2 || mainEntries[0].Version != "v1.0.2" || mainEntries[1].Version != "v1.0.1" {
 		t.Fatalf("main entries = %+v", mainEntries)
@@ -210,6 +237,40 @@ func TestEngineFetchReleases_FiltersAndSortsBySemVer(t *testing.T) {
 		if devEntries[i].Version != want.ver || devEntries[i].Branch != want.branch {
 			t.Fatalf("devEntries[%d] = (%s, %s), want (%s, %s)", i, devEntries[i].Version, devEntries[i].Branch, want.ver, want.branch)
 		}
+	}
+}
+
+func TestEngineFetchReleases_CapsAt25EntriesAfterFiltering(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		payload := make([]map[string]any, 0, 60)
+		// 30 prereleases + 30 stable releases on a single per_page=100 page
+		for i := 1; i <= 30; i++ {
+			payload = append(payload, map[string]any{
+				"tag_name":     fmt.Sprintf("v2.0.0-rc.%d", i),
+				"draft":        false,
+				"prerelease":   true,
+				"published_at": "2026-12-08T00:00:00Z",
+				"body":         "## What's Changed\n* rc\n",
+			})
+			payload = append(payload, map[string]any{
+				"tag_name":     fmt.Sprintf("v1.0.%d", i),
+				"draft":        false,
+				"prerelease":   false,
+				"published_at": "2026-12-07T00:00:00Z",
+				"body":         "### Fixed\n- fix\n",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(payload)
+	}))
+	defer srv.Close()
+
+	e := &Engine{Client: srv.Client(), APIBase: srv.URL, Current: Identity{Version: "v1.0.1"}}
+	mainEntries, err := e.FetchReleases(context.Background(), "main")
+	if err != nil {
+		t.Fatalf("FetchReleases(main): %v", err)
+	}
+	if len(mainEntries) != 25 || mainEntries[0].Version != "v1.0.30" || mainEntries[24].Version != "v1.0.6" {
+		t.Fatalf("mainEntries len=%d first=%s last=%s", len(mainEntries), mainEntries[0].Version, mainEntries[len(mainEntries)-1].Version)
 	}
 }
 

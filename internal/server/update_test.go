@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,16 +338,16 @@ func TestConfigAPIEnforcesUpdateMechanismAndAutomaticUpdates(t *testing.T) {
 }
 
 func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
-	var hits int
-	failNext := false
+	var hits atomic.Int64
+	var failNext atomic.Bool
 	githubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		if failNext {
+		hits.Add(1)
+		if failNext.Load() {
 			w.Header().Set("X-RateLimit-Remaining", "0")
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		if r.URL.RequestURI() != "/releases?per_page=25" {
+		if r.URL.RequestURI() != "/releases?per_page=100" {
 			t.Errorf("unexpected Docker GitHub request: %s", r.URL.RequestURI())
 		}
 		_ = json.NewEncoder(w).Encode([]map[string]any{
@@ -391,8 +392,8 @@ func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
 	if _, err := e.Status(context.Background()); err != nil {
 		t.Fatalf("Engine.Status: %v", err)
 	}
-	if hits != 0 {
-		t.Fatalf("Engine.Status hit GitHub %d times on Docker, want 0", hits)
+	if hits.Load() != 0 {
+		t.Fatalf("Engine.Status hit GitHub %d times on Docker, want 0", hits.Load())
 	}
 
 	getStatus := func(path string) updater.Status {
@@ -412,8 +413,8 @@ func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
 	}
 
 	st := getStatus("/api/v1/update/status")
-	if hits != 1 {
-		t.Fatalf("hits = %d, want 1", hits)
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
 	}
 	if st.Owner != "Docker" || st.CanUpdate || !st.UpdateAvailable || st.LatestVersion != "v1.1.0" {
 		t.Fatalf("unexpected Docker status: %+v", st)
@@ -430,21 +431,21 @@ func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
 
 	// Second request within TTL must be served from cache (0 extra GitHub hits).
 	_ = getStatus("/api/v1/update/status")
-	if hits != 1 {
-		t.Fatalf("expected cache hit, got hits=%d", hits)
+	if hits.Load() != 1 {
+		t.Fatalf("expected cache hit, got hits=%d", hits.Load())
 	}
 
 	// Explicit refresh bypasses cache.
 	_ = getStatus("/api/v1/update/status?refresh=true")
-	if hits != 2 {
-		t.Fatalf("expected refresh to hit GitHub, got hits=%d", hits)
+	if hits.Load() != 2 {
+		t.Fatalf("expected refresh to hit GitHub, got hits=%d", hits.Load())
 	}
 
 	// TTL expiry misses cache.
 	now = now.Add(16 * time.Minute)
 	_ = getStatus("/api/v1/update/status")
-	if hits != 3 {
-		t.Fatalf("expected TTL expiry to hit GitHub, got hits=%d", hits)
+	if hits.Load() != 3 {
+		t.Fatalf("expected TTL expiry to hit GitHub, got hits=%d", hits.Load())
 	}
 
 	// Switching branch keys cache independently (main vs develop).
@@ -456,8 +457,8 @@ func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
 		t.Fatalf("PUT updateBranch: %d %s", putBranchRec.Code, putBranchRec.Body.String())
 	}
 	devStatus := getStatus("/api/v1/update/status")
-	if hits != 4 || devStatus.Branch != "develop" {
-		t.Fatalf("expected branch switch to miss cache: hits=%d branch=%q", hits, devStatus.Branch)
+	if hits.Load() != 4 || devStatus.Branch != "develop" {
+		t.Fatalf("expected branch switch to miss cache: hits=%d branch=%q", hits.Load(), devStatus.Branch)
 	}
 
 	// Pending restart on Docker must preserve Docker ownership reason instead of overwriting it.
@@ -474,7 +475,7 @@ func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
 	}
 
 	// Live refresh failure falls back directly to embedded CHANGELOG.md and clears stale cache.
-	failNext = true
+	failNext.Store(true)
 	fallback := getStatus("/api/v1/update/status?refresh=true")
 	if fallback.ReleasesSource != "embedded" || fallback.ReleasesError != "GitHub API rate limit reached. Try again later." {
 		t.Fatalf("expected friendly embedded fallback on rate limit: source=%q err=%q", fallback.ReleasesSource, fallback.ReleasesError)
@@ -506,10 +507,10 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 	sums := fmt.Appendf(nil, "%x  release.json\n%x  %s\n", sha256.Sum256(manifest), sha256.Sum256(archive.Bytes()), name)
 	assets := map[string][]byte{"release.json": manifest, name: archive.Bytes(), "checksums.txt": sums, "checksums.txt.minisig": minisign.Sign(private, sums)}
 
-	var githubHits int
+	var githubHits atomic.Int64
 	var githubSrv *httptest.Server
 	githubSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		githubHits++
+		githubHits.Add(1)
 		switch r.URL.Path {
 		case "/releases/latest":
 			var files []map[string]string
@@ -597,7 +598,7 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 	if len(first.Releases) != 2 || !first.Releases[0].Installable || first.Releases[1].Installable {
 		t.Fatalf("unexpected installable flags: %+v", first.Releases)
 	}
-	hitsAfterFirst := githubHits
+	hitsAfterFirst := githubHits.Load()
 
 	// Create update.lock -> cached status must immediately report blocked with 0 extra GitHub hits.
 	lockPath := filepath.Join(staging, "update.lock")
@@ -605,8 +606,8 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 		t.Fatal(err)
 	}
 	locked := getStatus("/api/v1/update/status")
-	if githubHits != hitsAfterFirst {
-		t.Fatalf("expected cache hit with update.lock, hits went %d -> %d", hitsAfterFirst, githubHits)
+	if githubHits.Load() != hitsAfterFirst {
+		t.Fatalf("expected cache hit with update.lock, hits went %d -> %d", hitsAfterFirst, githubHits.Load())
 	}
 	if locked.CanUpdate || !strings.Contains(locked.Reason, "incomplete recovery") || locked.Releases[0].Installable {
 		t.Fatalf("expected update.lock restriction on cached status: %+v", locked)
@@ -617,8 +618,8 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 		t.Fatal(err)
 	}
 	unlocked := getStatus("/api/v1/update/status")
-	if githubHits != hitsAfterFirst {
-		t.Fatalf("expected cache hit after removing lock, hits went %d -> %d", hitsAfterFirst, githubHits)
+	if githubHits.Load() != hitsAfterFirst {
+		t.Fatalf("expected cache hit after removing lock, hits went %d -> %d", hitsAfterFirst, githubHits.Load())
 	}
 	if !unlocked.CanUpdate || unlocked.Reason != "" || !unlocked.Releases[0].Installable {
 		t.Fatalf("expected recovered status after removing lock: %+v", unlocked)
@@ -639,8 +640,8 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 		t.Fatal(err)
 	}
 	cooled := getStatus("/api/v1/update/status")
-	if githubHits != hitsAfterFirst {
-		t.Fatalf("expected cache hit with cooldown row, hits went %d -> %d", hitsAfterFirst, githubHits)
+	if githubHits.Load() != hitsAfterFirst {
+		t.Fatalf("expected cache hit with cooldown row, hits went %d -> %d", hitsAfterFirst, githubHits.Load())
 	}
 	if cooled.CanUpdate || !strings.Contains(cooled.Reason, "24-hour cooldown") || cooled.Releases[0].Installable {
 		t.Fatalf("expected 24-hour cooldown on cached status: %+v", cooled)
@@ -661,11 +662,78 @@ func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t
 		t.Fatalf("PUT config: %d %s", putRec.Code, putRec.Body.String())
 	}
 	restartStatus := getStatus("/api/v1/update/status")
-	if githubHits != hitsAfterFirst {
-		t.Fatalf("expected cache hit after pending restart, hits went %d -> %d", hitsAfterFirst, githubHits)
+	if githubHits.Load() != hitsAfterFirst {
+		t.Fatalf("expected cache hit after pending restart, hits went %d -> %d", hitsAfterFirst, githubHits.Load())
 	}
 	if restartStatus.CanUpdate || !strings.Contains(restartStatus.Reason, "restart") || restartStatus.Releases[0].Installable {
 		t.Fatalf("expected restart restriction on cached status: %+v", restartStatus)
+	}
+}
+
+func TestUpdateStatusAPI_MissingPublicKeyDoesNotCacheTransientStagingLock(t *testing.T) {
+	githubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"tag_name":     "v1.0.1",
+				"draft":        false,
+				"prerelease":   false,
+				"published_at": "2026-11-27T17:27:50Z",
+				"body":         "### Added\n- Initial release.\n",
+			},
+		})
+	}))
+	defer githubSrv.Close()
+
+	dir := t.TempDir()
+	staging := filepath.Join(dir, "staging")
+	if err := os.MkdirAll(staging, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(staging, "update.lock")
+	if err := os.WriteFile(lockPath, []byte("locked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.NewDefault()
+	cfg.APIKey = "fixture-api-key"
+	s := NewServer(cfg, "", nil, nil, nil)
+	s.SetUpdater(&updater.Engine{
+		Client:     githubSrv.Client(),
+		APIBase:    githubSrv.URL,
+		PublicKey:  "",
+		Current:    updater.Identity{Version: "dev"},
+		Executable: filepath.Join(dir, "app"),
+		Staging:    staging,
+		Config:     s.Config,
+		Container:  func(string) bool { return false },
+	})
+
+	getStatus := func() updater.Status {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/update/status", nil)
+		req.Header.Set("X-Api-Key", cfg.APIKey)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET status: %d %s", rec.Code, rec.Body.String())
+		}
+		var st updater.Status
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	locked := getStatus()
+	if !strings.Contains(locked.Reason, "incomplete recovery") {
+		t.Fatalf("expected staging lock reason, got %q", locked.Reason)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	unlocked := getStatus()
+	if !strings.Contains(unlocked.Reason, "trusted Minisign public key") {
+		t.Fatalf("stale staging lock remained cached after lock removal: %q", unlocked.Reason)
 	}
 }
 
