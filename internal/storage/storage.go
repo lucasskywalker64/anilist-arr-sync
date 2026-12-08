@@ -363,6 +363,35 @@ func (db *DB) Read(ctx context.Context, fn func(ctx context.Context, q Querier) 
 	return fn(ctx, db.readPool)
 }
 
+// ReadTx executes a read-only callback inside a single SQLite read transaction
+// so multi-query reads observe one consistent WAL snapshot.
+func (db *DB) ReadTx(ctx context.Context, fn func(ctx context.Context, q Querier) error) error {
+	db.closeMu.RLock()
+	defer db.closeMu.RUnlock()
+
+	if db.isClosed {
+		return fmt.Errorf("storage: database is closed")
+	}
+	if db.isDrained {
+		return fmt.Errorf("storage: database is drained")
+	}
+
+	if db.isMemory {
+		db.txMu.RLock()
+		defer db.txMu.RUnlock()
+	}
+
+	tx, err := db.readPool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("storage: failed to begin read transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	return fn(ctx, tx)
+}
+
 // Write executes a write callback serialized through the write connection pool and mutex.
 func (db *DB) Write(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx) error) error {
 	db.closeMu.RLock()

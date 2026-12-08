@@ -1119,7 +1119,7 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 		pendingStaged int
 	)
 
-	if err := s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
+	if err := s.db.ReadTx(r.Context(), func(ctx context.Context, q storage.Querier) error {
 		dbReport, err := queryLatestSyncReport(ctx, q)
 		if err != nil {
 			return err

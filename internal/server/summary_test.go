@@ -322,13 +322,27 @@ func startBlockingSync(t *testing.T, db *storage.DB, cfg *config.Config) (*Serve
 	srv := NewServer(cfg, "", db, o, nil)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	go func() { _, _ = o.Sync(ctx, orchestrator.TriggerCLI) }()
-	<-entered
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = o.Sync(ctx, orchestrator.TriggerCLI)
+	}()
+
+	select {
+	case <-entered:
+	case <-done:
+		cancel()
+		t.Fatal("sync exited before reaching AniList transport")
+	case <-ctx.Done():
+		close(release)
+		<-done
+		t.Fatal("context canceled before sync reached AniList transport")
+	}
 
 	stop := func() {
 		cancel()
 		close(release)
-		time.Sleep(time.Second)
+		<-done
 		synctest.Wait()
 	}
 	return srv, stop
