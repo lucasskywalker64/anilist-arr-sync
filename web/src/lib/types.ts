@@ -163,17 +163,45 @@ export interface BackupItem {
   created_at: string;
 }
 
+export interface ReleaseItem {
+  text: string;
+  prNumber?: number;
+  prUrl?: string;
+}
+
+export interface ReleaseSection {
+  title: string;
+  items: ReleaseItem[];
+}
+
+export interface ReleaseEntry {
+  version: string;
+  branch: string;
+  releaseDate?: string;
+  summary?: string;
+  sections?: ReleaseSection[];
+  url?: string;
+  compareUrl?: string;
+  installed: boolean;
+  latest: boolean;
+  installable: boolean;
+}
+
 export interface UpdateStatus {
   currentVersion: string;
   latestVersion: string;
+  branch?: string;
   updateAvailable: boolean;
-	canUpdate: boolean;
-	updateOwner: string;
-	reason?: string;
-	commit?: string;
-	latestCommit?: string;
+  canUpdate: boolean;
+  updateOwner: string;
+  reason?: string;
+  commit?: string;
+  latestCommit?: string;
   releaseNotes?: string;
   lastCheckedAt?: string;
+  releasesSource?: string;
+  releasesError?: string;
+  releases?: ReleaseEntry[];
 }
 
 export interface NotificationItem {

@@ -1415,11 +1415,8 @@ func (s *Server) handleGetUpdateStatus(w http.ResponseWriter, r *http.Request) {
 		s.writeJSONError(w, http.StatusServiceUnavailable, "update supervisor is unavailable")
 		return
 	}
-	status, _ := s.updater.Status(r.Context())
-	if reason := s.updateRestriction(); reason != "" {
-		status.CanUpdate = false
-		status.Reason = reason
-	}
+	refresh := r.URL.Query().Get("refresh") == "true"
+	status := s.resolveUpdateStatus(r.Context(), refresh)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(status)

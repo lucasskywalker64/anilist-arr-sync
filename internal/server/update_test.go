@@ -334,3 +334,282 @@ func TestConfigAPIEnforcesUpdateMechanismAndAutomaticUpdates(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdateStatusAPI_DockerReleaseFeedCachingAndFallback(t *testing.T) {
+	var hits int
+	failNext := false
+	githubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if failNext {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.RequestURI() != "/releases?per_page=25" {
+			t.Errorf("unexpected Docker GitHub request: %s", r.URL.RequestURI())
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"tag_name":     "v1.1.0",
+				"draft":        false,
+				"prerelease":   false,
+				"published_at": "2026-12-06T10:00:00Z",
+				"html_url":     "https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.1.0",
+				"body":         "### Added\n- Timeline view.\n",
+			},
+			{
+				"tag_name":     "v1.0.1",
+				"draft":        false,
+				"prerelease":   false,
+				"published_at": "2026-11-27T17:27:50Z",
+				"html_url":     "https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.0.1",
+				"body":         "### Added\n- Initial release.\n",
+			},
+		})
+	}))
+	defer githubSrv.Close()
+
+	cfg := config.NewDefault()
+	cfg.APIKey = "fixture-api-key"
+	cfg.UpdateBranch = "main"
+	s := NewServer(cfg, "", nil, nil, nil)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	s.updateStatusNow = func() time.Time { return now }
+
+	e := &updater.Engine{
+		Client:     githubSrv.Client(),
+		APIBase:    githubSrv.URL,
+		Current:    updater.Identity{Version: "v1.0.1"},
+		Executable: filepath.Join(t.TempDir(), "app"),
+		Config:     s.Config,
+		Container:  func(string) bool { return true },
+	}
+	s.SetUpdater(e)
+
+	// Direct Engine.Status must remain strictly network-free on Docker.
+	if _, err := e.Status(context.Background()); err != nil {
+		t.Fatalf("Engine.Status: %v", err)
+	}
+	if hits != 0 {
+		t.Fatalf("Engine.Status hit GitHub %d times on Docker, want 0", hits)
+	}
+
+	getStatus := func(path string) updater.Status {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Api-Key", cfg.APIKey)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var st updater.Status
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return st
+	}
+
+	st := getStatus("/api/v1/update/status")
+	if hits != 1 {
+		t.Fatalf("hits = %d, want 1", hits)
+	}
+	if st.Owner != "Docker" || st.CanUpdate || !st.UpdateAvailable || st.LatestVersion != "v1.1.0" {
+		t.Fatalf("unexpected Docker status: %+v", st)
+	}
+	if st.ReleasesSource != "github" || st.ReleasesError != "" || len(st.Releases) != 2 {
+		t.Fatalf("unexpected Docker releases: source=%q err=%q len=%d", st.ReleasesSource, st.ReleasesError, len(st.Releases))
+	}
+	if !st.Releases[0].Latest || st.Releases[0].Installed || st.Releases[0].Installable {
+		t.Fatalf("unexpected v1.1.0 flags: %+v", st.Releases[0])
+	}
+	if st.Releases[1].Latest || !st.Releases[1].Installed || st.Releases[1].Installable {
+		t.Fatalf("unexpected v1.0.1 flags: %+v", st.Releases[1])
+	}
+
+	// Second request within TTL must be served from cache (0 extra GitHub hits).
+	_ = getStatus("/api/v1/update/status")
+	if hits != 1 {
+		t.Fatalf("expected cache hit, got hits=%d", hits)
+	}
+
+	// Explicit refresh bypasses cache.
+	_ = getStatus("/api/v1/update/status?refresh=true")
+	if hits != 2 {
+		t.Fatalf("expected refresh to hit GitHub, got hits=%d", hits)
+	}
+
+	// TTL expiry misses cache.
+	now = now.Add(16 * time.Minute)
+	_ = getStatus("/api/v1/update/status")
+	if hits != 3 {
+		t.Fatalf("expected TTL expiry to hit GitHub, got hits=%d", hits)
+	}
+
+	// Live refresh failure falls back directly to embedded CHANGELOG.md and clears stale cache.
+	failNext = true
+	fallback := getStatus("/api/v1/update/status?refresh=true")
+	if fallback.ReleasesSource != "embedded" || !strings.Contains(strings.ToLower(fallback.ReleasesError), "rate limit") {
+		t.Fatalf("expected embedded fallback on rate limit: source=%q err=%q", fallback.ReleasesSource, fallback.ReleasesError)
+	}
+	if len(fallback.Releases) == 0 || fallback.Releases[0].Version != "v1.0.1" {
+		t.Fatalf("expected embedded v1.0.1 release, got %+v", fallback.Releases)
+	}
+}
+
+func TestUpdateStatusAPI_BuiltInCachesRemoteAndEvaluatesLocalRestrictionsFresh(t *testing.T) {
+	public, private, err := minisign.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	f, err := zw.Create("anilist-arr-sync.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("fixture executable")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifest := []byte(`{"version":"v2.0.0","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","channel":"main"}`)
+	name := "anilist-arr-sync_v2.0.0_windows_amd64.zip"
+	sums := fmt.Appendf(nil, "%x  release.json\n%x  %s\n", sha256.Sum256(manifest), sha256.Sum256(archive.Bytes()), name)
+	assets := map[string][]byte{"release.json": manifest, name: archive.Bytes(), "checksums.txt": sums, "checksums.txt.minisig": minisign.Sign(private, sums)}
+
+	var githubHits int
+	var githubSrv *httptest.Server
+	githubSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		githubHits++
+		switch r.URL.Path {
+		case "/releases/latest":
+			var files []map[string]string
+			for assetName := range assets {
+				files = append(files, map[string]string{"name": assetName, "browser_download_url": githubSrv.URL + "/" + assetName})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v2.0.0", "body": "### Added\n- Big release.\n", "assets": files})
+		case "/releases":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":     "v2.0.0",
+					"draft":        false,
+					"prerelease":   false,
+					"published_at": "2026-12-08T10:00:00Z",
+					"html_url":     "https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v2.0.0",
+					"body":         "### Added\n- Big release.\n",
+				},
+				{
+					"tag_name":     "v1.0.1",
+					"draft":        false,
+					"prerelease":   false,
+					"published_at": "2026-11-27T17:27:50Z",
+					"html_url":     "https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.0.1",
+					"body":         "### Added\n- Initial release.\n",
+				},
+			})
+		default:
+			_, _ = w.Write(assets[strings.TrimPrefix(r.URL.Path, "/")])
+		}
+	}))
+	defer githubSrv.Close()
+
+	dir := t.TempDir()
+	db, err := storage.Open(filepath.Join(dir, "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := config.NewDefault()
+	cfg.APIKey = "fixture-api-key"
+	s := NewServer(cfg, "", db, nil, nil)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	s.updateStatusNow = func() time.Time { return now }
+
+	staging := filepath.Join(dir, "staging")
+	if err := os.MkdirAll(staging, 0700); err != nil {
+		t.Fatal(err)
+	}
+	e := &updater.Engine{
+		DB:         db,
+		Client:     githubSrv.Client(),
+		APIBase:    githubSrv.URL,
+		PublicKey:  public.String(),
+		Current:    updater.Identity{Version: "v1.0.1"},
+		Platform:   "windows",
+		Arch:       "amd64",
+		Executable: filepath.Join(dir, "app.exe"),
+		Staging:    staging,
+		Config:     s.Config,
+		Container:  func(string) bool { return false },
+	}
+	s.SetUpdater(e)
+
+	getStatus := func(path string) updater.Status {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Api-Key", cfg.APIKey)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var st updater.Status
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return st
+	}
+
+	first := getStatus("/api/v1/update/status")
+	if !first.CanUpdate || !first.UpdateAvailable || first.LatestVersion != "v2.0.0" || first.ReleaseNotes == "" {
+		t.Fatalf("unexpected first BuiltIn status: %+v", first)
+	}
+	if len(first.Releases) != 2 || !first.Releases[0].Installable || first.Releases[1].Installable {
+		t.Fatalf("unexpected installable flags: %+v", first.Releases)
+	}
+	hitsAfterFirst := githubHits
+
+	// Create update.lock -> cached status must immediately report blocked with 0 extra GitHub hits.
+	lockPath := filepath.Join(staging, "update.lock")
+	if err := os.WriteFile(lockPath, []byte("locked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	locked := getStatus("/api/v1/update/status")
+	if githubHits != hitsAfterFirst {
+		t.Fatalf("expected cache hit with update.lock, hits went %d -> %d", hitsAfterFirst, githubHits)
+	}
+	if locked.CanUpdate || !strings.Contains(locked.Reason, "incomplete recovery") || locked.Releases[0].Installable {
+		t.Fatalf("expected update.lock restriction on cached status: %+v", locked)
+	}
+
+	// Remove update.lock -> cached status must recover immediately with 0 extra GitHub hits.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	unlocked := getStatus("/api/v1/update/status")
+	if githubHits != hitsAfterFirst {
+		t.Fatalf("expected cache hit after removing lock, hits went %d -> %d", hitsAfterFirst, githubHits)
+	}
+	if !unlocked.CanUpdate || unlocked.Reason != "" || !unlocked.Releases[0].Installable {
+		t.Fatalf("expected recovered status after removing lock: %+v", unlocked)
+	}
+
+	// Pending restart must also apply immediately on cached status with 0 extra GitHub hits.
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(`{"port":8181}`))
+	putReq.Header.Set("X-Api-Key", cfg.APIKey)
+	putRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT config: %d %s", putRec.Code, putRec.Body.String())
+	}
+	restartStatus := getStatus("/api/v1/update/status")
+	if githubHits != hitsAfterFirst {
+		t.Fatalf("expected cache hit after pending restart, hits went %d -> %d", hitsAfterFirst, githubHits)
+	}
+	if restartStatus.CanUpdate || !strings.Contains(restartStatus.Reason, "restart") || restartStatus.Releases[0].Installable {
+		t.Fatalf("expected restart restriction on cached status: %+v", restartStatus)
+	}
+}

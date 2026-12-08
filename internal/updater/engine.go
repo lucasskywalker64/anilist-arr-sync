@@ -34,16 +34,20 @@ type Engine struct {
 
 // Status also explains why an installation cannot replace itself.
 type Status struct {
-	CurrentVersion  string    `json:"currentVersion"`
-	LatestVersion   string    `json:"latestVersion"`
-	Commit          string    `json:"commit"`
-	LatestCommit    string    `json:"latestCommit,omitempty"`
-	UpdateAvailable bool      `json:"updateAvailable"`
-	CanUpdate       bool      `json:"canUpdate"`
-	Owner           string    `json:"updateOwner"`
-	Reason          string    `json:"reason,omitempty"`
-	ReleaseNotes    string    `json:"releaseNotes,omitempty"`
-	LastCheckedAt   time.Time `json:"lastCheckedAt"`
+	CurrentVersion  string         `json:"currentVersion"`
+	LatestVersion   string         `json:"latestVersion"`
+	Branch          string         `json:"branch,omitempty"`
+	Commit          string         `json:"commit"`
+	LatestCommit    string         `json:"latestCommit,omitempty"`
+	UpdateAvailable bool           `json:"updateAvailable"`
+	CanUpdate       bool           `json:"canUpdate"`
+	Owner           string         `json:"updateOwner"`
+	Reason          string         `json:"reason,omitempty"`
+	ReleaseNotes    string         `json:"releaseNotes,omitempty"`
+	LastCheckedAt   time.Time      `json:"lastCheckedAt"`
+	ReleasesSource  string         `json:"releasesSource,omitempty"`
+	ReleasesError   string         `json:"releasesError,omitempty"`
+	Releases        []ReleaseEntry `json:"releases,omitempty"`
 }
 
 // Ownership reports whether updates are managed by container image replacement
@@ -64,7 +68,7 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 		container = config.IsContainerized(cfg.UpdateMechanism)
 	}
 	owner, reason := Ownership(container)
-	s := Status{CurrentVersion: e.Current.Version, LatestVersion: e.Current.Version, Commit: e.Current.Commit,
+	s := Status{CurrentVersion: e.Current.Version, LatestVersion: e.Current.Version, Branch: cfg.UpdateBranch, Commit: e.Current.Commit,
 		Owner: owner, Reason: reason, LastCheckedAt: time.Now().UTC()}
 	if reason != "" {
 		return s, nil, nil
@@ -108,6 +112,62 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	defer e.mu.Unlock()
 	s, _, err := e.status(ctx)
 	return s, err
+}
+
+// EffectiveOwnership reports the current runtime ownership ("Docker" or "BuiltIn")
+// without contacting the network or touching staging state.
+func (e *Engine) EffectiveOwnership() (string, string) {
+	cfg := e.Config()
+	container := false
+	if e.Container != nil {
+		container = e.Container(cfg.UpdateMechanism)
+	} else {
+		container = config.IsContainerized(cfg.UpdateMechanism)
+	}
+	return Ownership(container)
+}
+
+// HasPublicKey reports whether the engine has a configured Minisign public key.
+func (e *Engine) HasPublicKey() bool {
+	return e.PublicKey != ""
+}
+
+// CheckLocalRestrictions re-evaluates local staging lock and cooldown restrictions
+// against a cached BuiltIn status without making any network calls.
+func (e *Engine) CheckLocalRestrictions(ctx context.Context, s *Status) {
+	if s == nil || s.Owner != "BuiltIn" {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(e.Staging, "update.lock")); err == nil {
+		s.CanUpdate = false
+		s.Reason = "An update worker or incomplete recovery owns staging. Check the worker log before retrying."
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		s.CanUpdate = false
+		s.Reason = err.Error()
+		return
+	}
+	if s.LatestCommit == "" {
+		return
+	}
+	expectedChannel := "main"
+	if prereleaseVersion.MatchString(s.LatestVersion) {
+		expectedChannel = "develop"
+	}
+	id := Identity{Version: s.LatestVersion, Commit: s.LatestCommit, Channel: expectedChannel}
+	blocked, err := Blocked(ctx, e.DB, id, time.Now())
+	if err != nil {
+		s.CanUpdate = false
+		s.Reason = err.Error()
+		return
+	}
+	if blocked {
+		s.CanUpdate = false
+		s.Reason = "This build is in a 24-hour cooldown after a failed update."
+		return
+	}
+	s.CanUpdate = s.UpdateAvailable
+	s.Reason = ""
 }
 
 // Apply authenticates everything before staging executable bytes or snapshotting.
