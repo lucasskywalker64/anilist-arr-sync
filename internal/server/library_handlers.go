@@ -183,6 +183,33 @@ func (s *Server) handleListLibrary(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(items)
 }
 
+func queryLibraryStats(ctx context.Context, q storage.Querier) (LibraryStats, error) {
+	var stats LibraryStats
+	row := q.QueryRowContext(ctx, `
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN monitored_status = 'MONITORED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN monitored_status = 'UNMONITORED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN target_service = 'SONARR' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN target_service = 'RADARR' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN anilist_status = 'CURRENT' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN anilist_status = 'PLANNING' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN anilist_status = 'COMPLETED' THEN 1 ELSE 0 END), 0)
+		FROM synced_media;
+	`)
+	err := row.Scan(
+		&stats.Total,
+		&stats.Monitored,
+		&stats.Unmonitored,
+		&stats.SonarrCount,
+		&stats.RadarrCount,
+		&stats.WatchingCount,
+		&stats.PlanningCount,
+		&stats.CompletedCount,
+	)
+	return stats, err
+}
+
 // handleGetLibraryStats returns aggregate statistics for the library.
 func (s *Server) handleGetLibraryStats(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
@@ -192,28 +219,9 @@ func (s *Server) handleGetLibraryStats(w http.ResponseWriter, r *http.Request) {
 
 	var stats LibraryStats
 	err := s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
-		row := q.QueryRowContext(ctx, `
-			SELECT
-				COUNT(*),
-				COALESCE(SUM(CASE WHEN monitored_status = 'MONITORED' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN monitored_status = 'UNMONITORED' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN target_service = 'SONARR' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN target_service = 'RADARR' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN anilist_status = 'CURRENT' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN anilist_status = 'PLANNING' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN anilist_status = 'COMPLETED' THEN 1 ELSE 0 END), 0)
-			FROM synced_media;
-		`)
-		return row.Scan(
-			&stats.Total,
-			&stats.Monitored,
-			&stats.Unmonitored,
-			&stats.SonarrCount,
-			&stats.RadarrCount,
-			&stats.WatchingCount,
-			&stats.PlanningCount,
-			&stats.CompletedCount,
-		)
+		var queryErr error
+		stats, queryErr = queryLibraryStats(ctx, q)
+		return queryErr
 	})
 
 	if err != nil {
