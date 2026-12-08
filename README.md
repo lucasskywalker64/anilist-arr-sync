@@ -252,6 +252,60 @@ See the [privacy policy](PRIVACY.md) for stored data and external requests. Stop
 the application before removing its data directory, backups, or storage paths
 configured outside that directory.
 
+## Dashboard widgets
+
+`GET /api/v1/summary` returns a flat JSON snapshot of sync status, live queue
+counts, schedule state, and library totals for external dashboards such as
+Homepage, Homarr, or Glance. Responses set `Cache-Control: no-store` and use
+the same authentication and `AllowedHosts` checks as other `/api/v1/` endpoints.
+Authenticate widget requests with the `X-Api-Key` header using the API key from
+Settings > General (or `ApiKey` in `config.xml`).
+
+| Field                | Type            | Description                                                                                 |
+| -------------------- | --------------- | ------------------------------------------------------------------------------------------- |
+| `status`             | string          | `"RUNNING"` during a Sync Run, else latest run status (`"SUCCESS"`, `"PARTIAL"`, `"FAILED"`), or `"IDLE"` before any run. |
+| `running`            | boolean         | Whether a Sync Run is currently in progress.                                                |
+| `pendingReview`      | integer         | Live count of pending items in the Review Queue.                                            |
+| `pendingStaged`      | integer         | Live count of pending Staged Actions from dry-run syncs.                                    |
+| `itemsScanned`       | integer         | Items scanned during the latest completed Sync Run (`0` before any run).                    |
+| `lastSyncDurationMs` | integer         | Duration in milliseconds of the latest completed Sync Run (`0` before any run).             |
+| `lastSyncAt`         | string or `null` | UTC RFC 3339 start time of the latest completed Sync Run, or `null` before any run.         |
+| `nextSyncAt`         | string or `null` | UTC RFC 3339 time of the next scheduled Sync Run, or `null` when unscheduled.               |
+| `lastSyncErrorCount` | integer         | Number of errors recorded by the latest completed Sync Run (`0` before any run).            |
+| `total`              | integer         | Total entries tracked in the library.                                                       |
+| `monitored`          | integer         | Library entries currently monitored.                                                        |
+| `unmonitored`        | integer         | Library entries currently unmonitored.                                                      |
+| `sonarrCount`        | integer         | Library entries mapped to Sonarr.                                                           |
+| `radarrCount`        | integer         | Library entries mapped to Radarr.                                                           |
+| `watchingCount`      | integer         | Library entries with AniList status `CURRENT`.                                              |
+| `planningCount`      | integer         | Library entries with AniList status `PLANNING`.                                             |
+| `completedCount`     | integer         | Library entries with AniList status `COMPLETED`.                                            |
+
+Example [Homepage](https://gethomepage.dev/) `customapi` widget in
+`services.yaml`:
+
+```yaml
+- AniList-Arr-Sync:
+    href: http://anilist-arr-sync:7171
+    widget:
+      type: customapi
+      url: http://anilist-arr-sync:7171/api/v1/summary
+      headers:
+        X-Api-Key: your-api-key
+      mappings:
+        - field: status
+          label: Status
+        - field: pendingReview
+          label: Review
+          format: number
+        - field: monitored
+          label: Monitored
+          format: number
+        - field: total
+          label: Library
+          format: number
+```
+
 ## Releases and updates
 
 | Channel | Identity and signing                                                                                       |

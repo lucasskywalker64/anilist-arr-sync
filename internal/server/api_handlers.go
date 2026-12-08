@@ -997,48 +997,83 @@ func (s *Server) handleStartSync(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func queryLatestSyncReport(ctx context.Context, q storage.Querier) (*orchestrator.SyncReport, error) {
+	var rec SyncHistoryRecord
+	var errs sql.NullString
+	rowErr := q.QueryRowContext(ctx, `
+		SELECT id, run_timestamp, duration_ms, status, items_scanned, added_radarr,
+		       monitored_sonarr, unmonitored_sonarr, unmonitored_radarr, queued_review,
+		       errors_json, trigger_type
+		FROM sync_history
+		ORDER BY id DESC
+		LIMIT 1;
+	`).Scan(
+		&rec.ID, &rec.RunTimestamp, &rec.DurationMs, &rec.Status, &rec.ItemsScanned,
+		&rec.AddedRadarr, &rec.MonitoredSonarr, &rec.UnmonitoredSonarr, &rec.UnmonitoredRadarr,
+		&rec.QueuedReview, &errs, &rec.TriggerType,
+	)
+	if errors.Is(rowErr, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if rowErr != nil {
+		return nil, rowErr
+	}
+
+	var errList []string
+	if errs.Valid && errs.String != "" {
+		_ = json.Unmarshal([]byte(errs.String), &errList)
+	}
+	return &orchestrator.SyncReport{
+		RunID:             int64(rec.ID),
+		DurationMs:        rec.DurationMs,
+		Status:            orchestrator.SyncStatus(rec.Status),
+		ItemsScanned:      rec.ItemsScanned,
+		AddedRadarr:       rec.AddedRadarr,
+		MonitoredSonarr:   rec.MonitoredSonarr,
+		UnmonitoredSonarr: rec.UnmonitoredSonarr,
+		UnmonitoredRadarr: rec.UnmonitoredRadarr,
+		QueuedReview:      rec.QueuedReview,
+		Errors:            errList,
+		Trigger:           orchestrator.TriggerType(rec.TriggerType),
+		StartTime:         rec.RunTimestamp,
+	}, nil
+}
+
+func formatUTCRFC3339(t time.Time) *string {
+	if t.IsZero() {
+		return nil
+	}
+	formatted := t.UTC().Format(time.RFC3339)
+	return &formatted
+}
+
+const (
+	summaryStatusIdle    = "IDLE"
+	summaryStatusRunning = "RUNNING"
+)
+
+func (s *Server) syncSnapshot() (bool, *orchestrator.SyncReport) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	return s.orch != nil && s.orch.IsSyncing(), s.lastSyncReport
+}
+
+func newerSyncReport(current, candidate *orchestrator.SyncReport) *orchestrator.SyncReport {
+	if candidate != nil && (current == nil || candidate.StartTime.After(current.StartTime)) {
+		return candidate
+	}
+	return current
+}
+
 // handleGetSyncStatus returns orchestrator progress and active sync state.
 func (s *Server) handleGetSyncStatus(w http.ResponseWriter, r *http.Request) {
-	s.syncMu.Lock()
-	running := s.orch != nil && s.orch.IsSyncing()
-	lastReport := s.lastSyncReport
-	s.syncMu.Unlock()
+	running, lastReport := s.syncSnapshot()
 
 	if s.db != nil {
 		_ = s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
-			var rec SyncHistoryRecord
-			var errs sql.NullString
-			rowErr := q.QueryRowContext(ctx, `
-				SELECT id, run_timestamp, duration_ms, status, items_scanned, added_radarr,
-				       monitored_sonarr, unmonitored_sonarr, unmonitored_radarr, queued_review,
-				       errors_json, trigger_type
-				FROM sync_history
-				ORDER BY id DESC
-				LIMIT 1;
-			`).Scan(
-				&rec.ID, &rec.RunTimestamp, &rec.DurationMs, &rec.Status, &rec.ItemsScanned,
-				&rec.AddedRadarr, &rec.MonitoredSonarr, &rec.UnmonitoredSonarr, &rec.UnmonitoredRadarr,
-				&rec.QueuedReview, &errs, &rec.TriggerType,
-			)
-			if rowErr == nil && (lastReport == nil || rec.RunTimestamp.After(lastReport.StartTime)) {
-				var errList []string
-				if errs.Valid && errs.String != "" {
-					_ = json.Unmarshal([]byte(errs.String), &errList)
-				}
-				lastReport = &orchestrator.SyncReport{
-					RunID:             int64(rec.ID),
-					DurationMs:        rec.DurationMs,
-					Status:            orchestrator.SyncStatus(rec.Status),
-					ItemsScanned:      rec.ItemsScanned,
-					AddedRadarr:       rec.AddedRadarr,
-					MonitoredSonarr:   rec.MonitoredSonarr,
-					UnmonitoredSonarr: rec.UnmonitoredSonarr,
-					UnmonitoredRadarr: rec.UnmonitoredRadarr,
-					QueuedReview:      rec.QueuedReview,
-					Errors:            errList,
-					Trigger:           orchestrator.TriggerType(rec.TriggerType),
-					StartTime:         rec.RunTimestamp,
-				}
+			dbReport, err := queryLatestSyncReport(ctx, q)
+			if err == nil {
+				lastReport = newerSyncReport(lastReport, dbReport)
 			}
 			return nil
 		})
@@ -1050,6 +1085,95 @@ func (s *Server) handleGetSyncStatus(w http.ResponseWriter, r *http.Request) {
 		"running":    running,
 		"lastReport": lastReport,
 	})
+}
+
+// SummaryResponse is the flat overview payload returned by GET /api/v1/summary
+// for external dashboard widgets.
+type SummaryResponse struct {
+	Status             string  `json:"status"`
+	Running            bool    `json:"running"`
+	PendingReview      int     `json:"pendingReview"`
+	PendingStaged      int     `json:"pendingStaged"`
+	ItemsScanned       int     `json:"itemsScanned"`
+	LastSyncDurationMs int64   `json:"lastSyncDurationMs"`
+	LastSyncAt         *string `json:"lastSyncAt"`
+	NextSyncAt         *string `json:"nextSyncAt"`
+	LastSyncErrorCount int     `json:"lastSyncErrorCount"`
+	LibraryStats
+}
+
+// handleGetSummary returns a flat JSON snapshot of sync, review/staged queues,
+// scheduler, and library metrics for dashboard widgets.
+func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.db == nil {
+		s.writeJSONError(w, http.StatusInternalServerError, "database not configured")
+		return
+	}
+
+	running, lastReport := s.syncSnapshot()
+
+	var (
+		libraryStats  LibraryStats
+		pendingReview int
+		pendingStaged int
+	)
+
+	if err := s.db.ReadTx(r.Context(), func(ctx context.Context, q storage.Querier) error {
+		dbReport, err := queryLatestSyncReport(ctx, q)
+		if err != nil {
+			return err
+		}
+		lastReport = newerSyncReport(lastReport, dbReport)
+		if libraryStats, err = queryLibraryStats(ctx, q); err != nil {
+			return err
+		}
+		if err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_queue WHERE status = 'PENDING';`).Scan(&pendingReview); err != nil {
+			return err
+		}
+		if err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM staged_sync_actions WHERE status = 'PENDING';`).Scan(&pendingStaged); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		logging.Component("server").Error("summary query failed", "err", err)
+		s.writeJSONError(w, http.StatusInternalServerError, "failed to load summary")
+		return
+	}
+
+	s.cfgMu.RLock()
+	sched := s.scheduler
+	s.cfgMu.RUnlock()
+
+	var nextSyncAt *string
+	if sched != nil {
+		nextSyncAt = formatUTCRFC3339(sched.Status().Sync.Next)
+	}
+
+	resp := SummaryResponse{
+		Status:        summaryStatusIdle,
+		Running:       running,
+		PendingReview: pendingReview,
+		PendingStaged: pendingStaged,
+		NextSyncAt:    nextSyncAt,
+		LibraryStats:  libraryStats,
+	}
+	if lastReport != nil {
+		if lastReport.Status != "" {
+			resp.Status = string(lastReport.Status)
+		}
+		resp.ItemsScanned = lastReport.ItemsScanned
+		resp.LastSyncDurationMs = lastReport.DurationMs
+		resp.LastSyncAt = formatUTCRFC3339(lastReport.StartTime)
+		resp.LastSyncErrorCount = len(lastReport.Errors)
+	}
+	if running {
+		resp.Status = summaryStatusRunning
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // SyncHistoryRecord represents a historical synchronization run log.
