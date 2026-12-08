@@ -55,7 +55,7 @@ jobs:
           )
 
           go_files = {
-              'legal.go',
+              'legal.go', 'CHANGELOG.md',
               'go.mod', 'go.sum', '.golangci.yml', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
           }
           web_root_files = {'svelte.config.js', 'tsconfig.json'}

@@ -62,7 +62,7 @@
 
   $: totalEventPages = Math.max(1, Math.ceil(eventsTotal / eventsPageSize));
 
-  async function loadData(targetEventsPage = eventsPage): Promise<void> {
+  async function loadData(targetEventsPage = eventsPage, forceRefresh = false): Promise<void> {
     const requestId = ++latestRequestId;
     loading = true;
     errorMsg = '';
@@ -90,7 +90,7 @@
         const result = await api.getBackups();
         if (requestId === latestRequestId) backups = result;
       } else if (subTab === 'updates') {
-        const result = await api.getUpdateStatus();
+        const result = await api.getUpdateStatus(forceRefresh);
         if (requestId === latestRequestId) updateStatus = result;
       } else if (subTab === 'logs') {
         const result = await api.getLogFiles();
@@ -201,6 +201,56 @@
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
   }
 
+  const utcMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function formatReleaseDate(iso?: string): string {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${utcMonths[d.getUTCMonth()]} ${d.getUTCDate()} ${d.getUTCFullYear()}`;
+  }
+
+  function isSafeHttpUrl(url?: string): url is string {
+    return Boolean(url && (url.startsWith('https://') || url.startsWith('http://')));
+  }
+
+  function tokenizeInlineCode(text: string): Array<{ text: string; code: boolean }> {
+    const tokens: Array<{ text: string; code: boolean }> = [];
+    const regex = /`([^`]+)`/g;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        tokens.push({ text: text.slice(lastIndex, match.index), code: false });
+      }
+      tokens.push({ text: match[1], code: true });
+      lastIndex = regex.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      tokens.push({ text: text.slice(lastIndex), code: false });
+    }
+    return tokens;
+  }
+
+  function sectionLabelKind(title: string): 'default' | 'success' | 'info' | 'purple' | 'warning' | 'danger' {
+    switch (title.trim().toLowerCase()) {
+      case 'added':
+      case 'new':
+        return 'success';
+      case 'changed':
+        return 'info';
+      case 'fixed':
+        return 'purple';
+      case 'removed':
+        return 'danger';
+      case 'security':
+      case 'deprecated':
+        return 'warning';
+      default:
+        return 'default';
+    }
+  }
+
   function levelKind(level: string): 'info' | 'warning' | 'danger' | 'default' {
     switch (level.toLowerCase()) {
       case 'error':
@@ -233,7 +283,7 @@
       <PageToolbarButton
         label="Refresh"
         disabled={loading}
-        on:click={() => loadData()}
+        on:click={() => loadData(eventsPage, true)}
       >
         <RefreshCw size={18} class={loading ? 'spinning' : ''} />
       </PageToolbarButton>
@@ -441,50 +491,141 @@
 
       {:else if subTab === 'updates'}
         <!-- Updates -->
-        <FieldSet legend="Updates">
-          <div class="updateCard">
-            <div class="updateInfo">
-              <div class="versionRow">
-                <span class="versionLabel">Current Version:</span>
-                <strong>{updateStatus?.currentVersion || (loading ? 'Loading...' : 'Unknown')}</strong>
+        <div class="updatesContainer">
+          {#if loading && !updateStatus}
+            <div class="updateBanner updateBanner-info">
+              <RefreshCw size={18} class="spinning" />
+              <span>Checking for updates...</span>
+            </div>
+          {:else if updateStatus}
+            {#if updateStatus.releasesSource === 'embedded'}
+              <div class="updateBanner updateBanner-warning">
+                <AlertTriangle size={18} class="bannerIcon" />
+                <div class="bannerTextGroup">
+                  <span>Unable to check for updates. Showing bundled release history.</span>
+                  {#if updateStatus.releasesError}
+                    <span class="bannerSubtext">{updateStatus.releasesError}</span>
+                  {/if}
+                </div>
               </div>
-              <div class="versionRow">
-                <span class="versionLabel">Latest Version:</span>
-                <strong>{updateStatus?.latestVersion || updateStatus?.currentVersion || (loading ? 'Loading...' : 'Unknown')}</strong>
-                {#if updateStatus?.updateAvailable}
-                  <Label kind="success" size="small">Update Available</Label>
-                {:else if updateStatus}
-                  <Label kind="default" size="small">Up to Date</Label>
-                {:else}
-                  <Label kind="default" size="small">Unknown</Label>
-                {/if}
+            {/if}
+            {#if updateStatus.updateAvailable && updateStatus.canUpdate}
+              <div class="updateBanner updateBanner-info">
+                <Download size={18} class="bannerIcon" />
+                <span>Version {updateStatus.latestVersion} is available.</span>
+                <div class="bannerAction">
+                  <Button kind="success" size="medium" on:click={handleApplyUpdate} disabled={actionLoading}>
+                    <Download size={15} class={actionLoading ? 'spinning' : ''} /> Install Latest
+                  </Button>
+                </div>
               </div>
-              {#if updateStatus?.lastCheckedAt}
-                <div class="versionSub">
-                  Last checked: {new Date(updateStatus.lastCheckedAt).toLocaleString()}
+            {:else if updateStatus.releasesSource !== 'embedded'}
+              {#if updateStatus.updateAvailable && updateStatus.updateOwner === 'Docker'}
+                <div class="updateBanner updateBanner-warning">
+                  <AlertTriangle size={18} class="bannerIcon" />
+                  <span>Unable to update AniList-Arr-Sync directly. {updateStatus.reason || 'Updates are managed by container image replacement.'}</span>
+                </div>
+              {:else if updateStatus.updateOwner !== 'Docker' && updateStatus.reason}
+                <div class="updateBanner updateBanner-warning">
+                  <AlertTriangle size={18} class="bannerIcon" />
+                  <span>{updateStatus.reason}</span>
+                </div>
+              {:else}
+                <div class="updateBanner updateBanner-success">
+                  <CheckCircle size={18} class="bannerIcon" />
+                  <span>The latest version of AniList-Arr-Sync is already installed</span>
                 </div>
               {/if}
+            {/if}
+          {/if}
+
+          {#if updateStatus?.releases && updateStatus.releases.length > 0}
+            <div class="releaseTimeline">
+              {#each updateStatus.releases as release (release.version)}
+                <article class="releaseEntry">
+                  <header class="releaseHeader">
+                    <div class="releaseHeaderMeta">
+                      {#if isSafeHttpUrl(release.url)}
+                        <a
+                          class="releaseVersionLink"
+                          href={release.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {release.version}
+                        </a>
+                      {:else}
+                        <span class="releaseVersion">{release.version}</span>
+                      {/if}
+                      {#if release.releaseDate}
+                        <span class="releaseDate">{formatReleaseDate(release.releaseDate)}</span>
+                      {/if}
+                      {#if release.installed}
+                        <Label kind="success" size="medium">Currently Installed</Label>
+                      {/if}
+                      {#if release.branch === 'develop'}
+                        <Label kind="default" size="medium">develop</Label>
+                      {/if}
+                    </div>
+                  </header>
+
+                  <div class="releaseBody">
+                    {#if release.summary}
+                      <p class="releaseSummary">
+                        {#each tokenizeInlineCode(release.summary) as token}
+                          {#if token.code}<code class="inlineCode">{token.text}</code>{:else}{token.text}{/if}
+                        {/each}
+                      </p>
+                    {/if}
+
+                    {#each release.sections || [] as section, i (`${i}-${section.title}`)}
+                      <div class="releaseSection">
+                        <div class="releaseSectionLabel">
+                          <Label kind={sectionLabelKind(section.title)} size="medium">{section.title}</Label>
+                        </div>
+                        <ul class="releaseList">
+                          {#each section.items as item}
+                            <li>
+                              {#each tokenizeInlineCode(item.text) as token}
+                                {#if token.code}<code class="inlineCode">{token.text}</code>{:else}{token.text}{/if}
+                              {/each}
+                              {#if item.prNumber && isSafeHttpUrl(item.prUrl)}
+                                {' '}<a
+                                  class="releasePrLink"
+                                  href={item.prUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >#{item.prNumber}</a>
+                              {/if}
+                            </li>
+                          {/each}
+                        </ul>
+                      </div>
+                    {/each}
+
+                    {#if isSafeHttpUrl(release.compareUrl)}
+                      <div class="releaseCompare">
+                        <a
+                          class="releaseCompareLink"
+                          href={release.compareUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          Full Changelog <ExternalLink size={12} />
+                        </a>
+                      </div>
+                    {/if}
+                  </div>
+                </article>
+              {/each}
             </div>
-
-            {#if updateStatus?.releaseNotes}
-              <div class="notesSection">
-                <h4>Release Notes</h4>
-                <pre class="notesPre">{updateStatus.releaseNotes}</pre>
-              </div>
-            {/if}
-
-            {#if updateStatus?.reason}
-              <Alert kind="warning">{updateStatus.reason}</Alert>
-            {/if}
-            {#if updateStatus?.canUpdate}
-              <div style="margin-top: 20px;">
-                <Button kind="success" size="medium" on:click={handleApplyUpdate} disabled={actionLoading}>
-                  <Download size={16} class={actionLoading ? 'spinning' : ''} /> Install Latest Update
-                </Button>
-              </div>
-            {/if}
-          </div>
-        </FieldSet>
+          {:else if updateStatus && !loading}
+            <div class="emptyState">
+              <h3>No Release History</h3>
+              <p>No published releases were found for this branch.</p>
+            </div>
+          {/if}
+        </div>
 
       {:else if subTab === 'logs'}
         <FieldSet legend="Log Files">
@@ -810,41 +951,182 @@
     margin-bottom: 8px;
   }
 
-  .updateCard {
-    background-color: var(--cardBackgroundColor);
-    padding: 20px;
-    border-radius: 4px;
-    border: 1px solid rgba(255, 255, 255, 0.05);
+  .updatesContainer {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
   }
 
-  .versionRow {
+  .updateBanner {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
-    margin-bottom: 8px;
+    padding: 4px 0;
     font-size: var(--defaultFontSize);
+    line-height: 1.45;
   }
 
-  .versionLabel {
-    color: var(--helpTextColor);
-    width: 140px;
+  .updateBanner :global(.bannerIcon) {
+    flex-shrink: 0;
   }
 
-  .versionSub {
+  .updateBanner-success {
+    color: var(--textColor);
+  }
+
+  .updateBanner-success :global(.bannerIcon) {
+    color: var(--successColor);
+  }
+
+  .updateBanner-warning {
+    color: var(--textColor);
+  }
+
+  .updateBanner-warning :global(.bannerIcon) {
+    color: var(--warningColor);
+  }
+
+  .updateBanner-info {
+    color: var(--textColor);
+  }
+
+  .updateBanner-info :global(.bannerIcon) {
+    color: var(--infoColor);
+  }
+
+  .bannerTextGroup {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .bannerSubtext {
     font-size: var(--smallFontSize);
     color: var(--helpTextColor);
-    margin-top: 4px;
   }
 
-  .notesSection {
-    margin-top: 20px;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-    padding-top: 15px;
+  .bannerAction {
+    margin-left: 6px;
   }
 
-  .notesSection h4 {
-    margin: 0 0 10px 0;
+  .releaseTimeline {
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+
+  .releaseEntry {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .releaseHeader {
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  .releaseHeaderMeta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .releaseVersionLink,
+  .releaseVersion {
+    font-size: 20px;
+    font-weight: 500;
     color: var(--white);
+    text-decoration: none;
+  }
+
+  .releaseVersionLink:hover {
+    color: var(--linkColor);
+    text-decoration: underline;
+  }
+
+  .releaseDate {
+    font-size: var(--defaultFontSize);
+    color: var(--helpTextColor);
+  }
+
+  .releaseBody {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .releaseSummary {
+    margin: 0;
+    color: var(--textColor);
+    font-size: var(--defaultFontSize);
+    line-height: 1.5;
+  }
+
+  .releaseSection {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .releaseSectionLabel {
+    display: flex;
+    align-items: center;
+  }
+
+  .releaseList {
+    margin: 0;
+    padding-left: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    color: var(--textColor);
+    font-size: var(--defaultFontSize);
+    line-height: 1.5;
+  }
+
+  .releaseList li {
+    word-break: break-word;
+  }
+
+  .inlineCode {
+    font-family: var(--monoSpaceFontFamily);
+    font-size: 0.9em;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background-color: rgba(255, 255, 255, 0.08);
+    color: var(--white);
+  }
+
+  .releasePrLink {
+    color: var(--linkColor);
+    text-decoration: none;
+    font-family: var(--monoSpaceFontFamily);
+    font-size: var(--smallFontSize);
+  }
+
+  .releasePrLink:hover {
+    text-decoration: underline;
+  }
+
+  .releaseCompare {
+    margin-top: 2px;
+  }
+
+  .releaseCompareLink {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--smallFontSize);
+    color: var(--helpTextColor);
+    text-decoration: none;
+  }
+
+  .releaseCompareLink:hover {
+    color: var(--linkColor);
+    text-decoration: underline;
   }
 
   .notesPre {

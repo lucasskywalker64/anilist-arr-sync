@@ -450,8 +450,8 @@ export const api = {
   },
 
   // Updates
-  async getUpdateStatus(): Promise<UpdateStatus> {
-    return request('/api/v1/update/status');
+  async getUpdateStatus(refresh = false): Promise<UpdateStatus> {
+    return request(`/api/v1/update/status${refresh ? '?refresh=true' : ''}`);
   },
 
   async applyUpdate(): Promise<{ status: string }> {

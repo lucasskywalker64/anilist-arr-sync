@@ -15,7 +15,11 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
-	"golang.org/x/mod/semver"
+)
+
+const (
+	updateLockReason = "An update worker or incomplete recovery owns staging. Check the worker log before retrying."
+	cooldownReason   = "This build is in a 24-hour cooldown after a failed update."
 )
 
 // Engine is owned by the runtime; settings are read for each operation.
@@ -34,16 +38,20 @@ type Engine struct {
 
 // Status also explains why an installation cannot replace itself.
 type Status struct {
-	CurrentVersion  string    `json:"currentVersion"`
-	LatestVersion   string    `json:"latestVersion"`
-	Commit          string    `json:"commit"`
-	LatestCommit    string    `json:"latestCommit,omitempty"`
-	UpdateAvailable bool      `json:"updateAvailable"`
-	CanUpdate       bool      `json:"canUpdate"`
-	Owner           string    `json:"updateOwner"`
-	Reason          string    `json:"reason,omitempty"`
-	ReleaseNotes    string    `json:"releaseNotes,omitempty"`
-	LastCheckedAt   time.Time `json:"lastCheckedAt"`
+	CurrentVersion  string         `json:"currentVersion"`
+	LatestVersion   string         `json:"latestVersion"`
+	Branch          string         `json:"branch,omitempty"`
+	Commit          string         `json:"commit"`
+	LatestCommit    string         `json:"latestCommit,omitempty"`
+	UpdateAvailable bool           `json:"updateAvailable"`
+	CanUpdate       bool           `json:"canUpdate"`
+	Owner           string         `json:"updateOwner"`
+	Reason          string         `json:"reason,omitempty"`
+	ReleaseNotes    string         `json:"releaseNotes,omitempty"`
+	LastCheckedAt   time.Time      `json:"lastCheckedAt"`
+	ReleasesSource  string         `json:"releasesSource,omitempty"`
+	ReleasesError   string         `json:"releasesError,omitempty"`
+	Releases        []ReleaseEntry `json:"releases,omitempty"`
 }
 
 // Ownership reports whether updates are managed by container image replacement
@@ -57,23 +65,14 @@ func Ownership(container bool) (string, string) {
 
 func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	cfg := e.Config()
-	container := false
-	if e.Container != nil {
-		container = e.Container(cfg.UpdateMechanism)
-	} else {
-		container = config.IsContainerized(cfg.UpdateMechanism)
-	}
-	owner, reason := Ownership(container)
-	s := Status{CurrentVersion: e.Current.Version, LatestVersion: e.Current.Version, Commit: e.Current.Commit,
+	owner, reason := e.EffectiveOwnership()
+	s := Status{CurrentVersion: e.Current.Version, LatestVersion: e.Current.Version, Branch: cfg.UpdateBranch, Commit: e.Current.Commit,
 		Owner: owner, Reason: reason, LastCheckedAt: time.Now().UTC()}
 	if reason != "" {
 		return s, nil, nil
 	}
-	if _, err := os.Stat(filepath.Join(e.Staging, "update.lock")); err == nil {
-		s.Reason = "An update worker or incomplete recovery owns staging. Check the worker log before retrying."
-		return s, nil, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		s.Reason = err.Error()
+	if lockReason, err := e.stagingLockReason(); lockReason != "" || err != nil {
+		s.Reason = lockReason
 		return s, nil, err
 	}
 	c, err := e.discover(ctx, cfg.UpdateBranch)
@@ -83,14 +82,14 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 		return s, nil, err
 	}
 	s.LatestVersion, s.LatestCommit, s.ReleaseNotes = c.Version, c.Commit, c.notes
-	s.UpdateAvailable = !semver.IsValid(e.Current.Version) || semver.Compare(c.Version, e.Current.Version) > 0
+	s.UpdateAvailable = IsNewerVersion(e.Current.Version, c.Version)
 	blocked, err := Blocked(ctx, e.DB, c.Identity, time.Now())
 	if err != nil {
 		s.Reason = err.Error()
 		return s, nil, err
 	}
 	if blocked {
-		s.Reason = "This build is in a 24-hour cooldown after a failed update."
+		s.Reason = cooldownReason
 	}
 	s.CanUpdate = s.UpdateAvailable && !blocked
 	logging.Component("updater").Info("update check completed",
@@ -102,12 +101,68 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	return s, c, nil
 }
 
+func (e *Engine) stagingLockReason() (string, error) {
+	if _, err := os.Stat(filepath.Join(e.Staging, "update.lock")); err == nil {
+		return updateLockReason, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err.Error(), err
+	}
+	return "", nil
+}
+
 // Status checks the selected channel and reports installation restrictions.
 func (e *Engine) Status(ctx context.Context) (Status, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s, _, err := e.status(ctx)
 	return s, err
+}
+
+// EffectiveOwnership reports the current runtime ownership ("Docker" or "BuiltIn")
+// without contacting the network or touching staging state.
+func (e *Engine) EffectiveOwnership() (string, string) {
+	cfg := e.Config()
+	container := false
+	if e.Container != nil {
+		container = e.Container(cfg.UpdateMechanism)
+	} else {
+		container = config.IsContainerized(cfg.UpdateMechanism)
+	}
+	return Ownership(container)
+}
+
+// CheckLocalRestrictions re-evaluates local staging lock and cooldown restrictions
+// against a cached BuiltIn status without making any network calls.
+func (e *Engine) CheckLocalRestrictions(ctx context.Context, s *Status) {
+	if s == nil || s.Owner != "BuiltIn" {
+		return
+	}
+	if lockReason, err := e.stagingLockReason(); lockReason != "" || err != nil {
+		s.CanUpdate = false
+		s.Reason = lockReason
+		return
+	}
+	if s.LatestCommit == "" {
+		return
+	}
+	expectedChannel := "main"
+	if prereleaseVersion.MatchString(s.LatestVersion) {
+		expectedChannel = "develop"
+	}
+	id := Identity{Version: s.LatestVersion, Commit: s.LatestCommit, Channel: expectedChannel}
+	blocked, err := Blocked(ctx, e.DB, id, time.Now())
+	if err != nil {
+		s.CanUpdate = false
+		s.Reason = err.Error()
+		return
+	}
+	if blocked {
+		s.CanUpdate = false
+		s.Reason = cooldownReason
+		return
+	}
+	s.CanUpdate = s.UpdateAvailable
+	s.Reason = ""
 }
 
 // Apply authenticates everything before staging executable bytes or snapshotting.

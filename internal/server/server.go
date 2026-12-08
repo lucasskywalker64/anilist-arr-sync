@@ -90,6 +90,10 @@ type Server struct {
 	servarrOptionsMu    sync.Mutex
 	servarrOptionsCache map[string]*servarrOptionsSlot
 	servarrOptionsNow   func() time.Time
+
+	updateStatusMu    sync.Mutex
+	updateStatusCache map[string]*updateStatusSlot
+	updateStatusNow   func() time.Time
 }
 
 // SetSessionStore attaches process-owned sessions before the listeners start.

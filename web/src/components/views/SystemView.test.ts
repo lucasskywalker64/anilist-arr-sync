@@ -45,10 +45,207 @@ it('explains update ownership for Docker and hides installation', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
     currentVersion: 'v1.0.0', latestVersion: 'v1.1.0', updateAvailable: true,
     canUpdate: false, updateOwner: 'Docker', reason: 'Updates are managed by container image replacement.',
+    releasesSource: 'github',
   }), { headers: { 'content-type': 'application/json' } })));
   component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
   await vi.waitFor(() => expect(document.body.textContent).toContain('Updates are managed by container image replacement.'));
-  expect(document.body.textContent).not.toContain('Install Latest Update');
+  expect(document.body.textContent).toContain('Unable to update AniList-Arr-Sync directly.');
+  expect(document.body.textContent).not.toContain('Install Latest');
+});
+
+it('renders per-version changelog timeline, badges, UTC dates, inline code, PR links, and triggers refresh=true', async () => {
+  const fetchMock = vi.fn().mockImplementation(async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/api/v1/update/status')) {
+      return new Response(JSON.stringify({
+        currentVersion: 'v1.0.1',
+        latestVersion: 'v1.1.0-rc.2',
+        branch: 'develop',
+        updateAvailable: true,
+        canUpdate: true,
+        updateOwner: 'BuiltIn',
+        releasesSource: 'github',
+        releases: [
+          {
+            version: 'v1.1.0-rc.2',
+            branch: 'develop',
+            releaseDate: '2026-12-05T02:08:37Z',
+            url: 'https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.1.0-rc.2',
+            compareUrl: 'https://github.com/lucasskywalker64/anilist-arr-sync/compare/v1.1.0-rc.1...v1.1.0-rc.2',
+            installed: false,
+            latest: true,
+            installable: true,
+            sections: [
+              {
+                title: "What's Changed",
+                items: [
+                  {
+                    text: 'feat(web): support `UrlBase` in updates',
+                    prNumber: 115,
+                    prUrl: 'https://github.com/lucasskywalker64/anilist-arr-sync/pull/115',
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            version: 'v1.0.1',
+            branch: 'main',
+            releaseDate: '2026-11-27T00:00:00Z',
+            summary: 'Initial stable release with `--sync` mode.',
+            url: 'https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.0.1',
+            installed: true,
+            latest: false,
+            installable: false,
+            sections: [
+              {
+                title: 'Added',
+                items: [{ text: 'Added `AllowedHosts` check.' }],
+              },
+            ],
+          },
+        ],
+      }), { headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { headers: { 'content-type': 'application/json' } });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Version v1.1.0-rc.2 is available.'));
+
+  // Initial load uses cached endpoint without refresh=true
+  expect(fetchMock).toHaveBeenCalledWith('/api/v1/update/status', expect.any(Object));
+  expect(document.body.textContent).toContain('Install Latest');
+
+  const entries = [...document.querySelectorAll('.releaseEntry')];
+  expect(entries).toHaveLength(2);
+
+  // First entry: v1.1.0-rc.2 (develop badge, clickable version, UTC date, PR link, Full Changelog)
+  const firstVersionLink = entries[0].querySelector<HTMLAnchorElement>('a.releaseVersionLink')!;
+  expect(firstVersionLink.textContent?.trim()).toBe('v1.1.0-rc.2');
+  expect(firstVersionLink.getAttribute('href')).toBe('https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.1.0-rc.2');
+  expect(entries[0].textContent).toContain('Dec 5 2026');
+  expect(entries[0].textContent).toContain('develop');
+  expect(entries[0].textContent).not.toContain('Currently Installed');
+  expect(entries[0].querySelector('code')?.textContent).toBe('UrlBase');
+  const prLink = entries[0].querySelector<HTMLAnchorElement>('a.releasePrLink')!;
+  expect(prLink.textContent?.trim()).toBe('#115');
+  expect(prLink.getAttribute('href')).toBe('https://github.com/lucasskywalker64/anilist-arr-sync/pull/115');
+  const compareLink = entries[0].querySelector<HTMLAnchorElement>('a.releaseCompareLink')!;
+  expect(compareLink.getAttribute('href')).toBe('https://github.com/lucasskywalker64/anilist-arr-sync/compare/v1.1.0-rc.1...v1.1.0-rc.2');
+
+  // Second entry: v1.0.1 (Currently Installed badge, no develop badge, UTC Nov 27 2026, summary inline code)
+  expect(entries[1].textContent).toContain('Nov 27 2026');
+  expect(entries[1].textContent).toContain('Currently Installed');
+  expect(entries[1].textContent).not.toContain('develop');
+  expect(entries[1].querySelector('.releaseSummary code')?.textContent).toBe('--sync');
+  expect(entries[1].querySelector('.releaseList code')?.textContent).toBe('AllowedHosts');
+
+  // Toolbar Refresh sends ?refresh=true
+  const refreshBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Refresh'))!;
+  refreshBtn.click();
+  await vi.waitFor(() =>
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/update/status?refresh=true', expect.any(Object)),
+  );
+});
+
+it('shows green up-to-date banner on Docker when current and warning banner on embedded fallback', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    currentVersion: 'v1.0.1',
+    latestVersion: 'v1.0.1',
+    branch: 'main',
+    updateAvailable: false,
+    canUpdate: false,
+    updateOwner: 'Docker',
+    reason: 'Updates are managed by container image replacement.',
+    releasesSource: 'github',
+    releases: [{ version: 'v1.0.1', branch: 'main', releaseDate: '2026-11-27T00:00:00Z', installed: true, latest: true, installable: false }],
+  }), { headers: { 'content-type': 'application/json' } })));
+
+  component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain('The latest version of AniList-Arr-Sync is already installed'),
+  );
+  expect(document.body.textContent).not.toContain('Unable to update AniList-Arr-Sync directly.');
+
+  component.$destroy();
+  document.body.replaceChildren();
+
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    currentVersion: 'v1.0.1',
+    latestVersion: 'v1.0.1',
+    branch: 'main',
+    updateAvailable: false,
+    canUpdate: false,
+    updateOwner: 'Docker',
+    reason: 'Updates are managed by container image replacement.',
+    releasesSource: 'embedded',
+    releasesError: 'GitHub API rate limit reached. Try again later.',
+    releases: [{ version: 'v1.0.1', branch: 'main', releaseDate: '2026-11-27T00:00:00Z', installed: true, latest: true, installable: false }],
+  }), { headers: { 'content-type': 'application/json' } })));
+
+  component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain('Unable to check for updates. Showing bundled release history.'),
+  );
+  expect(document.body.textContent).toContain('GitHub API rate limit reached. Try again later.');
+  expect(document.body.textContent).not.toContain('The latest version of AniList-Arr-Sync is already installed');
+});
+
+it('shows BuiltIn blocked warning banner when restart or verification prevents updating', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    currentVersion: 'v1.0.1',
+    latestVersion: 'v1.1.0',
+    branch: 'main',
+    updateAvailable: true,
+    canUpdate: false,
+    updateOwner: 'BuiltIn',
+    reason: 'A restart is required before updating to apply pending settings.',
+    releasesSource: 'github',
+    releases: [{ version: 'v1.1.0', branch: 'main', releaseDate: '2026-12-06T00:00:00Z', installed: false, latest: true, installable: false }],
+  }), { headers: { 'content-type': 'application/json' } })));
+
+  component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain('A restart is required before updating to apply pending settings.'),
+  );
+  expect(document.body.textContent).not.toContain('Install Latest');
+  expect(document.body.textContent).not.toContain('The latest version of AniList-Arr-Sync is already installed');
+});
+
+it('keeps Install Latest available on embedded fallback when signed discovery succeeded and tolerates duplicate section titles', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    currentVersion: 'v1.0.1',
+    latestVersion: 'v1.2.0',
+    branch: 'main',
+    updateAvailable: true,
+    canUpdate: true,
+    updateOwner: 'BuiltIn',
+    releasesSource: 'embedded',
+    releasesError: 'GitHub API rate limit reached. Try again later.',
+    releases: [
+      {
+        version: 'v1.0.1',
+        branch: 'main',
+        releaseDate: '2026-11-27T00:00:00Z',
+        installed: true,
+        latest: false,
+        installable: false,
+        sections: [
+          { title: 'Fixed', items: [{ text: 'First fix' }] },
+          { title: 'Fixed', items: [{ text: 'Second fix under repeated heading' }] },
+        ],
+      },
+    ],
+  }), { headers: { 'content-type': 'application/json' } })));
+
+  component = new SystemView({ target: document.body, props: { subTab: 'updates' } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Version v1.2.0 is available.'));
+  expect(document.body.textContent).toContain('Unable to check for updates. Showing bundled release history.');
+  expect(document.body.textContent).toContain('Install Latest');
+  expect(document.body.textContent).toContain('First fix');
+  expect(document.body.textContent).toContain('Second fix under repeated heading');
 });
 
 it('renders Events with Level, Time, Component, Message columns, filter, details modal, and clear confirmation', async () => {
