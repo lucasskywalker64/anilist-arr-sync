@@ -1737,7 +1737,20 @@ func (o *Orchestrator) cleanupOnly(entry anilist.MediaListEntry) bool {
 	return !slices.Contains(anilist.ParseListStatuses(configured), entry.Status)
 }
 
-var subSeasonPattern = regexp.MustCompile(`(?i)\b(?:part|cour)\s+(\d+)\b`)
+var subSeasonPattern = regexp.MustCompile(`(?i)\b(?:part|cour)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b`)
+
+var subSeasonWordNumbers = map[string]int{
+	"one":   1,
+	"two":   2,
+	"three": 3,
+	"four":  4,
+	"five":  5,
+	"six":   6,
+	"seven": 7,
+	"eight": 8,
+	"nine":  9,
+	"ten":   10,
+}
 
 func extractSubSeasonNumber(titles ...string) int {
 	for _, title := range titles {
@@ -1747,7 +1760,11 @@ func extractSubSeasonNumber(titles ...string) int {
 		}
 		matches := subSeasonPattern.FindStringSubmatch(clean)
 		if len(matches) >= 2 {
-			if val, err := strconv.Atoi(matches[1]); err == nil && val > 0 {
+			token := strings.ToLower(matches[1])
+			if val, ok := subSeasonWordNumbers[token]; ok {
+				return val
+			}
+			if val, err := strconv.Atoi(token); err == nil && val > 0 {
 				return val
 			}
 		}
