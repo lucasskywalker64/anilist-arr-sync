@@ -257,6 +257,99 @@ func TestCleanup_UnmatchedKnownCour(t *testing.T) {
 	}
 }
 
+func TestCleanup_TrailingMidseasonFinale(t *testing.T) {
+	t.Run("resolves part one by word numeral and scopes cleanup to episodes", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorCompleted = true
+		o.cfg.DeleteCompleted = true
+		lib.episodes[0].AirDate = "2026-08-14"
+		lib.episodes[1].AirDate = "2026-10-23"
+		lib.episodes[1].FinaleType = "midseason"
+		entry := cleanupEntry(anilist.StatusCompleted)
+		entry.Media.Title.Romaji = "Shiguang Dailiren III Part One"
+		entry.Media.Title.English = "Link Click"
+		report := &SyncReport{}
+
+		out := o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(report.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", report.Errors)
+		}
+		if !out.shouldUpsert || out.monitoredStatus != "UNMONITORED" {
+			t.Fatalf("unexpected outcome: %+v", out)
+		}
+		wantCalls := []string{
+			"PUT /api/v3/episode/monitor",
+			"DELETE /api/v3/episodefile/101",
+			"DELETE /api/v3/episodefile/102",
+		}
+		if !reflect.DeepEqual(lib.calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", lib.calls, wantCalls)
+		}
+	})
+
+	t.Run("resolves part one by premiere air date when title has no part marker", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorCompleted = true
+		lib.episodes[0].AirDate = "2026-08-14"
+		lib.episodes[1].AirDate = "2026-10-23"
+		lib.episodes[1].FinaleType = "midseason"
+		year, month, day := 2026, 8, 14
+		entry := cleanupEntry(anilist.StatusCompleted)
+		entry.Media.Title.Romaji = "Link Click Season 3"
+		entry.Media.StartDate = anilist.Date{Year: &year, Month: &month, Day: &day}
+		report := &SyncReport{}
+
+		out := o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(report.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", report.Errors)
+		}
+		if !out.shouldUpsert || out.monitoredStatus != "UNMONITORED" {
+			t.Fatalf("unexpected outcome: %+v", out)
+		}
+		wantCalls := []string{"PUT /api/v3/episode/monitor"}
+		if !reflect.DeepEqual(lib.calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", lib.calls, wantCalls)
+		}
+	})
+
+	t.Run("blocks missing part two without mutating part one episodes", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorCompleted = true
+		o.cfg.DeleteCompleted = true
+		lib.episodes[0].AirDate = "2026-08-14"
+		lib.episodes[1].AirDate = "2026-10-23"
+		lib.episodes[1].FinaleType = "midseason"
+		entry := cleanupEntry(anilist.StatusCompleted)
+		entry.Media.Title.Romaji = "Shiguang Dailiren III Part Two"
+		report := &SyncReport{}
+
+		out := o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(lib.calls) != 0 || len(report.Errors) != 1 || out.shouldUpsert {
+			t.Fatalf("expected unresolved cour boundary error without mutations, calls=%v errors=%v out=%+v", lib.calls, report.Errors, out)
+		}
+	})
+}
+
+func TestExtractSubSeasonNumber(t *testing.T) {
+	cases := []struct {
+		title string
+		want  int
+	}{
+		{"Anime Part 1", 1},
+		{"Anime Cour 2", 2},
+		{"Shiguang Dailiren III Part One", 1},
+		{"Shiguang Dailiren III Part Two", 2},
+		{"Anime cour three", 3},
+		{"Link Click Season 3", 0},
+		{"Partisan", 0},
+	}
+	for _, tc := range cases {
+		if got := extractSubSeasonNumber(tc.title); got != tc.want {
+			t.Errorf("extractSubSeasonNumber(%q) = %d, want %d", tc.title, got, tc.want)
+		}
+	}
+}
+
 func TestCleanup_SharedFileAcrossCours(t *testing.T) {
 	o, lib := newCleanupTest(t)
 	o.cfg.DeleteCompleted = true

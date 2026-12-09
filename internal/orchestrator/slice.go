@@ -66,10 +66,12 @@ func FindSubSeasonEpisodeSlice(
 
 	var slices [][]servarr.Episode
 	var currentSlice []servarr.Episode
+	hasMidseason := false
 
 	for _, ep := range seasonEps {
 		currentSlice = append(currentSlice, ep)
 		if strings.EqualFold(strings.TrimSpace(ep.FinaleType), "midseason") {
+			hasMidseason = true
 			slices = append(slices, currentSlice)
 			currentSlice = nil
 		}
@@ -78,8 +80,8 @@ func FindSubSeasonEpisodeSlice(
 		slices = append(slices, currentSlice)
 	}
 
-	// If there is only one slice, this season has no midseason split
-	if len(slices) <= 1 {
+	// If there is only one slice and no midseason finale, this season has no midseason split
+	if len(slices) <= 1 && !hasMidseason {
 		return nil, false
 	}
 
