@@ -307,15 +307,17 @@ func TestFetchWatchlist_PaginationMultiChunk(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
 func TestFetchWatchlist_EnforcesRateLimiting(t *testing.T) {
 	var mu sync.Mutex
 	requestTimes := make([]time.Time, 0, 2)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		requestTimes = append(requestTimes, time.Now())
-		mu.Unlock()
-
 		var req map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		vars := req["variables"].(map[string]any)
@@ -356,8 +358,21 @@ func TestFetchWatchlist_EnforcesRateLimiting(t *testing.T) {
 	}))
 	defer server.Close()
 
+	// Record dispatch times at RoundTrip entry (immediately after limiter.wait)
+	// so cold-start loopback TCP dial latency on request 1 does not shrink the
+	// measured gap between request 1 and keep-alive request 2.
+	baseTransport := server.Client().Transport
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			requestTimes = append(requestTimes, time.Now())
+			mu.Unlock()
+			return baseTransport.RoundTrip(req)
+		}),
+	}
+
 	// 600 requests per minute = 10 requests per second = 100ms interval
-	client := anilist.NewClient(server.URL, anilist.WithRateLimit(600))
+	client := anilist.NewClient(server.URL, anilist.WithRateLimit(600), anilist.WithHTTPClient(httpClient))
 	start := time.Now()
 	_, err := client.FetchWatchlist(context.Background(), anilist.WatchlistFilter{
 		Username:          "testuser",
