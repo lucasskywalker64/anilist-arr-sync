@@ -20,6 +20,9 @@ import type {
   FilesystemResponse,
   AniListProfile,
   ServarrConnectionOptions,
+  LogEventPage,
+  LogFileItem,
+  ActivityPage,
 } from './types';
 
 import { writable } from 'svelte/store';
@@ -250,6 +253,23 @@ export const api = {
     return request('/api/v1/sync/history');
   },
 
+  async getActivityHistory(params?: {
+    page?: number;
+    pageSize?: number;
+    eventType?: string;
+    target?: string;
+    search?: string;
+  }): Promise<ActivityPage> {
+    const searchParams = new URLSearchParams();
+    if (params?.page) searchParams.set('page', String(params.page));
+    if (params?.pageSize) searchParams.set('pageSize', String(params.pageSize));
+    if (params?.eventType) searchParams.set('eventType', params.eventType);
+    if (params?.target) searchParams.set('target', params.target);
+    if (params?.search && params.search.trim()) searchParams.set('search', params.search.trim());
+    const qs = searchParams.toString();
+    return request<ActivityPage>(`/api/v1/activity/history${qs ? `?${qs}` : ''}`);
+  },
+
   // Review Queue
   async getReviewQueue(): Promise<ReviewItem[]> {
     const items = await request<ReviewItem[]>('/api/v1/review');
@@ -400,6 +420,10 @@ export const api = {
     return request('/api/v1/servarr/test', { method: 'POST', body: JSON.stringify({ type, baseUrl, apiKey }) });
   },
 
+  async getServarrOptions(type: 'sonarr' | 'radarr', refresh = false): Promise<ServarrConnectionOptions> {
+    return request(`/api/v1/servarr/${type}/options${refresh ? '?refresh=true' : ''}`);
+  },
+
   async updateConfig(config: Partial<AppConfig>): Promise<UpdateConfigResponse> {
     return request('/api/v1/config', {
       method: 'PUT',
@@ -426,8 +450,8 @@ export const api = {
   },
 
   // Updates
-  async getUpdateStatus(): Promise<UpdateStatus> {
-    return request('/api/v1/update/status');
+  async getUpdateStatus(refresh = false): Promise<UpdateStatus> {
+    return request(`/api/v1/update/status${refresh ? '?refresh=true' : ''}`);
   },
 
   async applyUpdate(): Promise<{ status: string }> {
@@ -544,5 +568,23 @@ export const api = {
   async getFilesystem(path?: string): Promise<FilesystemResponse> {
     const query = path ? `?path=${encodeURIComponent(path)}` : '';
     return request(`/api/v1/filesystem${query}`);
+  },
+
+  // Logs & Events
+  async getLogEvents(params?: { page?: number; pageSize?: number; level?: string }): Promise<LogEventPage> {
+    const searchParams = new URLSearchParams();
+    if (params?.page) searchParams.set('page', String(params.page));
+    if (params?.pageSize) searchParams.set('pageSize', String(params.pageSize));
+    if (params?.level && params.level !== 'all') searchParams.set('level', params.level);
+    const qs = searchParams.toString();
+    return request<LogEventPage>(`/api/v1/logs/events${qs ? `?${qs}` : ''}`);
+  },
+
+  async clearLogEvents(): Promise<{ status: string }> {
+    return request('/api/v1/logs/events', { method: 'DELETE' });
+  },
+
+  async getLogFiles(): Promise<LogFileItem[]> {
+    return request<LogFileItem[]>('/api/v1/logs/files');
   },
 };

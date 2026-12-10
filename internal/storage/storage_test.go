@@ -874,3 +874,117 @@ func TestDrainAndReplace(t *testing.T) {
 		t.Fatalf("database remained drained after canceled callback: %v", err)
 	}
 }
+
+func TestReadTx_SnapshotIsolationAndLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("on-disk WAL read transaction isolates concurrent atomic writes", func(t *testing.T) {
+		t.Parallel()
+		dbPath := filepath.Join(t.TempDir(), "snapshot.db")
+		db, err := storage.Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open(%q): %v", dbPath, err)
+		}
+		defer func() { _ = db.Close() }()
+
+		ctx := context.Background()
+		if err := db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO synced_media (
+					anilist_id, media_type, format, title_romaji, title_english,
+					release_year, poster_url, anilist_status, target_service, monitored_status
+				) VALUES (42, 'SERIES', 'TV', 'Test Anime', 'Test Anime', 2024, '', 'CURRENT', 'NONE', 'PENDING_REVIEW');
+			`); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO review_queue (
+					anilist_id, media_type, title_romaji, candidates_json, reason, status
+				) VALUES (42, 'SERIES', 'Test Anime', '[]', 'ambiguous', 'PENDING');
+			`)
+			return err
+		}); err != nil {
+			t.Fatalf("seed db: %v", err)
+		}
+
+		var (
+			monitoredStatus string
+			pendingReviews  int
+		)
+		if err := db.ReadTx(ctx, func(ctx context.Context, q storage.Querier) error {
+			// First SELECT acquires the SQLite WAL read snapshot.
+			if err := q.QueryRowContext(ctx, `SELECT monitored_status FROM synced_media WHERE anilist_id = 42;`).Scan(&monitoredStatus); err != nil {
+				return err
+			}
+
+			// Commit an atomic cross-table write concurrently from another goroutine.
+			writeErrCh := make(chan error, 1)
+			go func() {
+				writeErrCh <- db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+					if _, err := tx.ExecContext(ctx, `UPDATE synced_media SET monitored_status = 'UNMONITORED' WHERE anilist_id = 42;`); err != nil {
+						return err
+					}
+					_, err := tx.ExecContext(ctx, `UPDATE review_queue SET status = 'RESOLVED' WHERE anilist_id = 42;`)
+					return err
+				})
+			}()
+			if err := <-writeErrCh; err != nil {
+				return fmt.Errorf("concurrent write failed: %w", err)
+			}
+
+			// Second SELECT inside the same ReadTx must still observe the pre-write snapshot.
+			return q.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_queue WHERE status = 'PENDING';`).Scan(&pendingReviews)
+		}); err != nil {
+			t.Fatalf("ReadTx: %v", err)
+		}
+
+		if monitoredStatus != "PENDING_REVIEW" || pendingReviews != 1 {
+			t.Fatalf("ReadTx observed torn state: monitoredStatus=%q pendingReviews=%d, want PENDING_REVIEW/1", monitoredStatus, pendingReviews)
+		}
+
+		// Subsequent read after ReadTx completes observes the committed write.
+		var afterPending int
+		if err := db.Read(ctx, func(ctx context.Context, q storage.Querier) error {
+			return q.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_queue WHERE status = 'PENDING';`).Scan(&afterPending)
+		}); err != nil {
+			t.Fatalf("post-ReadTx Read: %v", err)
+		}
+		if afterPending != 0 {
+			t.Fatalf("pending reviews after ReadTx = %d, want 0", afterPending)
+		}
+	})
+
+	t.Run("memory database, drained state, and closed state", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		memDB, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatalf("Open(:memory:): %v", err)
+		}
+		var count int
+		if err := memDB.ReadTx(ctx, func(ctx context.Context, q storage.Querier) error {
+			return q.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_queue;`).Scan(&count)
+		}); err != nil {
+			t.Fatalf("ReadTx on :memory: failed: %v", err)
+		}
+		if err := memDB.Close(); err != nil {
+			t.Fatalf("Close(:memory:): %v", err)
+		}
+		if err := memDB.ReadTx(ctx, func(context.Context, storage.Querier) error { return nil }); err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Errorf("ReadTx while closed = %v, want closed error", err)
+		}
+
+		diskDB, err := storage.Open(filepath.Join(t.TempDir(), "drained.db"))
+		if err != nil {
+			t.Fatalf("Open(disk): %v", err)
+		}
+		defer func() { _ = diskDB.Close() }()
+		if err := diskDB.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if err := diskDB.ReadTx(ctx, func(context.Context, storage.Querier) error { return nil }); err == nil || !strings.Contains(err.Error(), "database is drained") {
+			t.Errorf("ReadTx while drained = %v, want drained error", err)
+		}
+	})
+}

@@ -27,6 +27,12 @@ var License string
 //go:embed THIRD_PARTY_NOTICES.txt
 var Notices string
 
+// Changelog carries the embedded release changelog used as an offline fallback
+// on the System > Updates page.
+//
+//go:embed CHANGELOG.md
+var Changelog string
+
 var sourceCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // Source returns the exact application source and its dependency-source and

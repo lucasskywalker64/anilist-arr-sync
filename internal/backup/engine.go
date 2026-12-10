@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
@@ -220,7 +221,13 @@ func (e *Engine) Create(ctx context.Context, backupType Type) (*Info, error) {
 	}
 
 	// Automatically prune old archives according to rolling retention window
-	_, _ = settings.prune(now)
+	pruned, _ := settings.prune(now)
+	logging.Component("backup").Info("backup created",
+		"filename", archiveName,
+		"type", string(backupType),
+		"sizeBytes", sizeBytes,
+		"prunedCount", len(pruned),
+	)
 
 	return &Info{
 		Filename:  archiveName,
@@ -396,6 +403,7 @@ func (e *Engine) Restore(ctx context.Context, archivePath string) error {
 		return fmt.Errorf("backup: failed to resume database connection pools: %w", err)
 	}
 	drained = false
+	logging.Component("backup").Info("backup restored", "filename", filepath.Base(archivePath))
 
 	return nil
 }

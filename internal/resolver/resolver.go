@@ -13,6 +13,7 @@ import (
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/domain/router"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
@@ -52,6 +53,9 @@ type Result struct {
 	TitleOverride  string
 	Diverted       bool
 	DivertReason   string
+	ReviewID       int64
+	NewlyQueued    bool
+	ActivityID     int64
 }
 
 // Resolver coordinates two-tier entity resolution and review queue diversion.
@@ -67,15 +71,22 @@ func New(db *storage.DB) *Resolver {
 // Resolve attempts to resolve an AniList media item across Tier 1 (mapping_overrides)
 // and Tier 2 (fribb_entries), diverting unmapped entries into the review queue.
 func (r *Resolver) Resolve(ctx context.Context, media anilist.Media) (*Result, error) {
-	return r.resolve(ctx, media, true)
+	return r.resolve(ctx, media, true, "")
+}
+
+// ResolveWithTrigger resolves an AniList media item and, when newly diverted to the
+// review queue, atomically records a QUEUED_FOR_REVIEW Activity History row in the same
+// database transaction using activityTrigger.
+func (r *Resolver) ResolveWithTrigger(ctx context.Context, media anilist.Media, activityTrigger string) (*Result, error) {
+	return r.resolve(ctx, media, true, activityTrigger)
 }
 
 // ResolveForCleanup resolves existing mappings without queueing historical imports.
 func (r *Resolver) ResolveForCleanup(ctx context.Context, media anilist.Media) (*Result, error) {
-	return r.resolve(ctx, media, false)
+	return r.resolve(ctx, media, false, "")
 }
 
-func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview bool) (*Result, error) {
+func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview bool, activityTrigger string) (*Result, error) {
 	normalizedFormat := router.MediaFormat(strings.ToUpper(strings.TrimSpace(media.Format)))
 	decision := router.Route(normalizedFormat)
 	if decision == router.RouteDiscard {
@@ -116,6 +127,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 		switch overrideMediaType.String {
 		case "MOVIE":
 			if tmdbID.Valid && tmdbID.Int64 > 0 {
+				logging.Component("resolver").Debug("resolved via override", "anilistId", media.ID, "targetService", "RADARR", "targetId", tmdbID.Int64)
 				return &Result{
 					Resolved:      true,
 					Tier:          TierOverride,
@@ -131,6 +143,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 				if err := json.Unmarshal([]byte(episodeNumbersJSON), &episodeNumbers); err != nil {
 					return nil, fmt.Errorf("resolver: invalid override episodes: %w", err)
 				}
+				logging.Component("resolver").Debug("resolved via override", "anilistId", media.ID, "targetService", "SONARR", "targetId", tvdbID.Int64, "season", seasonNum)
 				return &Result{
 					Resolved:       true,
 					Tier:           TierOverride,
@@ -169,6 +182,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 
 			if decision == router.RouteRadarr {
 				if fribbTMDBID.Valid && fribbTMDBID.Int64 > 0 {
+					logging.Component("resolver").Debug("resolved via Fribb", "anilistId", media.ID, "targetService", "RADARR", "targetId", fribbTMDBID.Int64)
 					return &Result{
 						Resolved:      true,
 						Tier:          TierFribb,
@@ -179,6 +193,7 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 				}
 			} else {
 				if fribbTVDBID.Valid && fribbTVDBID.Int64 > 0 {
+					logging.Component("resolver").Debug("resolved via Fribb", "anilistId", media.ID, "targetService", "SONARR", "targetId", fribbTVDBID.Int64, "season", season)
 					return &Result{
 						Resolved:      true,
 						Tier:          TierFribb,
@@ -223,6 +238,9 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 	posterURL := media.CoverImageURL()
 	countryOfOrigin := strings.ToUpper(strings.TrimSpace(media.CountryOfOrigin))
 
+	var reviewID int64
+	var newlyQueued bool
+	var activityID int64
 	err = r.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var exists int
 		checkErr := tx.QueryRowContext(ctx, `
@@ -244,22 +262,60 @@ func (r *Resolver) resolve(ctx context.Context, media anilist.Media, queueReview
 			return checkErr
 		}
 
-		_, writeErr := tx.ExecContext(ctx, `
+		res, writeErr := tx.ExecContext(ctx, `
 			INSERT INTO review_queue (
 				anilist_id, media_type, title_romaji, title_english,
 				release_year, poster_url, candidates_json, reason, status, country_of_origin
 			)
 			VALUES (?, ?, ?, ?, ?, ?, '[]', ?, 'PENDING', ?);
 		`, media.ID, queueMediaType, titleRomaji, titleEnglish, media.StartDate.Year, posterURL, reason, countryOfOrigin)
-		return writeErr
+		if writeErr != nil {
+			return writeErr
+		}
+		newlyQueued = true
+		if id, idErr := res.LastInsertId(); idErr == nil {
+			reviewID = id
+		}
+		if activityTrigger != "" {
+			details := map[string]any{
+				"queueReason": reason,
+			}
+			if reviewID > 0 {
+				details["reviewId"] = reviewID
+			}
+			var alID *int
+			if media.ID > 0 {
+				v := media.ID
+				alID = &v
+			}
+			actID, actErr := storage.InsertActivityTx(ctx, tx, storage.ActivityEntry{
+				EventType:    storage.ActivityEventQueuedForReview,
+				TriggerType:  activityTrigger,
+				AniListID:    alID,
+				TitleRomaji:  titleRomaji,
+				TitleEnglish: media.Title.English,
+				MediaType:    queueMediaType,
+				Reason:       fmt.Sprintf("Queued for review (%s)", reason),
+				Details:      details,
+			})
+			if actErr != nil {
+				return actErr
+			}
+			activityID = actID
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("resolver: failed to divert to review_queue: %w", err)
 	}
+	logging.Component("resolver").Debug("diverted unmapped title to review queue", "anilistId", media.ID, "mediaType", queueMediaType, "reason", reason)
 
 	return &Result{
 		Resolved:     false,
 		Diverted:     true,
 		DivertReason: reason,
+		ReviewID:     reviewID,
+		NewlyQueued:  newlyQueued,
+		ActivityID:   activityID,
 	}, nil
 }

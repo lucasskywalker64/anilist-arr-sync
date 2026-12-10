@@ -11,16 +11,7 @@ runs:
     - name: Complete hosted ARM64 desktop setup
       if: runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'ARM64'
       shell: pwsh
-      run: |
-        # windows-11-arm can leave first-logon privacy setup blocking Explorer.
-        # https://github.com/actions/runner-images/issues/14069
-        $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'
-        New-Item -Path $policy -Force | Out-Null
-        New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
-        $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-        $setup = Get-Process WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
-        Write-Host "Completing desktop setup in session $session ($(@($setup).Count) privacy setup processes)"
-        $setup | Stop-Process -Force
+      run: ./packaging/prepare-arm64-desktop.ps1
     - name: Locate pinned Go toolchain
       id: go-toolchain
       shell: pwsh
@@ -41,7 +32,7 @@ runs:
         "physical-path=$physicalPath" >> $env:GITHUB_OUTPUT
     - name: Restore Go toolchain
       id: toolchain-cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ${{ steps.go-toolchain.outputs.physical-path }}
@@ -63,7 +54,7 @@ runs:
             New-Item -ItemType File -Path "$env:GO_CACHE_LOGICAL.complete" | Out-Null
           }
         }
-    - uses: actions/setup-go@v5
+    - uses: actions/setup-go@v7
       id: go
       with:
         go-version-file: go.mod
@@ -75,7 +66,7 @@ runs:
         "build=$(go env GOCACHE)" >> $env:GITHUB_OUTPUT
         "modules=$(go env GOMODCACHE)" >> $env:GITHUB_OUTPUT
         "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       with:
         path: |
           ${{ steps.go-cache.outputs.build }}
@@ -83,15 +74,17 @@ runs:
         key: release-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ steps.go-cache.outputs.commit }}
         restore-keys: |
           release-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@v7
+      if: inputs.frontend-artifact == '' || (env.RELEASE_MODE == 'production' && env.RELEASE_SIGN_WINDOWS == 'true')
       with:
         node-version: '24'
         cache: ${{ inputs.frontend-artifact == '' && 'npm' || '' }}
         cache-dependency-path: web/package-lock.json
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v7
+      if: inputs.frontend-artifact == ''
       with:
         python-version: '3.13'
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       if: inputs.frontend-artifact != ''
       with:
         name: ${{ inputs.frontend-artifact }}
@@ -113,7 +106,7 @@ runs:
       run: |
         python packaging/licenses.py --check
         if ($LASTEXITCODE -ne 0) { throw 'License notices require an audit and refresh' }
-    - uses: goreleaser/goreleaser-action@v6
+    - uses: goreleaser/goreleaser-action@v7
       with:
         distribution: goreleaser
         version: v2.20.2
@@ -140,7 +133,7 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw 'Signing bridge installation failed' }
     - name: Install pinned official SignPath connector
       if: env.RELEASE_MODE == 'production' && env.RELEASE_SIGN_WINDOWS == 'true'
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: SignPath/github-action-submit-signing-request
         ref: f6d04783b4569d051e0c80105fe66e82819d0092 # v3

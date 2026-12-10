@@ -124,7 +124,7 @@ func TestSync_SpecialsEpisodeScope(t *testing.T) {
 					al := setupMockAniList(t, []anilist.MediaListEntry{entry})
 					cfg := config.NewDefault()
 					cfg.AniListUsername = "user"
-					cfg.FirstRunDryRun = dryRun
+					cfg.DryRunMode = dryRun
 					cfg.SonarrSearchOnAdd = true
 					cfg.TagName = "anilist-sync"
 					cfg.UnmonitorWatched, cfg.DeleteWatched = true, true

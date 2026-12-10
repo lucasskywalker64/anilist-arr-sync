@@ -3,7 +3,7 @@
 	licenses licenses-update \
 	fmt-check go-vet go-lint go-test go-test-race build test test-race lint \
 	packaging-release-test packaging-production-test packaging-test \
-	windows-resources installer installer-only installer-process-test installer-test chocolatey-test release-snapshot \
+	windows-resources installer installer-only installer-process-test installer-test release-snapshot \
 	docker clean
 
 PYTHON ?= python
@@ -61,7 +61,6 @@ help:
 		'  installer                 Build Windows GUI binary and Inno Setup installer into .release/', \
 		'  installer-process-test    Run non-admin packaging/test-installer-process.ps1', \
 		'  installer-test            Run elevated packaging/test-installer.ps1 against the built installer', \
-		'  chocolatey-test           Run packaging/test-chocolatey.ps1 (requires Chocolatey and manifests)', \
 		'  release-snapshot          Run full disposable-key GoReleaser snapshot verification (Admin shell)', \
 		'  docker                    Stage Linux binary and build container image ($(DOCKER_IMAGE))', \
 		'  clean                     Remove local binary, web/dist build output, and generated .syso files', \
@@ -140,9 +139,6 @@ installer-process-test:
 
 installer-test: installer
 	$(PWSH) -NoProfile -File packaging/make.ps1 -Task installer-test -Arch "$(ARCH)" -ReleaseVersion "$(RELEASE_VERSION)" -ReleaseCommit "$(RELEASE_COMMIT)" -InstallerPath "$(INSTALLER_PATH)"
-
-chocolatey-test:
-	$(PWSH) -NoProfile -File packaging/make.ps1 -Task chocolatey-test -Arch "$(ARCH)"
 
 release-snapshot: frontend-build licenses
 	$(PWSH) -NoProfile -File packaging/make.ps1 -Task release-snapshot

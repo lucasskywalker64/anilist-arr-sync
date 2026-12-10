@@ -1,6 +1,6 @@
 # AniList-Arr-Sync
 
-[![Latest stable release](https://img.shields.io/github/v/release/lucasskywalker64/anilist-arr-sync?label=stable)](https://github.com/lucasskywalker64/anilist-arr-sync/releases/latest)    [![CI](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)    [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)    [![Platforms: Windows and Linux](<https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue>)](#install-and-run)
+[![Latest stable release](https://img.shields.io/github/v/release/lucasskywalker64/anilist-arr-sync?label=stable)](https://github.com/lucasskywalker64/anilist-arr-sync/releases/latest)    [![CI (main)](https://img.shields.io/github/actions/workflow/status/lucasskywalker64/anilist-arr-sync/ci.yml?branch=main&event=push&label=CI%20%28main%29)](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)    [![Latest pre-release](https://img.shields.io/github/v/release/lucasskywalker64/anilist-arr-sync?include_prereleases&sort=semver&label=pre-release)](https://github.com/lucasskywalker64/anilist-arr-sync/releases)    [![CI (develop)](https://img.shields.io/github/actions/workflow/status/lucasskywalker64/anilist-arr-sync/ci.yml?branch=develop&event=push&label=CI%20%28develop%29)](https://github.com/lucasskywalker64/anilist-arr-sync/actions/workflows/ci.yml?query=branch%3Adevelop+event%3Apush)    [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)    [![Platforms: Windows and Linux](<https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue>)](#install-and-run)
 
 **Keep your anime library in sync with AniList.**
 
@@ -44,7 +44,8 @@ ignore a title you do not want to import.
 
 Use a dry run to inspect proposed additions and monitoring changes before sending
 them to Sonarr or Radarr. The staged preview lets you apply or reject individual
-actions. The first synchronization defaults to a dry run.
+actions. The setup wizard offers a one-time dry run after saving your settings,
+or you can enable persistent Dry Run Mode in Settings.
 
 [![Staged additions and monitoring changes with Apply and Reject controls](.github/images/staged-changes.png)](.github/images/staged-changes.png)
 
@@ -80,11 +81,8 @@ Choose the native architecture for your machine from [GitHub Releases](https://g
 | Portable archive  | Linux amd64/arm64, Windows amd64/arm64 | Extract the executable and run it directly.      |
 | Windows installer | Windows amd64/arm64                    | Choose Windows service or desktop tray mode.     |
 | Container         | Linux amd64/arm64                      | Persist application data at `/config`.         |
-| Package manager   | Scoop, AUR, WinGet, Chocolatey         | Install and update through the selected manager. |
 
 Verify direct downloads using the [code signing policy](CODE_SIGNING.md).
-Package-manager catalog acceptance and availability are controlled by each
-repository; check the selected manager's listing.
 
 ### Portable executable
 
@@ -138,7 +136,7 @@ Double-click the tray icon to open the dashboard, or use its right-click menu to
 open the dashboard or quit.
 
 Both modes retain data in `%ProgramData%\AniList-Arr-Sync` by default. Upgrades
-preserve the data location and package-manager ownership. Use Windows Installed
+preserve the data location. Use Windows Installed
 Apps or the generated uninstaller to remove an installer-based installation.
 Uninstalling preserves local application data by default, with an opt-in option
 during interactive uninstall (or `/DELETEAPPDATA` for unattended uninstall) to
@@ -172,12 +170,12 @@ volumes:
 
 The image runs as uid 65532. Named volumes retain configuration, database, and
 backups; bind mounts must allow that uid to write to `/config`. Replace the
-container image to update. Use `:develop` to select nightly builds, or a version
-tag to pin a stable release. Stop and remove the container to uninstall it;
+container image to update. Use `:develop` to track pre-releases, or a version
+tag to pin a specific release. Stop and remove the container to uninstall it;
 remove its persistent volume separately only when you intend to delete its data.
 
 For a portable installation, stop the application and delete its executable to
-remove the program. Uninstall managed installations through their package manager.
+remove the program.
 Deleting the executable does not delete configuration, database, or backups.
 
 ## Runtime and data
@@ -255,12 +253,66 @@ See the [privacy policy](PRIVACY.md) for stored data and external requests. Stop
 the application before removing its data directory, backups, or storage paths
 configured outside that directory.
 
+## Dashboard widgets
+
+`GET /api/v1/summary` returns a flat JSON snapshot of sync status, live queue
+counts, schedule state, and library totals for external dashboards such as
+Homepage, Homarr, or Glance. Responses set `Cache-Control: no-store` and use
+the same authentication and `AllowedHosts` checks as other `/api/v1/` endpoints.
+Authenticate widget requests with the `X-Api-Key` header using the API key from
+Settings > General (or `ApiKey` in `config.xml`).
+
+| Field                | Type            | Description                                                                                 |
+| -------------------- | --------------- | ------------------------------------------------------------------------------------------- |
+| `status`             | string          | `"RUNNING"` during a Sync Run, else latest run status (`"SUCCESS"`, `"PARTIAL"`, `"FAILED"`), or `"IDLE"` before any run. |
+| `running`            | boolean         | Whether a Sync Run is currently in progress.                                                |
+| `pendingReview`      | integer         | Live count of pending items in the Review Queue.                                            |
+| `pendingStaged`      | integer         | Live count of pending Staged Actions from dry-run syncs.                                    |
+| `itemsScanned`       | integer         | Items scanned during the latest completed Sync Run (`0` before any run).                    |
+| `lastSyncDurationMs` | integer         | Duration in milliseconds of the latest completed Sync Run (`0` before any run).             |
+| `lastSyncAt`         | string or `null` | UTC RFC 3339 start time of the latest completed Sync Run, or `null` before any run.         |
+| `nextSyncAt`         | string or `null` | UTC RFC 3339 time of the next scheduled Sync Run, or `null` when unscheduled.               |
+| `lastSyncErrorCount` | integer         | Number of errors recorded by the latest completed Sync Run (`0` before any run).            |
+| `total`              | integer         | Total entries tracked in the library.                                                       |
+| `monitored`          | integer         | Library entries currently monitored.                                                        |
+| `unmonitored`        | integer         | Library entries currently unmonitored.                                                      |
+| `sonarrCount`        | integer         | Library entries mapped to Sonarr.                                                           |
+| `radarrCount`        | integer         | Library entries mapped to Radarr.                                                           |
+| `watchingCount`      | integer         | Library entries with AniList status `CURRENT`.                                              |
+| `planningCount`      | integer         | Library entries with AniList status `PLANNING`.                                             |
+| `completedCount`     | integer         | Library entries with AniList status `COMPLETED`.                                            |
+
+Example [Homepage](https://gethomepage.dev/) `customapi` widget in
+`services.yaml`:
+
+```yaml
+- AniList-Arr-Sync:
+    href: http://anilist-arr-sync:7171
+    widget:
+      type: customapi
+      url: http://anilist-arr-sync:7171/api/v1/summary
+      headers:
+        X-Api-Key: your-api-key
+      mappings:
+        - field: status
+          label: Status
+        - field: pendingReview
+          label: Review
+          format: number
+        - field: monitored
+          label: Monitored
+          format: number
+        - field: total
+          label: Library
+          format: number
+```
+
 ## Releases and updates
 
 | Channel | Identity and signing                                                                                       |
 | ------- | ---------------------------------------------------------------------------------------------------------- |
 | Stable  | Semantic version from `main`; Windows Authenticode signatures apply when enabled for the release (see release notes). |
-| Nightly | Distinct version and exact `develop` commit; Windows executables omit Authenticode signing.              |
+| Pre-release | Semantic version `-rc.N` tag from `develop`; Windows executables omit Authenticode signing. |
 
 Both channels require final SHA256 checksums and a Minisign signature of
 `checksums.txt`. The [code signing policy](CODE_SIGNING.md) defines verification
@@ -270,18 +322,16 @@ For SignPath Foundation-sponsored releases: Free code signing provided by
 [SignPath.io](https://about.signpath.io/), certificate by
 [SignPath Foundation](https://signpath.org/).
 
-Direct downloads and direct installer installations use the built-in updater.
+Direct downloads and Windows installer installations use the built-in updater.
 Stable is the default: `UpdateBranch=main`. Select `UpdateBranch=develop` to opt
-into nightlies. Automatic updating is a separate setting and defaults to false.
+into pre-releases. Automatic updating is a separate setting and defaults to false.
 Source builds require the trusted public-key build input to verify updates;
 missing verification configuration blocks built-in updates.
 
-Package recipes place an `update-owner` marker beside the real executable.
-Managed installations update through Scoop, AUR, WinGet, or Chocolatey; containers
-update through image replacement. Built-in executable replacement is disabled
-for these installations. Installing directly over a managed installation preserves
-its ownership. A directly launched process also needs permission to replace its
-executable, which can require elevation under Program Files.
+Containers update through image replacement, so built-in executable replacement
+is disabled in containerized deployments. A directly launched process also needs
+permission to replace its executable, which can require elevation under Program
+Files.
 
 ## Build and development
 

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -15,6 +15,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/scheduler"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
@@ -97,6 +98,56 @@ func TestUpdateChecksRespectSettingAndCancellation(t *testing.T) {
 	})
 }
 
+func TestUpdateChecksDisabledForNonBuiltInMechanism(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mechanism string
+		envKey    string
+		envVal    string
+	}{
+		{name: "configured Docker", mechanism: "Docker"},
+		{name: "IN_DOCKER env", mechanism: "BuiltIn", envKey: "IN_DOCKER", envVal: "1"},
+		{name: "lowercase container env", mechanism: "BuiltIn", envKey: "container", envVal: "podman"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envKey != "" {
+				t.Setenv(tc.envKey, tc.envVal)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				cfg := config.NewDefault()
+				cfg.UpdateMechanism = tc.mechanism
+				cfg.UpdateAutomatically = true
+				ran := make(chan struct{}, 1)
+				s := scheduler.New(*cfg, nil, nil, func(context.Context) error {
+					ran <- struct{}{}
+					return nil
+				})
+				s.Start(t.Context())
+				defer s.Stop()
+
+				if !s.Status().Update.Next.IsZero() {
+					t.Fatalf("update check scheduled on New: %+v", s.Status().Update)
+				}
+				time.Sleep(24 * time.Hour)
+				synctest.Wait()
+				if len(ran) != 0 {
+					t.Fatal("update check ran on New despite non-BuiltIn mechanism")
+				}
+
+				s.UpdateConfig(*cfg)
+				if !s.Status().Update.Next.IsZero() {
+					t.Fatalf("update check scheduled on UpdateConfig: %+v", s.Status().Update)
+				}
+				time.Sleep(24 * time.Hour)
+				synctest.Wait()
+				if len(ran) != 0 {
+					t.Fatal("update check ran after UpdateConfig despite non-BuiltIn mechanism")
+				}
+			})
+		})
+	}
+}
+
 func TestScheduledSyncCancellationAndStartStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := config.NewDefault()
@@ -165,9 +216,11 @@ func TestConfigChangesDuringShutdownDoNotRestartTimers(t *testing.T) {
 func TestBusySyncTicksAreSkippedAndContextCancellationStopsWork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logs bytes.Buffer
-		previous := log.Writer()
-		log.SetOutput(&logs)
-		defer log.SetOutput(previous)
+		var lvl slog.LevelVar
+		lvl.Set(slog.LevelWarn)
+		previous := slog.Default()
+		slog.SetDefault(slog.New(logging.NewTextHandler(&logs, &lvl)))
+		defer slog.SetDefault(previous)
 		cfg := config.NewDefault()
 		cfg.AniListUsername = "testuser"
 		cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr.example", "key"

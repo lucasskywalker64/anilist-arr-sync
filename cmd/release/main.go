@@ -18,16 +18,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 
 	"aead.dev/minisign"
-	licensing "github.com/lucasskywalker64/anilist-arr-sync"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/updater"
 )
 
 var targets = []struct{ os, arch string }{{"linux", "amd64"}, {"linux", "arm64"}, {"windows", "amd64"}, {"windows", "arm64"}}
 var stable = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
-var nightly = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[1-9][0-9]*$`)
+var prerelease = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$`)
 var sha = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func main() {
@@ -43,9 +43,9 @@ func identity() (updater.Identity, error) {
 	switch os.Getenv("RELEASE_MODE") {
 	case "production":
 		valid = stable.MatchString(id.Version)
-	case "nightly":
+	case "prerelease":
 		id.Channel = "develop"
-		valid = nightly.MatchString(id.Version)
+		valid = prerelease.MatchString(id.Version)
 	case "fixture":
 		valid = stable.MatchString(id.Version)
 	}
@@ -148,6 +148,10 @@ func verifyHashes(dir string, id updater.Identity, installers bool, checksums []
 			return fmt.Errorf("final checksum mismatch: %s", name)
 		}
 	}
+	return verifyManifest(dir, id)
+}
+
+func verifyManifest(dir string, id updater.Identity) error {
 	data, err := os.ReadFile(filepath.Join(dir, "release.json"))
 	if err != nil {
 		return err
@@ -157,6 +161,124 @@ func verifyHashes(dir string, id updater.Identity, installers bool, checksums []
 		return errors.New("signed release identity does not match expected source")
 	}
 	return nil
+}
+
+func verifyInstallerAuthenticode(dir string, id updater.Identity, signWindows bool) error {
+	if !signWindows {
+		return nil
+	}
+	if runtime.GOOS != "windows" {
+		return errors.New("authenticode verification requires a Windows host")
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		command := exec.Command("pwsh", "-NoProfile", "-File", "packaging/verify-authenticode.ps1", "-Path", filepath.Join(dir, installerName(id.Version, arch)))
+		if err := command.Run(); err != nil {
+			return errors.New("final installer Authenticode verification failed")
+		}
+	}
+	return nil
+}
+
+func verifyInstallerReceipts(dir string, id updater.Identity) error {
+	for _, arch := range []string{"amd64", "arm64"} {
+		receipt, err := os.ReadFile(filepath.Join(".release", "installer-verified-"+arch))
+		if err != nil {
+			return errors.New("both installer lifecycles must pass before signing checksums")
+		}
+		installer, err := os.ReadFile(filepath.Join(dir, installerName(id.Version, arch)))
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(string(receipt)) != fmt.Sprintf("%s %x", id.Commit, sha256.Sum256(installer)) {
+			return errors.New("installer verification receipt does not cover final bytes and source commit")
+		}
+	}
+	return nil
+}
+
+func writeChecksums(dir string, names []string) ([]byte, error) {
+	sorted := slices.Clone(names)
+	slices.Sort(sorted)
+	var out strings.Builder
+	for _, name := range sorted {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&out, "%x  %s\n", sha256.Sum256(data), name)
+	}
+	checksums := []byte(out.String())
+	if err := os.WriteFile(filepath.Join(dir, "checksums.txt"), checksums, 0644); err != nil {
+		return nil, err
+	}
+	return checksums, nil
+}
+
+func writeCleanOutputDir(destDir, srcDir string, names []string) error {
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return err
+	}
+	old, err := os.ReadDir(destDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range old {
+		if !entry.Type().IsRegular() {
+			return errors.New("unexpected entry in output directory")
+		}
+		if err := os.Remove(filepath.Join(destDir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	for _, name := range names {
+		b, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(destDir, name), b, 0644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func signChecksums(checksumPath string, id updater.Identity, signWindows, requireInstallers bool) error {
+	dir := filepath.Dir(checksumPath)
+	checksums, err := os.ReadFile(checksumPath)
+	if err != nil {
+		return err
+	}
+	if err := verifyHashes(dir, id, true, checksums); err != nil {
+		return err
+	}
+	if err := verifyBinaries(dir, id); err != nil {
+		return err
+	}
+	if requireInstallers {
+		if err := verifyInstallerAuthenticode(dir, id, signWindows); err != nil {
+			return err
+		}
+		if err := verifyInstallerReceipts(dir, id); err != nil {
+			return err
+		}
+	}
+	private := []byte(os.Getenv("MINISIGN_PRIVATE_KEY"))
+	password := os.Getenv("MINISIGN_PASSWORD")
+	if len(private) == 0 || password == "" || !minisign.IsEncrypted(private) {
+		return errors.New("password-protected MINISIGN_PRIVATE_KEY and MINISIGN_PASSWORD are required")
+	}
+	secret, err := minisign.DecryptKey(password, private)
+	if err != nil {
+		return errors.New("cannot decrypt configured Minisign key")
+	}
+	key, _ := publicKey()
+	if !key.Equal(secret.Public()) {
+		return errors.New("signing key does not match embedded verification key")
+	}
+	if err := os.WriteFile(checksumPath+".minisig", minisign.Sign(secret, checksums), 0644); err != nil {
+		return err
+	}
+	return verifyFiles(dir, id, true)
 }
 
 func archiveBinary(path, platform string) ([]byte, error) {
@@ -255,14 +377,7 @@ func verifyAuthenticode(data []byte) error {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("expected prepare, sign, verify, or export")
-	}
-	if args[0] == "verify-nightly" && len(args) == 2 {
-		return verifyNightly(args[1])
-	}
-	if args[0] == "check-key" && len(args) == 1 {
-		_, err := publicKey()
-		return err
+		return errors.New("expected prepare, stage, sign, finalize, verify, or export")
 	}
 	id, err := identity()
 	if err != nil {
@@ -276,29 +391,6 @@ func run(args []string) error {
 		return err
 	}
 	switch args[0] {
-	case "config":
-		// Scoop's license field is literal. Render common public package metadata;
-		// signing inputs remain environment references.
-		license := os.Getenv("PACKAGE_LICENSE")
-		if os.Getenv("RELEASE_MODE") == "production" && license == "" {
-			return errors.New("PACKAGE_LICENSE is required for production publishers")
-		}
-		if os.Getenv("RELEASE_MODE") == "production" && license != licensing.Identifier {
-			return errors.New("PACKAGE_LICENSE must match the application's AGPL-3.0-only license")
-		}
-		data, err := os.ReadFile(".goreleaser.yaml")
-		if err != nil {
-			return err
-		}
-		literal, err := json.Marshal(license)
-		if err != nil {
-			return err
-		}
-		data = bytes.ReplaceAll(data, []byte("'{{ .Env.PACKAGE_LICENSE }}'"), literal)
-		if err := os.MkdirAll(".release-tools", 0755); err != nil {
-			return err
-		}
-		return os.WriteFile(".release-tools/goreleaser.yaml", data, 0644)
 	case "prepare":
 		if _, err := os.Stat("web/dist/index.html"); err != nil {
 			return errors.New("build the frontend before release compilation")
@@ -335,6 +427,30 @@ func run(args []string) error {
 			return err
 		}
 		return os.WriteFile(".release/release.json", append(b, '\n'), 0644)
+	case "stage":
+		if len(args) != 2 {
+			return errors.New("expected stage <artifact directory>")
+		}
+		dir := args[1]
+		if err := copyExtras(dir); err != nil {
+			return err
+		}
+		if err := verifyManifest(dir, id); err != nil {
+			return err
+		}
+		names := expectedFiles(id, true)
+		for _, name := range names {
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+		if err := verifyBinaries(dir, id); err != nil {
+			return err
+		}
+		if err := verifyInstallerAuthenticode(dir, id, signWindows); err != nil {
+			return err
+		}
+		return writeCleanOutputDir(".release/staged", dir, names)
 	case "sign":
 		if len(args) != 2 {
 			return errors.New("expected sign <checksums path>")
@@ -343,54 +459,25 @@ func run(args []string) error {
 		if err := copyExtras(dir); err != nil {
 			return err
 		}
-		checksums, err := os.ReadFile(args[1])
-		if err != nil {
+		requireInstallers := os.Getenv("RELEASE_MODE") == "production" || (os.Getenv("RELEASE_MODE") == "prerelease" && os.Getenv("RELEASE_INSTALL_TEST") == "1")
+		return signChecksums(args[1], id, signWindows, requireInstallers)
+	case "finalize":
+		if len(args) != 2 {
+			return errors.New("expected finalize <staged directory>")
+		}
+		dir := args[1]
+		if err := verifyManifest(dir, id); err != nil {
 			return err
 		}
-		if err := verifyHashes(dir, id, true, checksums); err != nil {
+		names := expectedFiles(id, true)
+		if _, err := writeChecksums(dir, names); err != nil {
 			return err
 		}
-		if err := verifyBinaries(dir, id); err != nil {
+		requireInstallers := os.Getenv("RELEASE_MODE") == "production" || os.Getenv("RELEASE_MODE") == "prerelease" || os.Getenv("RELEASE_INSTALL_TEST") == "1"
+		if err := signChecksums(filepath.Join(dir, "checksums.txt"), id, signWindows, requireInstallers); err != nil {
 			return err
 		}
-		if os.Getenv("RELEASE_MODE") == "production" {
-			for _, arch := range []string{"amd64", "arm64"} {
-				if signWindows {
-					command := exec.Command("pwsh", "-NoProfile", "-File", "packaging/verify-authenticode.ps1", "-Path", filepath.Join(dir, installerName(id.Version, arch)))
-					if err := command.Run(); err != nil {
-						return errors.New("final installer Authenticode verification failed")
-					}
-				}
-				receipt, err := os.ReadFile(filepath.Join(".release", "installer-verified-"+arch))
-				if err != nil {
-					return errors.New("both installer lifecycles must pass before signing checksums")
-				}
-				installer, err := os.ReadFile(filepath.Join(dir, installerName(id.Version, arch)))
-				if err != nil {
-					return err
-				}
-				if strings.TrimSpace(string(receipt)) != fmt.Sprintf("%s %x", id.Commit, sha256.Sum256(installer)) {
-					return errors.New("installer verification receipt does not cover final bytes and source commit")
-				}
-			}
-		}
-		private := []byte(os.Getenv("MINISIGN_PRIVATE_KEY"))
-		password := os.Getenv("MINISIGN_PASSWORD")
-		if len(private) == 0 || password == "" || !minisign.IsEncrypted(private) {
-			return errors.New("password-protected MINISIGN_PRIVATE_KEY and MINISIGN_PASSWORD are required")
-		}
-		secret, err := minisign.DecryptKey(password, private)
-		if err != nil {
-			return errors.New("cannot decrypt configured Minisign key")
-		}
-		key, _ := publicKey()
-		if !key.Equal(secret.Public()) {
-			return errors.New("signing key does not match embedded verification key")
-		}
-		if err := os.WriteFile(args[1]+".minisig", minisign.Sign(secret, checksums), 0644); err != nil {
-			return err
-		}
-		return verifyFiles(dir, id, true)
+		return writeCleanOutputDir(".release/final", dir, append(names, "checksums.txt", "checksums.txt.minisig"))
 	case "verify", "export":
 		if len(args) != 2 {
 			return errors.New("expected verify/export <artifact directory>")
@@ -402,66 +489,12 @@ func run(args []string) error {
 			return err
 		}
 		if args[0] == "export" {
-			if err := os.MkdirAll(".release/final", 0755); err != nil {
-				return err
-			}
-			old, err := os.ReadDir(".release/final")
-			if err != nil {
-				return err
-			}
-			for _, entry := range old {
-				if !entry.Type().IsRegular() {
-					return errors.New("unexpected entry in final output directory")
-				}
-				if err := os.Remove(filepath.Join(".release/final", entry.Name())); err != nil {
-					return err
-				}
-			}
-			for _, name := range append(expectedFiles(id, true), "checksums.txt", "checksums.txt.minisig") {
-				b, err := os.ReadFile(filepath.Join(args[1], name))
-				if err != nil {
-					return err
-				}
-				if err := os.WriteFile(filepath.Join(".release/final", name), b, 0644); err != nil {
-					return err
-				}
-			}
+			return writeCleanOutputDir(".release/final", args[1], append(expectedFiles(id, true), "checksums.txt", "checksums.txt.minisig"))
 		}
 		return nil
 	default:
 		return errors.New("unknown release operation")
 	}
-}
-
-func verifyNightly(dir string) error {
-	key, err := publicKey()
-	if err != nil {
-		return err
-	}
-	sums, err := os.ReadFile(filepath.Join(dir, "checksums.txt"))
-	if err != nil {
-		return err
-	}
-	sig, err := os.ReadFile(filepath.Join(dir, "checksums.txt.minisig"))
-	if err != nil || !minisign.Verify(key, sums, sig) {
-		return errors.New("previous nightly signature is missing or invalid")
-	}
-	entries, err := checksumEntries(sums)
-	if err != nil {
-		return err
-	}
-	manifest, err := os.ReadFile(filepath.Join(dir, "release.json"))
-	if err != nil {
-		return err
-	}
-	if fmt.Sprintf("%x", sha256.Sum256(manifest)) != entries["release.json"] {
-		return errors.New("previous nightly manifest checksum mismatch")
-	}
-	var id updater.Identity
-	if json.Unmarshal(manifest, &id) != nil || !nightly.MatchString(id.Version) || !sha.MatchString(id.Commit) || id.Channel != "develop" {
-		return errors.New("invalid previous nightly identity")
-	}
-	return nil
 }
 
 func copyExtras(dir string) error {

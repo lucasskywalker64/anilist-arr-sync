@@ -154,6 +154,26 @@ func TestSave_RejectsInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestLoad_NormalizesLegacyPackageUpdateMechanism(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "config.xml")
+
+	legacyXML := []byte(`<Config>
+  <UpdateMechanism>Package</UpdateMechanism>
+</Config>`)
+	if err := os.WriteFile(configPath, legacyXML, 0600); err != nil {
+		t.Fatalf("failed to write legacy config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath, nil)
+	if err != nil {
+		t.Fatalf("Load failed for legacy Package UpdateMechanism: %v", err)
+	}
+	if cfg.UpdateMechanism != "BuiltIn" {
+		t.Fatalf("UpdateMechanism = %q, want %q", cfg.UpdateMechanism, "BuiltIn")
+	}
+}
+
 func TestLoad_RejectsCorruptedFile(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "config.xml")
@@ -166,4 +186,137 @@ func TestLoad_RejectsCorruptedFile(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected Load to fail on corrupted XML, got nil")
 	}
+}
+
+func TestLoad_ContainerDetectionDefaultsAndOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{name: "IN_DOCKER", env: "IN_DOCKER=1"},
+		{name: "CONTAINER", env: "CONTAINER=1"},
+		{name: "lowercase container", env: "container=podman"},
+	} {
+		t.Run("first boot "+tc.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.xml")
+
+			cfg, err := config.Load(configPath, []string{tc.env})
+			if err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			if cfg.UpdateMechanism != "Docker" {
+				t.Fatalf("UpdateMechanism = %q, want Docker", cfg.UpdateMechanism)
+			}
+			if cfg.UpdateAutomatically {
+				t.Fatal("UpdateAutomatically = true, want false")
+			}
+
+			fileData, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("read created config: %v", err)
+			}
+			fileCfg, err := config.ParseXML(fileData)
+			if err != nil {
+				t.Fatalf("parse created config: %v", err)
+			}
+			if fileCfg.UpdateMechanism != "Docker" {
+				t.Fatalf("persisted UpdateMechanism = %q, want Docker", fileCfg.UpdateMechanism)
+			}
+		})
+
+		t.Run("existing BuiltIn config overridden "+tc.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.xml")
+			initialXML := []byte(`<Config>
+  <UpdateMechanism>BuiltIn</UpdateMechanism>
+  <UpdateAutomatically>True</UpdateAutomatically>
+</Config>`)
+			if err := os.WriteFile(configPath, initialXML, 0600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := config.Load(configPath, []string{
+				tc.env,
+				"ANILIST_SYNC__UPDATE__MECHANISM=BuiltIn",
+				"ANILIST_SYNC__UPDATE__AUTOMATICALLY=true",
+			})
+			if err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			if cfg.UpdateMechanism != "Docker" {
+				t.Fatalf("UpdateMechanism = %q, want Docker", cfg.UpdateMechanism)
+			}
+			if cfg.UpdateAutomatically {
+				t.Fatal("UpdateAutomatically = true, want false in detected container")
+			}
+		})
+	}
+
+	t.Run("configured Docker fallback disables UpdateAutomatically", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.xml")
+		initialXML := []byte(`<Config>
+  <UpdateMechanism>Docker</UpdateMechanism>
+  <UpdateAutomatically>True</UpdateAutomatically>
+</Config>`)
+		if err := os.WriteFile(configPath, initialXML, 0600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		cfg, err := config.Load(configPath, []string{"ANILIST_SYNC__UPDATE__AUTOMATICALLY=true"})
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.UpdateMechanism != "Docker" {
+			t.Fatalf("UpdateMechanism = %q, want Docker", cfg.UpdateMechanism)
+		}
+		if cfg.UpdateAutomatically {
+			t.Fatal("UpdateAutomatically = true, want false when UpdateMechanism is Docker")
+		}
+	})
+
+	t.Run("env Docker fallback disables UpdateAutomatically", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.xml")
+		initialXML := []byte(`<Config>
+  <UpdateMechanism>BuiltIn</UpdateMechanism>
+  <UpdateAutomatically>True</UpdateAutomatically>
+</Config>`)
+		if err := os.WriteFile(configPath, initialXML, 0600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		cfg, err := config.Load(configPath, []string{"ANILIST_SYNC__UPDATE__MECHANISM=Docker"})
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.UpdateMechanism != "Docker" {
+			t.Fatalf("UpdateMechanism = %q, want Docker", cfg.UpdateMechanism)
+		}
+		if cfg.UpdateAutomatically {
+			t.Fatal("UpdateAutomatically = true, want false when env forces Docker")
+		}
+	})
+
+	t.Run("direct install preserves BuiltIn and UpdateAutomatically", func(t *testing.T) {
+		if config.DetectContainerEnv(nil) {
+			t.Skip("host has container marker files")
+		}
+		configPath := filepath.Join(t.TempDir(), "config.xml")
+		initialXML := []byte(`<Config>
+  <UpdateMechanism>BuiltIn</UpdateMechanism>
+  <UpdateAutomatically>True</UpdateAutomatically>
+</Config>`)
+		if err := os.WriteFile(configPath, initialXML, 0600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		cfg, err := config.Load(configPath, nil)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.UpdateMechanism != "BuiltIn" {
+			t.Fatalf("UpdateMechanism = %q, want BuiltIn", cfg.UpdateMechanism)
+		}
+		if !cfg.UpdateAutomatically {
+			t.Fatal("UpdateAutomatically = false, want true on direct install")
+		}
+	})
 }

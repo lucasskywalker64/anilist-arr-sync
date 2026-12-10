@@ -1,5 +1,5 @@
-name: Package, sign, and publish production release
-description: Run the OSS pipeline with the JavaScript action artifact runtime
+name: Build, sign, and stage production release
+description: Run the OSS build and SignPath hooks with the JavaScript action artifact runtime
 runs:
   using: node24
   main: index.cjs

@@ -74,6 +74,7 @@ Type: files; Name: "{group}\AniList-Arr-Sync.lnk"; Tasks: service
 Type: files; Name: "{commondesktop}\AniList-Arr-Sync.lnk"; Tasks: not desktopicon
 Type: files; Name: "{commondesktop}\AniList-Arr-Sync.url"
 Type: files; Name: "{group}\Open dashboard.url"
+Type: files; Name: "{app}\update-owner"
 
 [Run]
 Filename: "{app}\anilist-arr-sync.exe"; Description: "{#StartDescription}"; Parameters: "--open-installed-dashboard ""{code:DataDir}\config.xml"" ""{code:StoredServiceName}"""; Tasks: service; BeforeInstall: StartInstalledService; Flags: postinstall nowait skipifsilent runasoriginaluser
@@ -301,16 +302,10 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var Owner, Marker, Command, Account: String;
+var Command, Account: String;
     Code: Integer;
 begin
   if CurStep = ssPostInstall then begin
-    Owner := ExpandConstant('{param:UPDATEOWNER|}');
-    Marker := ExpandConstant('{app}\update-owner');
-    { Preserve existing ownership on upgrade. Direct installs create no marker. }
-    if Owner <> '' then
-      if not SaveStringToFile(Marker, Owner + #13#10, False) then
-        RaiseException('Cannot write update ownership marker');
     RunSC('delete ' + ServiceName, True);
     if not WizardIsTaskSelected('service') then begin
       Account := GetEnv('USERDOMAIN') + '\' + GetUserNameString;

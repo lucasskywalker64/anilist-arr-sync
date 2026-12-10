@@ -63,37 +63,6 @@ release:
     - glob: .release/release.json
     - glob: .release/*_setup.exe
 
-scoops:
-  - name: anilist-arr-sync
-    ids: [portable]
-    url_template: 'https://github.com/lucasskywalker64/anilist-arr-sync/releases/download/{{ .Env.RELEASE_VERSION }}/{{ .ArtifactName }}'
-    homepage: https://github.com/lucasskywalker64/anilist-arr-sync
-    description: Synchronize AniList with Sonarr and Radarr
-    license: '{{ .Env.PACKAGE_LICENSE }}'
-    skip_upload: '{{ if eq .Env.RELEASE_MODE "production" }}{{ ne .Env.RELEASE_PUBLISH_SCOOP "true" }}{{ else }}true{{ end }}'
-    repository:
-      owner: '{{ if eq .Env.RELEASE_MODE "production" }}{{ if eq .Env.RELEASE_PUBLISH_SCOOP "true" }}{{ .Env.SCOOP_BUCKET_OWNER }}{{ else }}lucasskywalker64{{ end }}{{ else }}lucasskywalker64{{ end }}'
-      name: '{{ if eq .Env.RELEASE_MODE "production" }}{{ if eq .Env.RELEASE_PUBLISH_SCOOP "true" }}{{ .Env.SCOOP_BUCKET_NAME }}{{ else }}anilist-arr-sync{{ end }}{{ else }}anilist-arr-sync{{ end }}'
-      token: '{{ .Env.SCOOP_BUCKET_TOKEN }}'
-    pre_install:
-      - '[IO.File]::WriteAllText((Join-Path $dir ''update-owner''), ''scoop'', [Text.UTF8Encoding]::new($false))'
-
-aurs:
-  - name: anilist-arr-sync-bin
-    ids: [portable]
-    homepage: https://github.com/lucasskywalker64/anilist-arr-sync
-    description: Synchronize AniList with Sonarr and Radarr
-    license: '{{ .Env.PACKAGE_LICENSE }}'
-    skip_upload: '{{ if eq .Env.RELEASE_MODE "production" }}{{ ne .Env.RELEASE_PUBLISH_AUR "true" }}{{ else }}true{{ end }}'
-    url_template: 'https://github.com/lucasskywalker64/anilist-arr-sync/releases/download/{{ .Env.RELEASE_VERSION }}/{{ .ArtifactName }}'
-    git_url: ssh://aur@aur.archlinux.org/anilist-arr-sync-bin.git
-    private_key: '{{ .Env.AUR_SSH_PRIVATE_KEY }}'
-    package: |-
-      install -Dm755 ./anilist-arr-sync "${pkgdir}/opt/anilist-arr-sync/anilist-arr-sync"
-      printf 'aur\n' > "${pkgdir}/opt/anilist-arr-sync/update-owner"
-      install -dm755 "${pkgdir}/usr/bin"
-      ln -s /opt/anilist-arr-sync/anilist-arr-sync "${pkgdir}/usr/bin/anilist-arr-sync"
-
 # Actions publishes containers on Linux after the signed release gate. This same
 # binary-only Dockerfile and target layout are usable by GoReleaser OSS.
 dockers_v2:

@@ -25,25 +25,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
       - name: Verify publication failure paths
         run: python -m unittest discover -s packaging -p '*_test.py'
+      - name: Verify production action command boundaries
+        run: node --test packaging/production.test.cjs
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -56,7 +61,7 @@ jobs:
           npm run build
       - name: Check audited runtime licenses and notices
         run: python packaging/licenses.py --check
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-frontend
           path: web/dist/*
@@ -75,7 +80,7 @@ jobs:
       RELEASE_SNAPSHOT_TEST: '1'
       RELEASE_INSTALL_TEST: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -87,20 +92,13 @@ jobs:
         run: ./packaging/test-installer-process.ps1
       - name: Build and verify disposable-key snapshot
         run: go test -v ./cmd/release -run '^TestSnapshot$' -count=1 -timeout=30m
-      - name: Verify native Chocolatey installer selection without installation
-        shell: pwsh
-        run: |
-          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'amd64' }
-          ./packaging/test-chocolatey.ps1 -ExpectedArchitecture $arch
-      - name: Verify production action command boundaries
-        run: node --test packaging/production.test.cjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fixture-${{ runner.arch }}
           path: .release/final/*
           if-no-files-found: error
           retention-days: 3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fixture-trust-${{ runner.arch }}
           path: .release/fixture-public-key.txt
@@ -111,22 +109,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fixture-ARM64
           path: .release/final
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fixture-trust-ARM64
           path: .release
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
       - name: Load disposable fixture verification inputs
         run: |
           python - <<'PY'

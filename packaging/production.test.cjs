@@ -5,7 +5,7 @@ const path = require('node:path');
 
 const action = path.resolve(__dirname, '../.github/actions/production-release/index.cjs');
 
-for (const failedCommand of [null, 0, 1, 2]) {
+for (const failedCommand of [null, 0, 1]) {
   test(`production command boundary stops at ${failedCommand ?? 'success'}`, (t) => {
     const calls = [];
     t.mock.method(child, 'spawnSync', (command, args, options) => {
@@ -18,9 +18,18 @@ for (const failedCommand of [null, 0, 1, 2]) {
     delete require.cache[action];
     if (failedCommand === null) {
       require(action);
-      assert.equal(calls.length, 3);
-      assert.equal(calls[1][0], 'goreleaser');
-      assert.deepEqual(calls[2], ['go', 'run', './cmd/release', 'export', 'dist']);
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[0], [
+        'goreleaser',
+        'release',
+        '--config',
+        '.goreleaser.yaml',
+        '--clean',
+        '--fail-fast',
+        '--timeout=5h',
+        '--skip=sign,publish,docker',
+      ]);
+      assert.deepEqual(calls[1], ['go', 'run', './cmd/release', 'stage', 'dist']);
     } else {
       assert.throws(() => require(action), /fixture exit/);
       assert.equal(calls.length, failedCommand + 1);

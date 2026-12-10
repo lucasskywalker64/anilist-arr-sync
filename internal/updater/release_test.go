@@ -87,6 +87,7 @@ var newBuild = Identity{Version: "v1.1.0", Commit: strings.Repeat("b", 40), Chan
 type fixture struct {
 	assets   map[string][]byte
 	release  release
+	releases []release
 	server   *httptest.Server
 	public   string
 	private  minisign.PrivateKey
@@ -142,11 +143,17 @@ func newFixture(t *testing.T, id Identity, platform, arch string, binary []byte)
 	f.assets["release.json"], f.assets[name] = manifest, archive(t, platform, binary)
 	f.sign()
 	f.release.Tag = id.Version
-	if id.Channel == "develop" {
-		f.release.Tag, f.release.Prerelease = "nightly", true
-	}
+	f.release.Prerelease = id.Channel == "develop"
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.requests = append(f.requests, r.URL.Path)
+		f.requests = append(f.requests, r.URL.RequestURI())
+		if r.URL.Path == "/releases" {
+			list := f.releases
+			if list == nil {
+				list = []release{f.release}
+			}
+			_ = json.NewEncoder(w).Encode(list)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/releases/") {
 			_ = json.NewEncoder(w).Encode(f.release)
 			return
@@ -215,7 +222,7 @@ func TestReleaseVerification(t *testing.T) {
 	for _, branch := range []string{"main", "develop"} {
 		id := newBuild
 		if branch == "develop" {
-			id = Identity{Version: "v1.2.0-nightly.20261116.123", Commit: newBuild.Commit, Channel: branch}
+			id = Identity{Version: "v1.2.0-rc.1", Commit: newBuild.Commit, Channel: branch}
 		}
 		for _, platform := range []string{"linux", "windows"} {
 			for _, arch := range []string{"amd64", "arm64"} {
@@ -303,92 +310,163 @@ func TestReleaseVerification(t *testing.T) {
 	}
 }
 
-func TestChannelIsolationAndNightlyCooldown(t *testing.T) {
-	id := Identity{Version: "v1.2.0-nightly.20261116.123", Commit: newBuild.Commit, Channel: "develop"}
-	f := newFixture(t, id, "linux", "amd64", []byte("new"))
+func TestChannelIsolationAndPrereleaseDiscovery(t *testing.T) {
+	rc1 := Identity{Version: "v1.2.0-rc.1", Commit: newBuild.Commit, Channel: "develop"}
+	f := newFixture(t, rc1, "linux", "amd64", []byte("new"))
+	// Mix drafts, non-rc tags, older stable, and rc.1 in arbitrary order.
+	f.releases = []release{
+		{Tag: "v9.9.9-rc.1", Draft: true, Prerelease: true, Assets: f.release.Assets},
+		{Tag: "v9.9.9-beta.1", Prerelease: true, Assets: f.release.Assets},
+		{Tag: "nightly", Prerelease: true, Assets: f.release.Assets},
+		{Tag: "v1.1.0", Prerelease: false, Assets: f.release.Assets},
+		f.release,
+		{Tag: "v1.1.0-rc.2", Prerelease: true, Assets: f.release.Assets},
+	}
 	e := fixtureEngine(t, f, "linux", "amd64")
 	status, err := e.Status(context.Background())
-	if err != nil || !status.CanUpdate {
-		t.Fatalf("nightly check: %v", err)
+	if err != nil || !status.CanUpdate || status.LatestVersion != rc1.Version {
+		t.Fatalf("prerelease check: status=%+v err=%v", status, err)
 	}
-	if f.requests[0] != "/releases/tags/nightly" {
-		t.Fatal("wrong nightly endpoint")
+	if f.requests[0] != "/releases?per_page=100" {
+		t.Fatalf("wrong develop endpoint: %s", f.requests[0])
 	}
 	if e.Config().UpdateAutomatically {
 		t.Fatal("channel enabled automatic updates")
 	}
-	if err := record(context.Background(), e.DB.Path(), id, fmt.Errorf("failed fixture"), time.Now()); err != nil {
+
+	// Cooldown blocks the failed RC build, expires after 24h, and allows a newer RC.
+	if err := record(context.Background(), e.DB.Path(), rc1, fmt.Errorf("failed fixture"), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	status, err = e.Status(context.Background())
 	if err != nil || status.CanUpdate {
-		t.Fatalf("cooldown missing: %v", err)
+		t.Fatalf("cooldown missing: status=%+v err=%v", status, err)
 	}
-	later := id
-	later.Commit = strings.Repeat("c", 40)
-	blocked, err := Blocked(context.Background(), e.DB, later, time.Now())
+	rc2 := Identity{Version: "v1.2.0-rc.2", Commit: strings.Repeat("c", 40), Channel: "develop"}
+	blocked, err := Blocked(context.Background(), e.DB, rc2, time.Now())
 	if err != nil || blocked {
-		t.Fatal("prior nightly blocked a different commit")
+		t.Fatal("prior prerelease blocked a newer rc")
 	}
-	blocked, err = Blocked(context.Background(), e.DB, id, time.Now().Add(25*time.Hour))
+	blocked, err = Blocked(context.Background(), e.DB, rc1, time.Now().Add(25*time.Hour))
 	if err != nil || blocked {
 		t.Fatal("cooldown did not expire")
 	}
-	manifest, _ := json.Marshal(later)
-	f.assets["release.json"] = manifest
-	f.sign()
-	status, err = e.Status(context.Background())
-	if err != nil || !status.CanUpdate || status.LatestCommit != later.Commit {
-		t.Fatal("later authenticated nightly was blocked")
+
+	// Publish v1.2.0-rc.2 alongside v1.2.0-rc.1 and verify develop picks rc.2.
+	f2 := newFixture(t, rc2, "linux", "amd64", []byte("rc2"))
+	f2.releases = []release{
+		{Tag: rc1.Version, Prerelease: true, Assets: f.release.Assets},
+		f2.release,
 	}
+	e2 := fixtureEngine(t, f2, "linux", "amd64")
+	e2.Current = rc1
+	status, err = e2.Status(context.Background())
+	if err != nil || !status.CanUpdate || status.LatestVersion != rc2.Version || status.LatestCommit != rc2.Commit {
+		t.Fatalf("newer rc not selected: status=%+v err=%v", status, err)
+	}
+
+	// When stable v1.2.0 ships, develop users on v1.2.0-rc.2 upgrade to v1.2.0.
+	stable120 := Identity{Version: "v1.2.0", Commit: strings.Repeat("d", 40), Channel: "main"}
+	fStable := newFixture(t, stable120, "linux", "amd64", []byte("stable"))
+	fStable.releases = []release{
+		{Tag: rc2.Version, Prerelease: true, Assets: f2.release.Assets},
+		fStable.release,
+	}
+	eDev := fixtureEngine(t, fStable, "linux", "amd64")
+	devCfg := eDev.Config()
+	devCfg.UpdateBranch = "develop"
+	eDev.Config = func() config.Config { return devCfg }
+	eDev.Current = rc2
+	status, err = eDev.Status(context.Background())
+	if err != nil || !status.CanUpdate || status.LatestVersion != stable120.Version {
+		t.Fatalf("develop did not upgrade from rc to newer stable: status=%+v err=%v", status, err)
+	}
+	// Already on v1.2.0 must not offer a downgrade or re-update.
+	eDev.Current = stable120
+	status, err = eDev.Status(context.Background())
+	if err != nil || status.UpdateAvailable || status.CanUpdate {
+		t.Fatalf("develop offered update when already on latest stable: status=%+v err=%v", status, err)
+	}
+
+	// Reject a prerelease whose tag_name does not match signed release.json version.
+	fMismatch := newFixture(t, rc1, "linux", "amd64", []byte("mismatch"))
+	fMismatch.release.Tag = "v1.2.0-rc.9"
+	eMismatch := fixtureEngine(t, fMismatch, "linux", "amd64")
+	if _, err := eMismatch.Status(context.Background()); err == nil {
+		t.Fatal("accepted prerelease whose tag does not match signed release.json version")
+	}
+
+	// Reject a stable-looking release carrying a develop-channel manifest.
+	fWrongChan := newFixture(t, Identity{Version: "v1.2.0", Commit: strings.Repeat("e", 40), Channel: "develop"}, "linux", "amd64", []byte("wrongchan"))
+	fWrongChan.release.Prerelease = false
+	eWrongChan := fixtureEngine(t, fWrongChan, "linux", "amd64")
+	if _, err := eWrongChan.Status(context.Background()); err == nil {
+		t.Fatal("accepted non-prerelease with develop channel manifest")
+	}
+
+	// Large /releases?per_page=100 payloads exceeding 2 MiB still succeed on develop.
+	fLarge := newFixture(t, rc2, "linux", "amd64", []byte("large"))
+	padding := strings.Repeat("x", 32*1024)
+	fLarge.releases = make([]release, 0, 80)
+	for i := 1; i <= 79; i++ {
+		fLarge.releases = append(fLarge.releases, release{
+			Tag:        fmt.Sprintf("v1.0.0-rc.%d", i),
+			Prerelease: true,
+			Body:       padding,
+			Assets:     fLarge.release.Assets,
+		})
+	}
+	fLarge.releases = append(fLarge.releases, fLarge.release)
+	eLarge := fixtureEngine(t, fLarge, "linux", "amd64")
+	status, err = eLarge.Status(context.Background())
+	if err != nil || !status.CanUpdate || status.LatestVersion != rc2.Version {
+		t.Fatalf("large develop releases payload failed: status=%+v err=%v", status, err)
+	}
+
+	// Main channel remains isolated to /releases/latest and rejects prereleases and rc tags.
 	cfg := e.Config()
 	cfg.UpdateBranch = "main"
 	e.Config = func() config.Config { return cfg }
 	f.requests = nil
 	if _, err := e.Status(context.Background()); err == nil {
-		t.Fatal("stable accepted nightly")
+		t.Fatal("stable accepted prerelease")
 	}
 	if f.requests[0] != "/releases/latest" {
-		t.Fatal("wrong stable endpoint")
+		t.Fatalf("wrong stable endpoint: %s", f.requests[0])
 	}
 	f.release.Prerelease = false
 	if _, err := e.Status(context.Background()); err == nil {
-		t.Fatal("stable accepted rolling tag")
+		t.Fatal("stable accepted rc tag")
 	}
 }
 
 func TestInstallationRestrictions(t *testing.T) {
-	for _, owner := range []string{"scoop", "aur", "winget", "chocolatey", "another-manager", "", "unreadable", "legacy-package", "docker"} {
-		t.Run(owner, func(t *testing.T) {
-			f := newFixture(t, newBuild, "windows", "amd64", []byte("new"))
-			e := fixtureEngine(t, f, "windows", "amd64")
-			marker := filepath.Join(filepath.Dir(e.Executable), "update-owner")
-			switch owner {
-			case "docker":
-				e.Container = func(string) bool { return true }
-			case "legacy-package":
-				cfg := e.Config()
-				cfg.UpdateMechanism = "Package"
-				e.Config = func() config.Config { return cfg }
-			case "unreadable":
-				if err := os.Mkdir(marker, 0700); err != nil {
-					t.Fatal(err)
-				}
-			default:
-				if err := os.WriteFile(marker, []byte(owner), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			status, err := e.Status(context.Background())
-			if err != nil || status.CanUpdate || status.Reason == "" {
-				t.Fatal("restriction not exposed")
-			}
-			if err := e.Apply(context.Background()); err == nil {
-				t.Fatal("restricted apply succeeded")
-			}
-			if len(f.requests) != 0 {
-				t.Fatal("restricted installation contacted releases")
-			}
-		})
-	}
+	t.Run("docker", func(t *testing.T) {
+		f := newFixture(t, newBuild, "windows", "amd64", []byte("new"))
+		e := fixtureEngine(t, f, "windows", "amd64")
+		e.Container = func(string) bool { return true }
+		status, err := e.Status(context.Background())
+		if err != nil || status.CanUpdate || status.Owner != "Docker" || status.Reason == "" {
+			t.Fatalf("docker restriction not exposed: status=%+v err=%v", status, err)
+		}
+		if err := e.Apply(context.Background()); err == nil {
+			t.Fatal("restricted apply succeeded")
+		}
+		if len(f.requests) != 0 {
+			t.Fatal("restricted installation contacted releases")
+		}
+	})
+
+	t.Run("built-in ignores legacy update-owner marker", func(t *testing.T) {
+		f := newFixture(t, newBuild, "windows", "amd64", []byte("new"))
+		e := fixtureEngine(t, f, "windows", "amd64")
+		marker := filepath.Join(filepath.Dir(e.Executable), "update-owner")
+		if err := os.WriteFile(marker, []byte("scoop"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		status, err := e.Status(context.Background())
+		if err != nil || !status.CanUpdate || status.Owner != "BuiltIn" || status.Reason != "" {
+			t.Fatalf("built-in installation blocked by legacy marker: status=%+v err=%v", status, err)
+		}
+	})
 }

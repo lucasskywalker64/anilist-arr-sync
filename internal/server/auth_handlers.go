@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
@@ -39,7 +39,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 	hash, err := HashPassword(req.Password, "pbkdf2")
 	if err != nil {
-		log.Printf("failed to hash password: %v", err)
+		logging.Component("server").Error("failed to hash password", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}
@@ -61,7 +61,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 			s.writeJSONError(w, http.StatusBadRequest, "setup already completed")
 			return
 		}
-		log.Printf("failed to create user: %v", err)
+		logging.Component("server").Error("failed to create user", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
@@ -104,15 +104,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			logging.Component("server").Warn("login failed", "clientIp", clientIPString(s.getClientIP(r)), "path", "/api/v1/auth/login")
 			s.writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
 			return
 		}
-		log.Printf("database query failed during login: %v", err)
+		logging.Component("server").Error("database query failed during login", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "database error")
 		return
 	}
 
 	if !CheckPassword(req.Password, storedHash) {
+		logging.Component("server").Warn("login failed", "clientIp", clientIPString(s.getClientIP(r)), "path", "/api/v1/auth/login")
 		s.writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}

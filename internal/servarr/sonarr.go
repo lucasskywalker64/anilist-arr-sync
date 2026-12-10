@@ -345,21 +345,21 @@ func (c *SonarrClient) MonitorEpisodes(ctx context.Context, episodeIDs []int, mo
 }
 
 // DeleteEpisodeFile deletes an episode file from Sonarr.
-// HTTP 404 responses are treated as idempotent successes.
-func (c *SonarrClient) DeleteEpisodeFile(ctx context.Context, episodeFileID int) error {
+// Returns (true, nil) when removed, (false, nil) on HTTP 404 (idempotent), or (false, err) on failure.
+func (c *SonarrClient) DeleteEpisodeFile(ctx context.Context, episodeFileID int) (bool, error) {
 	endpoint := fmt.Sprintf("/api/v3/episodefile/%d", episodeFileID)
 	req, err := c.newRequest(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	_, err = c.do(req, nil)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("delete episode file %d: %w", episodeFileID, err)
+		return false, fmt.Errorf("delete episode file %d: %w", episodeFileID, err)
 	}
 
-	return nil
+	return true, nil
 }

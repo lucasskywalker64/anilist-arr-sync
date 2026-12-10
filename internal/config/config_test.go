@@ -55,7 +55,8 @@ func TestNewDefault(t *testing.T) {
 	check("DeleteCompleted", cfg.DeleteCompleted, false)
 	check("UnmonitorWatched", cfg.UnmonitorWatched, false)
 	check("DeleteWatched", cfg.DeleteWatched, false)
-	check("FirstRunDryRun", cfg.FirstRunDryRun, true)
+	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 60)
+	check("DryRunMode", cfg.DryRunMode, false)
 
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("default config failed validation: %v", err)
@@ -177,7 +178,14 @@ func TestConfigValidation(t *testing.T) {
 			modify: func(c *config.Config) {
 				c.UpdateMechanism = "Apt"
 			},
-			wantError: "UpdateMechanism must be BuiltIn, Docker, or Package",
+			wantError: "UpdateMechanism must be BuiltIn or Docker",
+		},
+		{
+			name: "package update mechanism rejected",
+			modify: func(c *config.Config) {
+				c.UpdateMechanism = "Package"
+			},
+			wantError: "UpdateMechanism must be BuiltIn or Docker",
 		},
 		{
 			name: "empty database path",
@@ -206,6 +214,20 @@ func TestConfigValidation(t *testing.T) {
 				c.DateToleranceDays = -1
 			},
 			wantError: "DateToleranceDays cannot be negative",
+		},
+		{
+			name: "negative delete grace minutes",
+			modify: func(c *config.Config) {
+				c.DeleteGraceMinutes = -1
+			},
+			wantError: "DeleteGraceMinutes cannot be negative",
+		},
+		{
+			name: "delete grace minutes duration overflow",
+			modify: func(c *config.Config) {
+				c.DeleteGraceMinutes = math.MaxInt
+			},
+			wantError: "DeleteGraceMinutes exceeds maximum duration",
 		},
 		{
 			name: "confidence threshold above 1",
@@ -363,6 +385,22 @@ func TestConfigResolveQualityProfileID(t *testing.T) {
 	cloned.SonarrQualityProfileOverrides["CN"] = 99
 	if cfg.SonarrQualityProfileOverrides["CN"] != 4 {
 		t.Errorf("Clone did not isolate SonarrQualityProfileOverrides map")
+	}
+}
+
+func TestValidateCanonicalizesLogLevels(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.LogLevel = "debug"
+	cfg.ConsoleLogLevel = "WARN"
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if cfg.LogLevel != "Debug" {
+		t.Fatalf("LogLevel = %q, want %q", cfg.LogLevel, "Debug")
+	}
+	if cfg.ConsoleLogLevel != "Warn" {
+		t.Fatalf("ConsoleLogLevel = %q, want %q", cfg.ConsoleLogLevel, "Warn")
 	}
 }
 

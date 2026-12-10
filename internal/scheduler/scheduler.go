@@ -4,12 +4,12 @@ package scheduler
 import (
 	"context"
 	"errors"
-	"log"
 	"sync"
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 )
 
@@ -82,10 +82,7 @@ func New(cfg config.Config, orch *orchestrator.Orchestrator, backups *backup.Eng
 			},
 		}
 	}
-	s.tasks[2] = task{name: "update check", run: checkUpdates}
-	if cfg.UpdateAutomatically {
-		s.tasks[2].interval = 24 * time.Hour
-	}
+	s.tasks[2] = task{name: "update check", interval: updateInterval(cfg), run: checkUpdates}
 	return s
 }
 
@@ -94,6 +91,13 @@ func syncInterval(cfg config.Config) time.Duration {
 		return 0
 	}
 	return time.Duration(cfg.SyncIntervalHours) * time.Hour
+}
+
+func updateInterval(cfg config.Config) time.Duration {
+	if !cfg.EffectiveUpdateConfig().UpdateAutomatically {
+		return 0
+	}
+	return 24 * time.Hour
 }
 
 // SetSyncPreparation installs the sync prerequisite before scheduling starts.
@@ -109,9 +113,7 @@ func (s *Scheduler) UpdateConfig(cfg config.Config) {
 	intervals := [3]time.Duration{
 		syncInterval(cfg),
 		time.Duration(cfg.BackupInterval) * 24 * time.Hour,
-	}
-	if cfg.UpdateAutomatically {
-		intervals[2] = 24 * time.Hour
+		updateInterval(cfg),
 	}
 	for i, interval := range intervals {
 		t := &s.tasks[i]
@@ -166,6 +168,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 				delay = time.Until(t.status.Next)
 			}
 			t.ticker = time.NewTicker(delay)
+			logging.Component("scheduler").Debug("scheduled task", "task", t.name, "nextRun", t.status.Next)
 		}
 	}
 	go s.loop(ctx)
@@ -248,7 +251,7 @@ func (s *Scheduler) loop(ctx context.Context) {
 			t.initial = false
 		}
 		if t.running {
-			log.Printf("scheduler: skipping %s tick: task is already in progress", t.name)
+			logging.Component("scheduler").Warn("skipping scheduled tick: task already in progress", "task", t.name)
 			s.mu.Unlock()
 			continue
 		}
@@ -264,9 +267,9 @@ func (s *Scheduler) loop(ctx context.Context) {
 			}
 			err := t.run(ctx)
 			if errors.Is(err, orchestrator.ErrSyncInProgress) {
-				log.Printf("scheduler: skipping sync tick: %v", err)
+				logging.Component("scheduler").Warn("skipping sync tick", "task", t.name, "err", err)
 			} else if err != nil && ctx.Err() == nil {
-				log.Printf("scheduler: %s failed: %v", t.name, err)
+				logging.Component("scheduler").Error("scheduled task failed", "task", t.name, "err", err)
 			}
 			s.mu.Lock()
 			t.running = false

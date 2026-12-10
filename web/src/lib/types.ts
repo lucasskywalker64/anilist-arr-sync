@@ -116,6 +116,7 @@ export interface AppConfig {
   logLevel: string;
   consoleLogLevel?: string;
   logSizeLimit?: number;
+  logRotate?: number;
   instanceName: string;
   wizardCompleted: boolean;
   restartRequired?: boolean;
@@ -137,7 +138,8 @@ export interface AppConfig {
   deleteCompleted?: boolean;
   unmonitorWatched?: boolean;
   deleteWatched?: boolean;
-  firstRunDryRun: boolean;
+  deleteGraceMinutes?: number;
+  dryRunMode: boolean;
   sonarrUrl: string;
   sonarrApiKey: string;
   sonarrQualityProfileId: number;
@@ -161,17 +163,45 @@ export interface BackupItem {
   created_at: string;
 }
 
+export interface ReleaseItem {
+  text: string;
+  prNumber?: number;
+  prUrl?: string;
+}
+
+export interface ReleaseSection {
+  title: string;
+  items: ReleaseItem[];
+}
+
+export interface ReleaseEntry {
+  version: string;
+  branch: string;
+  releaseDate?: string;
+  summary?: string;
+  sections?: ReleaseSection[];
+  url?: string;
+  compareUrl?: string;
+  installed: boolean;
+  latest: boolean;
+  installable: boolean;
+}
+
 export interface UpdateStatus {
   currentVersion: string;
   latestVersion: string;
+  branch?: string;
   updateAvailable: boolean;
-	canUpdate: boolean;
-	updateOwner: string;
-	reason?: string;
-	commit?: string;
-	latestCommit?: string;
+  canUpdate: boolean;
+  updateOwner: string;
+  reason?: string;
+  commit?: string;
+  latestCommit?: string;
   releaseNotes?: string;
   lastCheckedAt?: string;
+  releasesSource?: 'github' | 'embedded';
+  releasesError?: string;
+  releases?: ReleaseEntry[];
 }
 
 export interface NotificationItem {
@@ -283,4 +313,70 @@ export interface FilesystemResponse {
   parent?: string;
   roots: string[];
   directories: FilesystemDirectory[];
+}
+
+export interface LogEvent {
+  id: number;
+  time: string;
+  level: 'Info' | 'Warn' | 'Error' | string;
+  component: string;
+  message: string;
+  error?: string;
+  fields?: Record<string, unknown>;
+}
+
+export interface LogEventPage {
+  page: number;
+  pageSize: number;
+  totalRecords: number;
+  records: LogEvent[];
+}
+
+export interface LogFileItem {
+  filename: string;
+  sizeBytes: number;
+  lastModified: string;
+  url: string;
+}
+
+export type ActivityEventType =
+  | 'ADDED'
+  | 'MONITORED'
+  | 'UNMONITORED'
+  | 'DELETED'
+  | 'STAGED_REJECTED'
+  | 'QUEUED_FOR_REVIEW'
+  | 'REVIEW_RESOLVED'
+  | 'IGNORED'
+  | 'UNIGNORED'
+  | 'OVERRIDE_SAVED'
+  | 'OVERRIDE_DELETED';
+
+export type ActivityTriggerType = 'SCHEDULED' | 'MANUAL' | 'CLI' | 'USER';
+
+export type ActivityTargetService = 'SONARR' | 'RADARR' | 'NONE';
+
+export interface ActivityRecord {
+  id: number;
+  occurredAt: string;
+  eventType: ActivityEventType | string;
+  triggerType: ActivityTriggerType | string;
+  syncRunId?: number | null;
+  anilistId?: number | null;
+  titleRomaji: string;
+  titleEnglish?: string | null;
+  mediaType?: 'MOVIE' | 'SERIES' | string;
+  targetService: ActivityTargetService | string;
+  tvdbId?: number | null;
+  tmdbId?: number | null;
+  servarrId?: number | null;
+  reason: string;
+  details?: Record<string, unknown>;
+}
+
+export interface ActivityPage {
+  page: number;
+  pageSize: number;
+  totalRecords: number;
+  records: ActivityRecord[];
 }

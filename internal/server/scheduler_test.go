@@ -1,14 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,8 +19,11 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/scheduler"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
 type syncTransportFunc func(*http.Request) (*http.Response, error)
@@ -235,4 +241,167 @@ func TestConfigEndpointResetsSchedulerIntervals(t *testing.T) {
 			t.Fatalf("invalid interval: status=%d, schedule=%+v, backupInterval=%d", rec.Code, scheduled.Status(), srv.Config().BackupInterval)
 		}
 	})
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestScheduledSyncsNeverSkippedDuringReviewMaintenance(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		seedCancelledWork bool
+	}{
+		{name: "empty_review_preparations"},
+		{name: "maintenance_holds_work_lock", seedCancelledWork: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var logs syncLogBuffer
+				var lvl slog.LevelVar
+				lvl.Set(slog.LevelWarn)
+				previousLog := slog.Default()
+				slog.SetDefault(slog.New(logging.NewTextHandler(&logs, &lvl)))
+				defer slog.SetDefault(previousLog)
+
+				db := newTestStorage(t)
+
+				if err := db.Write(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `INSERT INTO fribb_meta(key, entry_count) VALUES('fribb', 100) ON CONFLICT(key) DO UPDATE SET entry_count=100`)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				cfg := config.NewDefault()
+				cfg.APIKey = "test-key"
+				cfg.AniListUsername = "testuser"
+				cfg.SonarrURL, cfg.SonarrAPIKey = "http://sonarr.example", "key"
+				cfg.SyncIntervalHours = 1
+
+				anilistClient := anilist.NewClient("", anilist.WithHTTPClient(&http.Client{Transport: syncTransportFunc(
+					func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{"data":{"MediaListCollection":{"lists":[],"hasNextChunk":false}}}`)),
+						}, nil
+					})}))
+
+				var sonarrCleanupHits int
+				var sonarrMu sync.Mutex
+				sonarrClient, err := servarr.NewSonarrClient(cfg.SonarrURL, cfg.SonarrAPIKey, servarr.WithHTTPClient(&http.Client{Transport: syncTransportFunc(
+					func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path == "/api/v3/series/10" {
+							sonarrMu.Lock()
+							sonarrCleanupHits++
+							sonarrMu.Unlock()
+							// Hold workMu across the 1h scheduled sync boundary (0h59m45s -> 1h00m05s).
+							timer := time.NewTimer(20 * time.Second)
+							select {
+							case <-timer.C:
+							case <-r.Context().Done():
+								timer.Stop()
+								return nil, r.Context().Err()
+							}
+							return &http.Response{
+								StatusCode: http.StatusNotFound,
+								Header:     make(http.Header),
+								Body:       io.NopCloser(strings.NewReader(`{}`)),
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`[]`)),
+						}, nil
+					})}))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				orch := orchestrator.New(db, cfg, anilistClient, sonarrClient, nil)
+				srv := NewServer(cfg, "", db, orch, nil)
+				sched := scheduler.New(*cfg, orch, nil, nil)
+				sched.SetSyncPreparation(func(ctx context.Context) error {
+					var count int
+					return db.Read(ctx, func(ctx context.Context, q storage.Querier) error {
+						return q.QueryRowContext(ctx, `SELECT entry_count FROM fribb_meta WHERE key='fribb'`).Scan(&count)
+					})
+				})
+
+				// Match startup ordering: 15s maintenance ticker starts immediately before 1h scheduler ticker.
+				srv.maintainReviewPreparations()
+				sched.Start(t.Context())
+				defer func() {
+					sched.Stop()
+					_ = srv.Shutdown(context.Background())
+				}()
+
+				if tc.seedCancelledWork {
+					// Advance just before the 0h59m45s maintenance tick and insert a cancelled preparation
+					// so maintenance legitimately holds workMu across the 1h00m00s scheduled sync boundary.
+					time.Sleep(59*time.Minute + 40*time.Second)
+					synctest.Wait()
+					if err := db.Write(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+						if _, err := tx.ExecContext(ctx, `INSERT INTO review_queue(id,anilist_id,media_type,title_romaji,candidates_json,reason,status) VALUES(1,100,'SERIES','Cancelled Anime','[]','UNMAPPED','PENDING')`); err != nil {
+							return err
+						}
+						_, err := tx.ExecContext(ctx, `INSERT INTO review_preparations(review_id,endpoint,tvdb_id,series_id,token,created,cancelled,confirmed) VALUES(1,?,123,10,'tok',1,1,0)`, sonarrClient.BaseURL())
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					// Advance the rest of the 24h window plus margin for the final sync to finish.
+					time.Sleep(23*time.Hour + 20*time.Second + 10*time.Second)
+				} else {
+					time.Sleep(24*time.Hour + 10*time.Second)
+				}
+				synctest.Wait()
+
+				var recorded int
+				if err := db.Read(t.Context(), func(ctx context.Context, q storage.Querier) error {
+					return q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sync_history WHERE trigger_type = 'SCHEDULED'`).Scan(&recorded)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if recorded != 24 {
+					t.Fatalf("expected 24/24 scheduled syncs recorded, got %d; logs:\n%s", recorded, logs.String())
+				}
+				if skipped := strings.Count(logs.String(), "skipping sync tick"); skipped != 0 {
+					t.Fatalf("expected 0 skipped sync ticks, got %d; logs:\n%s", skipped, logs.String())
+				}
+				if tc.seedCancelledWork {
+					sonarrMu.Lock()
+					hits := sonarrCleanupHits
+					sonarrMu.Unlock()
+					if hits == 0 {
+						t.Fatal("expected maintenance to execute Sonarr cleanup while holding workMu")
+					}
+					var remaining int
+					if err := db.Read(t.Context(), func(ctx context.Context, q storage.Querier) error {
+						return q.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_preparations`).Scan(&remaining)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if remaining != 0 {
+						t.Fatalf("expected cancelled review preparation to be cleaned up, %d remaining", remaining)
+					}
+				}
+			})
+		})
+	}
 }

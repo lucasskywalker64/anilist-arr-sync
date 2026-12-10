@@ -589,3 +589,54 @@ func TestRuntimeCLIOverridesStayTransient(t *testing.T) {
 		t.Fatalf("restart must return to the effective CLI listener: %+v", response)
 	}
 }
+
+func TestRuntimeContainerBootOverridesExistingBuiltInConfig(t *testing.T) {
+	t.Setenv("IN_DOCKER", "1")
+	dir := t.TempDir()
+	cfg := config.NewDefault()
+	cfg.APIKey = "runtime-key"
+	cfg.UpdateMechanism = "BuiltIn"
+	cfg.UpdateAutomatically = true
+	path := filepath.Join(dir, "config.xml")
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	r, err := bootstrap(t.Context(), options{}, runtimePaths{data: dir, config: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := r.close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	r.scheduler.Start(t.Context())
+
+	if !r.scheduler.Status().Update.Next.IsZero() {
+		t.Fatalf("container boot scheduled automatic update: %+v", r.scheduler.Status().Update)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	req.Header.Set("X-Api-Key", cfg.APIKey)
+	rec := httptest.NewRecorder()
+	r.server.Handler().ServeHTTP(rec, req)
+	var gotConfig map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotConfig); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || gotConfig["updateMechanism"] != "Docker" || gotConfig["updateAutomatically"] != false {
+		t.Fatalf("GET /api/v1/config = %d %+v", rec.Code, gotConfig)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/update/status", nil)
+	req.Header.Set("X-Api-Key", cfg.APIKey)
+	rec = httptest.NewRecorder()
+	r.server.Handler().ServeHTTP(rec, req)
+	var gotUpdate map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotUpdate); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || gotUpdate["updateOwner"] != "Docker" || gotUpdate["canUpdate"] != false {
+		t.Fatalf("GET /api/v1/update/status = %d %+v", rec.Code, gotUpdate)
+	}
+}

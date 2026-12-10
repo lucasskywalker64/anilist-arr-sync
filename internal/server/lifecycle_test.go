@@ -73,13 +73,16 @@ func TestLifecyclePermissionsAndPropagation(t *testing.T) {
 }
 
 func TestContainerStatusAndShutdownGuard(t *testing.T) {
-	for _, indicator := range []string{"IN_DOCKER", "CONTAINER", "UpdateMechanism"} {
+	for _, indicator := range []string{"IN_DOCKER", "CONTAINER", "container", "UpdateMechanism"} {
 		t.Run(indicator, func(t *testing.T) {
 			cfg := config.NewDefault()
 			cfg.APIKey = "key"
-			if indicator == "UpdateMechanism" {
+			switch indicator {
+			case "UpdateMechanism":
 				cfg.UpdateMechanism = "Docker"
-			} else {
+			case "container":
+				t.Setenv(indicator, "podman")
+			default:
 				t.Setenv(indicator, "1")
 			}
 			srv := NewServer(cfg, "", nil, nil, nil)

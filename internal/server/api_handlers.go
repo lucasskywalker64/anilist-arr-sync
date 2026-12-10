@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"math"
 	"net/http"
 	"os"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
@@ -98,7 +98,7 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		log.Printf("query overrides failed: %v", err)
+		logging.Component("server").Error("query overrides failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "query overrides failed")
 		return
 	}
@@ -160,6 +160,9 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var existing int
+		updated := tx.QueryRowContext(ctx, "SELECT 1 FROM mapping_overrides WHERE anilist_id = ?;", req.AniListID).Scan(&existing) == nil
+
 		_, execErr := tx.ExecContext(ctx, `
 			INSERT INTO mapping_overrides (
 				anilist_id, media_type, tvdb_id, tmdb_id, seasons, title_override, episode_numbers, updated_at
@@ -178,11 +181,33 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		if execErr != nil {
 			return execErr
 		}
-		_, execErr = tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = ? WHERE anilist_id = ?;", titleVal, req.AniListID)
-		return execErr
+		if _, execErr = tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = ? WHERE anilist_id = ?;", titleVal, req.AniListID); execErr != nil {
+			return execErr
+		}
+
+		meta := lookupSyncedMediaMeta(ctx, tx, req.AniListID)
+		reason := fmt.Sprintf("Created mapping override (%s)", req.MediaType)
+		if updated {
+			reason = fmt.Sprintf("Updated mapping override (%s)", req.MediaType)
+		}
+		entry := buildOverrideActivityEntry(
+			storage.ActivityEventOverrideSaved,
+			req.AniListID,
+			meta,
+			req.MediaType,
+			req.TVDBID,
+			req.TMDBID,
+			seasons,
+			req.EpisodeNumbers,
+			req.TitleOverride,
+			reason,
+		)
+		entry.Details["updated"] = updated
+		_, actErr := storage.InsertActivityTx(ctx, tx, entry)
+		return actErr
 	})
 	if err != nil {
-		log.Printf("save override failed: %v", err)
+		logging.Component("server").Error("save override failed", "anilistId", req.AniListID, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "save override failed")
 		return
 	}
@@ -210,14 +235,62 @@ func (s *Server) handleDeleteOverride(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		if _, execErr := tx.ExecContext(ctx, "DELETE FROM mapping_overrides WHERE anilist_id = ?;", id); execErr != nil {
+		var (
+			mediaType, seasons string
+			tvdbID, tmdbID     sql.NullInt64
+			titleOverride      sql.NullString
+			episodeNumbersJSON sql.NullString
+		)
+		hadExisting := tx.QueryRowContext(ctx, `
+			SELECT media_type, tvdb_id, tmdb_id, COALESCE(seasons, ''), title_override, episode_numbers
+			FROM mapping_overrides
+			WHERE anilist_id = ?;
+		`, id).Scan(&mediaType, &tvdbID, &tmdbID, &seasons, &titleOverride, &episodeNumbersJSON) == nil
+
+		res, execErr := tx.ExecContext(ctx, "DELETE FROM mapping_overrides WHERE anilist_id = ?;", id)
+		if execErr != nil {
 			return execErr
 		}
-		_, execErr := tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = NULL WHERE anilist_id = ?;", id)
-		return execErr
+		if _, execErr = tx.ExecContext(ctx, "UPDATE synced_media SET arr_title = NULL WHERE anilist_id = ?;", id); execErr != nil {
+			return execErr
+		}
+
+		rowsAffected, _ := res.RowsAffected()
+		if !hadExisting || rowsAffected == 0 {
+			return nil
+		}
+
+		meta := lookupSyncedMediaMeta(ctx, tx, id)
+		var tvdbPtr, tmdbPtr *int
+		if tvdbID.Valid && tvdbID.Int64 > 0 {
+			v := int(tvdbID.Int64)
+			tvdbPtr = &v
+		}
+		if tmdbID.Valid && tmdbID.Int64 > 0 {
+			v := int(tmdbID.Int64)
+			tmdbPtr = &v
+		}
+		var eps []int
+		if episodeNumbersJSON.Valid && episodeNumbersJSON.String != "" && episodeNumbersJSON.String != "[]" {
+			_ = json.Unmarshal([]byte(episodeNumbersJSON.String), &eps)
+		}
+		entry := buildOverrideActivityEntry(
+			storage.ActivityEventOverrideDeleted,
+			id,
+			meta,
+			mediaType,
+			tvdbPtr,
+			tmdbPtr,
+			seasons,
+			eps,
+			titleOverride.String,
+			fmt.Sprintf("Deleted mapping override (%s)", mediaType),
+		)
+		_, actErr := storage.InsertActivityTx(ctx, tx, entry)
+		return actErr
 	})
 	if err != nil {
-		log.Printf("delete override failed: %v", err)
+		logging.Component("server").Error("delete override failed", "anilistId", id, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "delete override failed")
 		return
 	}
@@ -251,7 +324,7 @@ func (s *Server) requiresRestart(next config.Config) bool {
 // handleGetConfig returns the sanitized runtime configuration.
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RLock()
-	sanitized := *s.cfg.Clone()
+	sanitized := s.cfg.Clone().EffectiveUpdateConfig()
 	restartRequired := s.requiresRestart(sanitized)
 	s.cfgMu.RUnlock()
 	if sanitized.RadarrAPIKey != "" {
@@ -280,6 +353,13 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		sonarrOverrides = config.CountryQualityProfiles{}
 	}
 
+	if canonical, ok := logging.CanonicalLevel(sanitized.LogLevel); ok {
+		sanitized.LogLevel = canonical
+	}
+	if canonical, ok := logging.CanonicalLevel(sanitized.ConsoleLogLevel); ok {
+		sanitized.ConsoleLogLevel = canonical
+	}
+
 	// serialize to JSON map
 	m := map[string]any{
 		"bindAddress":                   sanitized.BindAddress,
@@ -305,6 +385,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"logLevel":                      sanitized.LogLevel,
 		"consoleLogLevel":               sanitized.ConsoleLogLevel,
 		"logSizeLimit":                  sanitized.LogSizeLimit,
+		"logRotate":                     sanitized.LogRotate,
 		"instanceName":                  sanitized.InstanceName,
 		"wizardCompleted":               sanitized.WizardCompleted,
 		"restartRequired":               restartRequired,
@@ -342,7 +423,8 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"deleteCompleted":               sanitized.DeleteCompleted,
 		"unmonitorWatched":              sanitized.UnmonitorWatched,
 		"deleteWatched":                 sanitized.DeleteWatched,
-		"firstRunDryRun":                sanitized.FirstRunDryRun,
+		"deleteGraceMinutes":            sanitized.DeleteGraceMinutes,
+		"dryRunMode":                    sanitized.DryRunMode,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -372,7 +454,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	defer s.cfgMu.Unlock()
 
 	next := *s.cfg.Clone()
+	effectiveMechanism := config.EffectiveUpdateMechanism(next.UpdateMechanism)
 	completingSetup := false
+	hasDryRunMode := false
+	var legacyDryRunMode *bool
 
 	// Apply known fields to copy
 	for key, v := range updates {
@@ -468,10 +553,24 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			if str, ok := v.(string); ok {
 				next.LogLevel = str
 			}
-		case "logsizelimit":
-			if num, ok := v.(float64); ok {
-				next.LogSizeLimit = int(num)
+		case "consoleloglevel":
+			if str, ok := v.(string); ok {
+				next.ConsoleLogLevel = str
 			}
+		case "logsizelimit":
+			num, ok := v.(float64)
+			if !ok || math.Trunc(num) != num {
+				s.writeJSONError(w, http.StatusBadRequest, "log size limit must be a whole number of MB")
+				return
+			}
+			next.LogSizeLimit = int(num)
+		case "logrotate":
+			num, ok := v.(float64)
+			if !ok || math.Trunc(num) != num {
+				s.writeJSONError(w, http.StatusBadRequest, "log rotate count must be a whole integer")
+				return
+			}
+			next.LogRotate = int(num)
 		case "instancename":
 			if str, ok := v.(string); ok {
 				next.InstanceName = str
@@ -482,11 +581,17 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		case "updateautomatically":
 			if b, ok := v.(bool); ok {
+				if b && effectiveMechanism != config.UpdateMechanismBuiltIn {
+					s.writeJSONError(w, http.StatusBadRequest, "automatic updates cannot be enabled when update mechanism is Docker")
+					return
+				}
 				next.UpdateAutomatically = b
 			}
 		case "updatemechanism":
-			if str, ok := v.(string); ok {
-				next.UpdateMechanism = str
+			str, ok := v.(string)
+			if !ok || !strings.EqualFold(str, effectiveMechanism) {
+				s.writeJSONError(w, http.StatusBadRequest, "update mechanism is determined by the deployment environment and cannot be changed")
+				return
 			}
 		case "backupfolder":
 			if str, ok := v.(string); ok {
@@ -539,9 +644,22 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			if b, ok := v.(bool); ok {
 				next.DeleteWatched = b
 			}
+		case "deletegraceminutes":
+			num, ok := v.(float64)
+			if !ok || float64(int(num)) != num {
+				s.writeJSONError(w, http.StatusBadRequest, "delete grace period must be a whole number of minutes")
+				return
+			}
+			next.DeleteGraceMinutes = int(num)
+		case "dryrunmode":
+			if b, ok := v.(bool); ok {
+				next.DryRunMode = b
+				hasDryRunMode = true
+			}
 		case "firstrundryrun":
 			if b, ok := v.(bool); ok {
-				next.FirstRunDryRun = b
+				val := b
+				legacyDryRunMode = &val
 			}
 		case "wizardcompleted":
 			if b, ok := v.(bool); ok && b {
@@ -629,6 +747,14 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !hasDryRunMode && legacyDryRunMode != nil {
+		next.DryRunMode = *legacyDryRunMode
+	}
+
+	if effectiveMechanism != config.UpdateMechanismBuiltIn {
+		next.UpdateAutomatically = false
+	}
+
 	if completingSetup {
 		if err := validateOnboardingConfig(next); err != nil {
 			s.writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -638,6 +764,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 	if err := next.Validate(); err != nil {
 		s.writeJSONError(w, http.StatusBadRequest, "invalid configuration: "+err.Error())
+		return
+	}
+	if err := next.ValidateCompletedCleanupConflict(); err != nil {
+		s.writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -664,6 +794,14 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		activateBackupSettings, err = s.prepareBackupSettings(*s.cfg, next)
 		if err != nil {
 			s.writeJSONError(w, http.StatusBadRequest, "invalid backup folder: "+err.Error())
+			return
+		}
+	}
+	var activateLoggingSettings func()
+	if s.prepareLoggingSettings != nil && (s.cfg.LogLevel != next.LogLevel || s.cfg.ConsoleLogLevel != next.ConsoleLogLevel || s.cfg.LogSizeLimit != next.LogSizeLimit || s.cfg.LogRotate != next.LogRotate) {
+		activateLoggingSettings, err = s.prepareLoggingSettings(*s.cfg, next)
+		if err != nil {
+			s.writeJSONError(w, http.StatusBadRequest, "invalid logging settings: "+err.Error())
 			return
 		}
 	}
@@ -727,7 +865,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 				s.writeJSONError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			log.Printf("failed to update user credentials: %v", err)
+			logging.Component("server").Error("failed to update user credentials", "err", err)
 			s.writeJSONError(w, http.StatusInternalServerError, "failed to update user credentials")
 			return
 		}
@@ -737,16 +875,21 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if s.configPath != "" {
 		if err := config.Save(s.configPath, &next); err != nil {
-			log.Printf("save config failed: %v", err)
+			logging.Component("server").Error("save config failed", "err", err)
 			s.writeJSONError(w, http.StatusInternalServerError, "save config failed")
 			return
 		}
 	}
 
+	prevCfg := *s.cfg
 	*s.cfg = next
+	s.invalidateServarrOptionsCache(prevCfg, next)
 	s.trustedNets = newTrustedNets
 	if activateBackupSettings != nil {
 		activateBackupSettings()
+	}
+	if activateLoggingSettings != nil {
+		activateLoggingSettings()
 	}
 	if s.orch != nil {
 		if connectionsChanged {
@@ -756,8 +899,15 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.scheduler != nil {
-		s.scheduler.UpdateConfig(next)
+		s.scheduler.UpdateConfig(next.EffectiveUpdateConfig())
 	}
+	logging.Component("server").Debug("configuration updated",
+		"restartRequired", s.requiresRestart(next),
+		"logLevel", next.LogLevel,
+		"consoleLogLevel", next.ConsoleLogLevel,
+		"logSizeLimit", next.LogSizeLimit,
+		"logRotate", next.LogRotate,
+	)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -847,48 +997,83 @@ func (s *Server) handleStartSync(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func queryLatestSyncReport(ctx context.Context, q storage.Querier) (*orchestrator.SyncReport, error) {
+	var rec SyncHistoryRecord
+	var errs sql.NullString
+	rowErr := q.QueryRowContext(ctx, `
+		SELECT id, run_timestamp, duration_ms, status, items_scanned, added_radarr,
+		       monitored_sonarr, unmonitored_sonarr, unmonitored_radarr, queued_review,
+		       errors_json, trigger_type
+		FROM sync_history
+		ORDER BY id DESC
+		LIMIT 1;
+	`).Scan(
+		&rec.ID, &rec.RunTimestamp, &rec.DurationMs, &rec.Status, &rec.ItemsScanned,
+		&rec.AddedRadarr, &rec.MonitoredSonarr, &rec.UnmonitoredSonarr, &rec.UnmonitoredRadarr,
+		&rec.QueuedReview, &errs, &rec.TriggerType,
+	)
+	if errors.Is(rowErr, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if rowErr != nil {
+		return nil, rowErr
+	}
+
+	var errList []string
+	if errs.Valid && errs.String != "" {
+		_ = json.Unmarshal([]byte(errs.String), &errList)
+	}
+	return &orchestrator.SyncReport{
+		RunID:             int64(rec.ID),
+		DurationMs:        rec.DurationMs,
+		Status:            orchestrator.SyncStatus(rec.Status),
+		ItemsScanned:      rec.ItemsScanned,
+		AddedRadarr:       rec.AddedRadarr,
+		MonitoredSonarr:   rec.MonitoredSonarr,
+		UnmonitoredSonarr: rec.UnmonitoredSonarr,
+		UnmonitoredRadarr: rec.UnmonitoredRadarr,
+		QueuedReview:      rec.QueuedReview,
+		Errors:            errList,
+		Trigger:           orchestrator.TriggerType(rec.TriggerType),
+		StartTime:         rec.RunTimestamp,
+	}, nil
+}
+
+func formatUTCRFC3339(t time.Time) *string {
+	if t.IsZero() {
+		return nil
+	}
+	formatted := t.UTC().Format(time.RFC3339)
+	return &formatted
+}
+
+const (
+	summaryStatusIdle    = "IDLE"
+	summaryStatusRunning = "RUNNING"
+)
+
+func (s *Server) syncSnapshot() (bool, *orchestrator.SyncReport) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	return s.orch != nil && s.orch.IsSyncing(), s.lastSyncReport
+}
+
+func newerSyncReport(current, candidate *orchestrator.SyncReport) *orchestrator.SyncReport {
+	if candidate != nil && (current == nil || candidate.StartTime.After(current.StartTime)) {
+		return candidate
+	}
+	return current
+}
+
 // handleGetSyncStatus returns orchestrator progress and active sync state.
 func (s *Server) handleGetSyncStatus(w http.ResponseWriter, r *http.Request) {
-	s.syncMu.Lock()
-	running := s.orch != nil && s.orch.IsSyncing()
-	lastReport := s.lastSyncReport
-	s.syncMu.Unlock()
+	running, lastReport := s.syncSnapshot()
 
 	if s.db != nil {
 		_ = s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
-			var rec SyncHistoryRecord
-			var errs sql.NullString
-			rowErr := q.QueryRowContext(ctx, `
-				SELECT id, run_timestamp, duration_ms, status, items_scanned, added_radarr,
-				       monitored_sonarr, unmonitored_sonarr, unmonitored_radarr, queued_review,
-				       errors_json, trigger_type
-				FROM sync_history
-				ORDER BY id DESC
-				LIMIT 1;
-			`).Scan(
-				&rec.ID, &rec.RunTimestamp, &rec.DurationMs, &rec.Status, &rec.ItemsScanned,
-				&rec.AddedRadarr, &rec.MonitoredSonarr, &rec.UnmonitoredSonarr, &rec.UnmonitoredRadarr,
-				&rec.QueuedReview, &errs, &rec.TriggerType,
-			)
-			if rowErr == nil && (lastReport == nil || rec.RunTimestamp.After(lastReport.StartTime)) {
-				var errList []string
-				if errs.Valid && errs.String != "" {
-					_ = json.Unmarshal([]byte(errs.String), &errList)
-				}
-				lastReport = &orchestrator.SyncReport{
-					RunID:             int64(rec.ID),
-					DurationMs:        rec.DurationMs,
-					Status:            orchestrator.SyncStatus(rec.Status),
-					ItemsScanned:      rec.ItemsScanned,
-					AddedRadarr:       rec.AddedRadarr,
-					MonitoredSonarr:   rec.MonitoredSonarr,
-					UnmonitoredSonarr: rec.UnmonitoredSonarr,
-					UnmonitoredRadarr: rec.UnmonitoredRadarr,
-					QueuedReview:      rec.QueuedReview,
-					Errors:            errList,
-					Trigger:           orchestrator.TriggerType(rec.TriggerType),
-					StartTime:         rec.RunTimestamp,
-				}
+			dbReport, err := queryLatestSyncReport(ctx, q)
+			if err == nil {
+				lastReport = newerSyncReport(lastReport, dbReport)
 			}
 			return nil
 		})
@@ -900,6 +1085,95 @@ func (s *Server) handleGetSyncStatus(w http.ResponseWriter, r *http.Request) {
 		"running":    running,
 		"lastReport": lastReport,
 	})
+}
+
+// SummaryResponse is the flat overview payload returned by GET /api/v1/summary
+// for external dashboard widgets.
+type SummaryResponse struct {
+	Status             string  `json:"status"`
+	Running            bool    `json:"running"`
+	PendingReview      int     `json:"pendingReview"`
+	PendingStaged      int     `json:"pendingStaged"`
+	ItemsScanned       int     `json:"itemsScanned"`
+	LastSyncDurationMs int64   `json:"lastSyncDurationMs"`
+	LastSyncAt         *string `json:"lastSyncAt"`
+	NextSyncAt         *string `json:"nextSyncAt"`
+	LastSyncErrorCount int     `json:"lastSyncErrorCount"`
+	LibraryStats
+}
+
+// handleGetSummary returns a flat JSON snapshot of sync, review/staged queues,
+// scheduler, and library metrics for dashboard widgets.
+func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.db == nil {
+		s.writeJSONError(w, http.StatusInternalServerError, "database not configured")
+		return
+	}
+
+	running, lastReport := s.syncSnapshot()
+
+	var (
+		libraryStats  LibraryStats
+		pendingReview int
+		pendingStaged int
+	)
+
+	if err := s.db.ReadTx(r.Context(), func(ctx context.Context, q storage.Querier) error {
+		dbReport, err := queryLatestSyncReport(ctx, q)
+		if err != nil {
+			return err
+		}
+		lastReport = newerSyncReport(lastReport, dbReport)
+		if libraryStats, err = queryLibraryStats(ctx, q); err != nil {
+			return err
+		}
+		if err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_queue WHERE status = 'PENDING';`).Scan(&pendingReview); err != nil {
+			return err
+		}
+		if err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM staged_sync_actions WHERE status = 'PENDING';`).Scan(&pendingStaged); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		logging.Component("server").Error("summary query failed", "err", err)
+		s.writeJSONError(w, http.StatusInternalServerError, "failed to load summary")
+		return
+	}
+
+	s.cfgMu.RLock()
+	sched := s.scheduler
+	s.cfgMu.RUnlock()
+
+	var nextSyncAt *string
+	if sched != nil {
+		nextSyncAt = formatUTCRFC3339(sched.Status().Sync.Next)
+	}
+
+	resp := SummaryResponse{
+		Status:        summaryStatusIdle,
+		Running:       running,
+		PendingReview: pendingReview,
+		PendingStaged: pendingStaged,
+		NextSyncAt:    nextSyncAt,
+		LibraryStats:  libraryStats,
+	}
+	if lastReport != nil {
+		if lastReport.Status != "" {
+			resp.Status = string(lastReport.Status)
+		}
+		resp.ItemsScanned = lastReport.ItemsScanned
+		resp.LastSyncDurationMs = lastReport.DurationMs
+		resp.LastSyncAt = formatUTCRFC3339(lastReport.StartTime)
+		resp.LastSyncErrorCount = len(lastReport.Errors)
+	}
+	if running {
+		resp.Status = summaryStatusRunning
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // SyncHistoryRecord represents a historical synchronization run log.
@@ -958,7 +1232,7 @@ func (s *Server) handleGetSyncHistory(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		log.Printf("query sync history failed: %v", err)
+		logging.Component("server").Error("query sync history failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "query sync history failed")
 		return
 	}
@@ -977,7 +1251,7 @@ func (s *Server) handleListStaged(w http.ResponseWriter, r *http.Request) {
 	if s.orch != nil {
 		actions, err := s.orch.GetStagedActions(r.Context(), orchestrator.StagedStatusPending)
 		if err != nil {
-			log.Printf("query staged actions failed: %v", err)
+			logging.Component("server").Error("query staged actions failed", "err", err)
 			s.writeJSONError(w, http.StatusInternalServerError, "query staged actions failed")
 			return
 		}
@@ -1030,7 +1304,7 @@ func (s *Server) handleListStaged(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		log.Printf("query staged actions failed: %v", err)
+		logging.Component("server").Error("query staged actions failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "query staged actions failed")
 		return
 	}
@@ -1079,7 +1353,7 @@ func (s *Server) handleApplyStaged(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusConflict
 			message = err.Error()
 		} else {
-			log.Printf("apply staged actions failed: %v", err)
+			logging.Component("server").Error("apply staged actions failed", "failedId", failedID, "appliedCount", len(applied), "err", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -1090,6 +1364,7 @@ func (s *Server) handleApplyStaged(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	logging.Component("server").Info("staged actions applied", "count", len(applied))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -1115,7 +1390,7 @@ func (s *Server) handleRejectStaged(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, orchestrator.ErrSyncInProgress) {
 				s.writeJSONError(w, http.StatusConflict, err.Error())
 			} else {
-				log.Printf("reject staged actions failed: %v", err)
+				logging.Component("server").Error("reject staged actions failed", "err", err)
 				s.writeJSONError(w, http.StatusInternalServerError, "reject staged actions failed")
 			}
 			return
@@ -1123,26 +1398,27 @@ func (s *Server) handleRejectStaged(w http.ResponseWriter, r *http.Request) {
 	} else if s.db != nil {
 		for _, id := range req.IDs {
 			err := s.db.Write(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
-				res, execErr := tx.ExecContext(ctx, "UPDATE staged_sync_actions SET status = 'REJECTED' WHERE id = ? AND status = 'PENDING';", id)
-				if execErr != nil {
-					return execErr
+				var exists int
+				if scanErr := tx.QueryRowContext(ctx, "SELECT 1 FROM staged_sync_actions WHERE id = ? AND status = 'PENDING';", id).Scan(&exists); scanErr != nil {
+					if errors.Is(scanErr, sql.ErrNoRows) {
+						return nil
+					}
+					return scanErr
 				}
-				rows, rowsErr := res.RowsAffected()
-				if rowsErr != nil {
-					return rowsErr
+				if rejectErr := orchestrator.RejectStagedActionTx(ctx, tx, id); rejectErr != nil {
+					return rejectErr
 				}
-				if rows > 0 {
-					rejected = append(rejected, id)
-				}
+				rejected = append(rejected, id)
 				return nil
 			})
 			if err != nil {
-				log.Printf("reject staged action %d failed: %v", id, err)
+				logging.Component("server").Error("reject staged action failed", "actionId", id, "err", err)
 				s.writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("reject staged action %d failed", id))
 				return
 			}
 		}
 	}
+	logging.Component("server").Info("staged actions rejected", "count", len(rejected))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -1163,7 +1439,7 @@ func (s *Server) handleListBackups(w http.ResponseWriter, _ *http.Request) {
 
 	backups, err := s.backup.List()
 	if err != nil {
-		log.Printf("list backups failed: %v", err)
+		logging.Component("server").Error("list backups failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "list backups failed")
 		return
 	}
@@ -1185,7 +1461,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 
 	info, err := s.backup.Create(r.Context(), backup.TypeManual)
 	if err != nil {
-		log.Printf("create backup failed: %v", err)
+		logging.Component("server").Error("create backup failed", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "create backup failed")
 		return
 	}
@@ -1225,7 +1501,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 
 	backups, err := s.backup.List()
 	if err != nil {
-		log.Printf("failed to locate backup: %v", err)
+		logging.Component("server").Error("failed to locate backup", "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to locate backup")
 		return
 	}
@@ -1244,7 +1520,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.backup.Restore(r.Context(), targetPath); err != nil {
-		log.Printf("restore backup failed: %v", err)
+		logging.Component("server").Error("restore backup failed", "filename", name, "err", err)
 		s.writeJSONError(w, http.StatusInternalServerError, "restore failed")
 		return
 	}
@@ -1263,11 +1539,8 @@ func (s *Server) handleGetUpdateStatus(w http.ResponseWriter, r *http.Request) {
 		s.writeJSONError(w, http.StatusServiceUnavailable, "update supervisor is unavailable")
 		return
 	}
-	status, _ := s.updater.Status(r.Context())
-	if reason := s.updateRestriction(); reason != "" {
-		status.CanUpdate = false
-		status.Reason = reason
-	}
+	refresh := r.URL.Query().Get("refresh") == "true"
+	status := s.resolveUpdateStatus(r.Context(), refresh)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(status)

@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
 
@@ -17,6 +20,56 @@ const csrfCookieName = "anilist_sync_csrf"
 type contextKey string
 
 const userContextKey = contextKey("user")
+
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func clientIPString(ip net.IP) string {
+	if ip == nil {
+		return "unknown"
+	}
+	return ip.String()
+}
+
+func (s *Server) requestLoggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+
+		path := r.URL.Path
+		cleanBase := s.getCleanURLBase()
+		if cleanBase != "" {
+			path = strings.TrimPrefix(path, cleanBase)
+		}
+
+		lvl := slog.LevelDebug
+		if path == "/api/v1/health" {
+			lvl = logging.LevelTrace
+		}
+		logger := logging.Component("server")
+		if logger.Enabled(r.Context(), lvl) {
+			logger.Log(r.Context(), lvl, "http request",
+				"method", r.Method,
+				"path", logging.RedactPath(r.URL.Path),
+				"status", sw.status,
+				"durationMs", time.Since(start).Milliseconds(),
+				"clientIp", clientIPString(s.getClientIP(r)),
+			)
+		}
+	})
+}
 
 // authMiddleware handles user authentication across Forms, Basic, and Local LAN bypass.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
@@ -28,16 +81,21 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 
 		// Public endpoints that do not require authentication (static assets, client-side SPA routes, health, and auth login/setup)
-		if !strings.HasPrefix(path, "/api/") || path == "/api/v1/health" || path == "/api/v1/auth/login" || path == "/api/v1/auth/setup" {
+		isProtected := strings.HasPrefix(path, "/api/") || path == "/logfile" || strings.HasPrefix(path, "/logfile/")
+		if !isProtected || path == "/api/v1/health" || path == "/api/v1/auth/login" || path == "/api/v1/auth/setup" {
 			next.ServeHTTP(w, r)
 			return
 		}
+
+		logger := logging.Component("server")
+		safePath := logging.RedactPath(path)
 
 		// 1. API Key authentication via X-Api-Key header
 		reqAPIKey := r.Header.Get("X-Api-Key")
 		apiKey := s.getAPIKey()
 		if reqAPIKey != "" && apiKey != "" {
 			if subtle.ConstantTimeCompare([]byte(reqAPIKey), []byte(apiKey)) == 1 {
+				logger.Log(r.Context(), logging.LevelTrace, "auth allowed via api key", "path", safePath)
 				ctx := context.WithValue(r.Context(), userContextKey, "apikey_user")
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -46,15 +104,29 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// 2. Auth disabled globally
 		if s.getAuthRequired() == "Disabled" {
+			logger.Log(r.Context(), logging.LevelTrace, "auth disabled globally", "path", safePath)
 			ctx := context.WithValue(r.Context(), userContextKey, "anonymous")
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
 		// 3. Local LAN address bypass
+		clientIP := s.getClientIP(r)
+		if logger.Enabled(r.Context(), logging.LevelTrace) {
+			logger.Log(r.Context(), logging.LevelTrace, "resolved client ip via trusted networks",
+				"path", safePath,
+				"clientIp", clientIPString(clientIP),
+				"hasForwardedFor", r.Header.Get("X-Forwarded-For") != "",
+			)
+		}
 		if s.getAuthRequired() == "DisabledForLocalAddresses" {
-			clientIP := s.getClientIP(r)
-			if clientIP != nil && IsLocalIP(clientIP) {
+			local := clientIP != nil && IsLocalIP(clientIP)
+			logger.Log(r.Context(), logging.LevelTrace, "evaluated local address auth bypass",
+				"path", safePath,
+				"clientIp", clientIPString(clientIP),
+				"local", local,
+			)
+			if local {
 				ctx := context.WithValue(r.Context(), userContextKey, "local_user")
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -66,6 +138,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			cookie, err := r.Cookie(sessionCookieName)
 			if err == nil && cookie.Value != "" {
 				if username, ok := s.sessions.Validate(cookie.Value); ok {
+					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via session cookie", "path", safePath)
 					ctx := context.WithValue(r.Context(), userContextKey, username)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
@@ -82,11 +155,13 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 					return q.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE username = ?;", user).Scan(&storedHash)
 				})
 				if err == nil && CheckPassword(pass, storedHash) {
+					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via basic auth", "path", safePath)
 					ctx := context.WithValue(r.Context(), userContextKey, user)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
 				}
 			}
+			logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", safePath)
 			w.Header().Set("WWW-Authenticate", `Basic realm="AniList-Arr-Sync"`)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -97,6 +172,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", safePath)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]any{

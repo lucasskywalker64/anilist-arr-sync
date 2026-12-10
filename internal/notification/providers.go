@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
 const defaultRequestTimeout = 10 * time.Second
@@ -40,7 +42,7 @@ func NewDiscordProvider(rawURL string, client *http.Client) (*DiscordProvider, e
 	}
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, fmt.Errorf("invalid discord webhook URL: %q", rawURL)
+		return nil, errors.New("invalid discord webhook URL: expected http or https URL")
 	}
 
 	c := client
@@ -99,7 +101,7 @@ func NewWebhookProvider(rawURL string, headers map[string]string, client *http.C
 	}
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, fmt.Errorf("invalid webhook URL: %q", rawURL)
+		return nil, errors.New("invalid webhook URL: expected http or https URL")
 	}
 
 	c := client
@@ -174,7 +176,7 @@ func postJSON(
 	body []byte,
 	headers map[string]string,
 ) error {
-	reqCtx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
+	reqCtx, cancel := context.WithTimeout(logging.WithRedactedOutboundPath(ctx), defaultRequestTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -191,7 +193,7 @@ func postJSON(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("http request failed: %w", err)
+		return fmt.Errorf("http request failed: %s", logging.RedactError(err, true))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

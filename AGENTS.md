@@ -1,0 +1,29 @@
+## Agent skills
+
+### Issue tracker
+
+GitHub issues via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Standard five-label vocabulary. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout. See `docs/agents/domain.md`.
+
+### Build and test entrypoints
+
+Run Go builds, lint, and tests through `make` targets (`make build`, `make lint`, `make test`, `make go-test`) so `web/dist` is built before Go embeds it.
+
+### Git worktrees
+
+When working in a Git worktree, starting live dev servers, or running Windows installer or Docker targets, see `docs/agents/worktrees.md`.
+
+### Live E2E verification
+
+For booting a disposable built instance with local auth and initial setup completed, see `docs/agents/e2e.md`.
+
+### Local scratch notes
+
+Place any temporary local notes, plans, or scratch research in `docs/scratch/` (gitignored).

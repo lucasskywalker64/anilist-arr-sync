@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
 var (
@@ -140,7 +142,12 @@ func (c *Client) newRequest(ctx context.Context, method, endpoint string, body a
 		if err != nil {
 			return nil, fmt.Errorf("marshal request body: %w", err)
 		}
+		if logging.Component("servarr").Enabled(ctx, logging.LevelTrace) {
+			logging.Component("servarr").Log(ctx, logging.LevelTrace, "servarr request payload", "method", method, "endpoint", relPath, "payload", string(buf))
+		}
 		bodyReader = bytes.NewReader(buf)
+	} else if logging.Component("servarr").Enabled(ctx, logging.LevelTrace) {
+		logging.Component("servarr").Log(ctx, logging.LevelTrace, "servarr request", "method", method, "endpoint", relPath)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
@@ -189,6 +196,9 @@ func (c *Client) do(req *http.Request, target any) (*http.Response, error) {
 	case http.StatusUnauthorized:
 		return resp, ErrUnauthorized
 	default:
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			logging.Component("servarr").Warn("servarr API error", "method", req.Method, "endpoint", req.URL.Path, "status", resp.StatusCode)
+		}
 		return resp, &APIError{
 			StatusCode: resp.StatusCode,
 			Message:    bodyStr,

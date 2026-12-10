@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 )
 
@@ -111,7 +112,8 @@ type Config struct {
 	DeleteCompleted     bool    `xml:"DeleteCompleted"`
 	UnmonitorWatched    bool    `xml:"UnmonitorWatched"`
 	DeleteWatched       bool    `xml:"DeleteWatched"`
-	FirstRunDryRun      bool    `xml:"FirstRunDryRun"`
+	DeleteGraceMinutes  int     `xml:"DeleteGraceMinutes"`
+	DryRunMode          bool    `xml:"DryRunMode"`
 }
 
 // NewDefault returns a Config initialized with documented defaults.
@@ -179,7 +181,8 @@ func NewDefault() *Config {
 		DeleteCompleted:            false,
 		UnmonitorWatched:           false,
 		DeleteWatched:              false,
-		FirstRunDryRun:             true,
+		DeleteGraceMinutes:         60,
+		DryRunMode:                 false,
 	}
 }
 
@@ -276,6 +279,20 @@ func (c *Config) SyncConfigured() bool {
 		((c.SonarrURL != "" && c.SonarrAPIKey != "") || (c.RadarrURL != "" && c.RadarrAPIKey != ""))
 }
 
+// ValidateCompletedCleanupConflict rejects saving Completed in import lists while
+// Completed cleanup rules are enabled. Kept separate from Validate so existing
+// config.xml files can still start and fall back to cleanup-only resolution.
+func (c *Config) ValidateCompletedCleanupConflict() error {
+	if !c.UnmonitorCompleted && !c.DeleteCompleted {
+		return nil
+	}
+	if slices.Contains(anilist.ParseListStatuses(c.AniListTvStatus), anilist.StatusCompleted) ||
+		slices.Contains(anilist.ParseListStatuses(c.AniListMovieStatus), anilist.StatusCompleted) {
+		return errors.New("cannot select Completed in Series or Movie lists while Unmonitor Completed or Delete Completed Files is enabled")
+	}
+	return nil
+}
+
 // Validate verifies that all configuration values fall within allowable ranges and formats.
 func (c *Config) Validate() error {
 	var errs []error
@@ -325,15 +342,23 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	check(isValidLogLevel(c.LogLevel), "LogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.LogLevel)
-	check(isValidLogLevel(c.ConsoleLogLevel), "ConsoleLogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.ConsoleLogLevel)
+	if canonical, ok := logging.CanonicalLevel(c.LogLevel); ok {
+		c.LogLevel = canonical
+	} else {
+		check(false, "LogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.LogLevel)
+	}
+	if canonical, ok := logging.CanonicalLevel(c.ConsoleLogLevel); ok {
+		c.ConsoleLogLevel = canonical
+	} else {
+		check(false, "ConsoleLogLevel must be Trace, Debug, Info, Warn, or Error, got %q", c.ConsoleLogLevel)
+	}
 	check(c.LogSizeLimit > 0, "LogSizeLimit must be greater than 0, got %d", c.LogSizeLimit)
 	check(c.LogRotate >= 0, "LogRotate cannot be negative, got %d", c.LogRotate)
 
 	switch c.UpdateMechanism {
-	case "BuiltIn", "Docker", "Package":
+	case "BuiltIn", "Docker":
 	default:
-		check(false, "UpdateMechanism must be BuiltIn, Docker, or Package, got %q", c.UpdateMechanism)
+		check(false, "UpdateMechanism must be BuiltIn or Docker, got %q", c.UpdateMechanism)
 	}
 	check(c.UpdateBranch == "main" || c.UpdateBranch == "develop", "UpdateBranch must be main or develop, got %q", c.UpdateBranch)
 
@@ -387,6 +412,8 @@ func (c *Config) Validate() error {
 	check(c.BackupInterval > 0, "BackupInterval must be greater than 0, got %d", c.BackupInterval)
 	check(c.BackupInterval <= int((1<<63-1)/(24*time.Hour)), "BackupInterval exceeds maximum duration, got %d", c.BackupInterval)
 	check(c.DateToleranceDays >= 0, "DateToleranceDays cannot be negative, got %d", c.DateToleranceDays)
+	check(c.DeleteGraceMinutes >= 0, "DeleteGraceMinutes cannot be negative, got %d", c.DeleteGraceMinutes)
+	check(c.DeleteGraceMinutes <= int((1<<63-1)/time.Minute), "DeleteGraceMinutes exceeds maximum duration, got %d", c.DeleteGraceMinutes)
 	check(!math.IsNaN(c.ConfidenceThreshold) && c.ConfidenceThreshold >= 0.0 && c.ConfidenceThreshold <= 1.0, "ConfidenceThreshold must be between 0.0 and 1.0, got %f", c.ConfidenceThreshold)
 
 	if err := errors.Join(errs...); err != nil {
@@ -418,14 +445,4 @@ func (c *Config) ProxyURL() (*url.URL, error) {
 		proxyURL.User = url.UserPassword(c.ProxyUsername, c.ProxyPassword)
 	}
 	return proxyURL, nil
-}
-
-// isValidLogLevel checks whether the given log level string is supported.
-func isValidLogLevel(level string) bool {
-	switch strings.ToLower(level) {
-	case "trace", "debug", "info", "warn", "error":
-		return true
-	default:
-		return false
-	}
 }

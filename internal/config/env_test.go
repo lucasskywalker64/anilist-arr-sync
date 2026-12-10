@@ -92,7 +92,8 @@ func TestApplyEnv_Overrides(t *testing.T) {
 		"ANILIST_SYNC__SYNC__DELETECOMPLETED=true",
 		"ANILIST_SYNC__SYNC__UNMONITORWATCHED=true",
 		"ANILIST_SYNC__SYNC__DELETEWATCHED=true",
-		"ANILIST_SYNC__SYNC__FIRSTRUNDRYRUN=false",
+		"ANILIST_SYNC__SYNC__DELETEGRACEMINUTES=90",
+		"ANILIST_SYNC__SYNC__DRYRUNMODE=true",
 	}
 
 	if err := cfg.ApplyEnv(environ); err != nil {
@@ -125,10 +126,32 @@ func TestApplyEnv_Overrides(t *testing.T) {
 	check("DeleteCompleted", cfg.DeleteCompleted, true)
 	check("UnmonitorWatched", cfg.UnmonitorWatched, true)
 	check("DeleteWatched", cfg.DeleteWatched, true)
-	check("FirstRunDryRun", cfg.FirstRunDryRun, false)
+	check("DeleteGraceMinutes", cfg.DeleteGraceMinutes, 90)
+	check("DryRunMode", cfg.DryRunMode, true)
 
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("config after env overrides failed validation: %v", err)
+	}
+}
+
+func TestApplyEnv_DryRunModeLegacyAlias(t *testing.T) {
+	legacy := config.NewDefault()
+	if err := legacy.ApplyEnv([]string{"ANILIST_SYNC__SYNC__FIRSTRUNDRYRUN=true"}); err != nil {
+		t.Fatalf("unexpected error applying legacy env: %v", err)
+	}
+	if !legacy.DryRunMode {
+		t.Fatal("expected legacy ANILIST_SYNC__SYNC__FIRSTRUNDRYRUN=true to set DryRunMode=true")
+	}
+
+	canonicalFirst := config.NewDefault()
+	if err := canonicalFirst.ApplyEnv([]string{
+		"ANILIST_SYNC__SYNC__DRYRUNMODE=false",
+		"ANILIST_SYNC__SYNC__FIRSTRUNDRYRUN=true",
+	}); err != nil {
+		t.Fatalf("unexpected error applying both env vars: %v", err)
+	}
+	if canonicalFirst.DryRunMode {
+		t.Fatal("expected ANILIST_SYNC__SYNC__DRYRUNMODE to take precedence over ANILIST_SYNC__SYNC__FIRSTRUNDRYRUN regardless of order")
 	}
 }
 
