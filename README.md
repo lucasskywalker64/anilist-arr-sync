@@ -44,7 +44,8 @@ ignore a title you do not want to import.
 
 Use a dry run to inspect proposed additions and monitoring changes before sending
 them to Sonarr or Radarr. The staged preview lets you apply or reject individual
-actions. The first synchronization defaults to a dry run.
+actions. The setup wizard offers a one-time dry run after saving your settings,
+or you can enable persistent Dry Run Mode in Settings.
 
 [![Staged additions and monitoring changes with Apply and Reject controls](.github/images/staged-changes.png)](.github/images/staged-changes.png)
 
