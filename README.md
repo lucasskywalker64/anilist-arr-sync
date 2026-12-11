@@ -170,8 +170,9 @@ volumes:
 
 The image runs as uid 65532. Named volumes retain configuration, database, and
 backups; bind mounts must allow that uid to write to `/config`. Replace the
-container image to update. Use `:develop` to track pre-releases, or a version
-tag to pin a specific release. Stop and remove the container to uninstall it;
+container image to update. Use `:latest` for the highest stable version or
+`:develop` for the highest version across stable releases and release candidates.
+Use a version tag to pin a release. Stop and remove the container to uninstall it;
 remove its persistent volume separately only when you intend to delete its data.
 
 For a portable installation, stop the application and delete its executable to
