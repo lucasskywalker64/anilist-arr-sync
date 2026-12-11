@@ -90,7 +90,7 @@ jobs:
             needs.validate-published.outputs.publish_dockerhub == 'true')))
     runs-on: ubuntu-latest
     concurrency:
-      group: release-containers-${{ inputs.mode != '' && inputs.mode || 'production' }}
+      group: release-containers
       cancel-in-progress: false
       queue: max
     permissions:
@@ -162,38 +162,28 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           set -euo pipefail
-          if [ "$RELEASE_MODE" = prerelease ]; then
-            channel_tag=develop
-          elif [ "$RELEASE_MODE" = production ]; then
-            channel_tag=latest
-          else
-            echo 'Container publication requires production or prerelease mode' >&2
-            exit 1
-          fi
-          move_channel=$(git ls-remote --tags --refs origin 'refs/tags/v*' | python3 packaging/release.py check-channel-tag)
-          if [ "$move_channel" != true ] && [ "$move_channel" != false ]; then
-            echo "Unexpected channel tag decision: $move_channel" >&2
-            exit 1
-          fi
-          tags=()
+          channels=$(git ls-remote --tags --refs origin 'refs/tags/v*' | python3 packaging/release.py channel-tags)
+          case "$RELEASE_MODE:$channels" in
+            production:|production:latest|production:"latest develop"|prerelease:|prerelease:develop) ;;
+            *) echo "Unexpected channel tags for $RELEASE_MODE: $channels" >&2; exit 1 ;;
+          esac
+          read -r -a image_tags <<< "$RELEASE_VERSION $channels"
+          repositories=()
           if [ "$PUBLISH_GHCR" = true ]; then
-            tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$RELEASE_VERSION")
-            if [ "$move_channel" = true ]; then
-              tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$channel_tag")
-            fi
+            repositories+=(ghcr.io/lucasskywalker64/anilist-arr-sync)
           fi
           if [ "$PUBLISH_DOCKERHUB" = true ]; then
             test -n "$DOCKERHUB_USERNAME" || { echo 'DOCKERHUB_USERNAME is required' >&2; exit 1; }
-            tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$RELEASE_VERSION")
-            if [ "$move_channel" = true ]; then
-              tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$channel_tag")
-            fi
+            repositories+=("$DOCKERHUB_USERNAME/anilist-arr-sync")
           fi
-          if [ "$move_channel" = false ]; then
-            echo "Skipping :$channel_tag update because a newer release tag exists; publishing :$RELEASE_VERSION only."
-          fi
-          if [ "${#tags[@]}" -eq 0 ]; then
+          if [ "${#repositories[@]}" -eq 0 ]; then
             echo 'At least one container registry must be enabled' >&2
             exit 1
           fi
+          tags=()
+          for repository in "${repositories[@]}"; do
+            for tag in "${image_tags[@]}"; do
+              tags+=(--tag "$repository:$tag")
+            done
+          done
           docker buildx build --platform linux/amd64,linux/arm64 --push "${tags[@]}" --label "org.opencontainers.image.revision=$RELEASE_COMMIT" --label "org.opencontainers.image.version=$RELEASE_VERSION" .release/container
