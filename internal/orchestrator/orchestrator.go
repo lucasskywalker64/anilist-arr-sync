@@ -1059,9 +1059,13 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		}
 	}
 	subSeasonNum := extractSubSeasonNumber(titles...)
+	wholeSeason := res.WholeSeason
+	if !wholeSeason && len(overrideEpisodeIDs) == 0 && entry.Media.Episodes != nil {
+		wholeSeason = coversWholeSplitSeason(episodes, targetSeason, subSeasonNum, *entry.Media.Episodes, startDate, tolerance)
+	}
 	var sliceEpisodeIDs []int
 	var isSplitCour bool
-	if !res.WholeSeason {
+	if !wholeSeason {
 		sliceEpisodeIDs, isSplitCour = FindSubSeasonEpisodeSlice(episodes, targetSeason, subSeasonNum, startDate, tolerance)
 	}
 	if len(overrideEpisodeIDs) > 0 {
@@ -1082,7 +1086,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 			return dispatchOutcome{shouldUpsert: false}
 		}
 	}
-	if hasManagedTag && !res.WholeSeason && !isSplitCour && (subSeasonNum > 0 || hasMidseasonBoundary(episodes, targetSeason)) && hasActiveCleanup {
+	if hasManagedTag && !wholeSeason && !isSplitCour && (subSeasonNum > 0 || hasMidseasonBoundary(episodes, targetSeason)) && hasActiveCleanup {
 		report.Errors = append(report.Errors, fmt.Sprintf("unresolved cour boundary for series %d season %d", series.ID, targetSeason))
 		return dispatchOutcome{shouldUpsert: false}
 	}
@@ -1355,6 +1359,11 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 
 	// Watched episode unmonitoring and file deletion (pruning)
 	var watchedCount int
+	var watchedEpisodes []servarr.Episode
+	if (entry.Status == "" || entry.Status == anilist.StatusCurrent) && entry.Progress > 0 && (o.cfg.UnmonitorWatched || o.cfg.DeleteWatched) {
+		watchedEpisodes = watchedEpisodeSlice(candidateEpisodes, entry.Progress)
+		watchedCount = len(watchedEpisodes)
+	}
 	if searchAfterPruning && len(candidateEpisodes) == 0 {
 		return dispatchOutcome{}
 	}
@@ -1362,34 +1371,29 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		report.Errors = append(report.Errors, fmt.Sprintf("cannot prune new series %d before search: missing managed tag", series.ID))
 		return dispatchOutcome{shouldUpsert: false}
 	}
-	if hasManagedTag && (entry.Status == "" || entry.Status == anilist.StatusCurrent) && entry.Progress > 0 && (o.cfg.UnmonitorWatched || o.cfg.DeleteWatched) {
-		watchedEpisodes := watchedEpisodeSlice(candidateEpisodes, entry.Progress)
-		watchedCount = len(watchedEpisodes)
+	if hasManagedTag && watchedCount > 0 {
+		scope := watchedCleanupScope{
+			dryRun:          dryRun,
+			series:          series,
+			episodes:        episodes,
+			watchedEpisodes: watchedEpisodes,
+			entry:           entry,
+			title:           title,
+			targetSeason:    targetSeason,
+			episodeOverride: episodeOverride,
+			report:          report,
+		}
 
-		if watchedCount > 0 {
-			scope := watchedCleanupScope{
-				dryRun:          dryRun,
-				series:          series,
-				episodes:        episodes,
-				watchedEpisodes: watchedEpisodes,
-				entry:           entry,
-				title:           title,
-				targetSeason:    targetSeason,
-				episodeOverride: episodeOverride,
-				report:          report,
+		// Step 1: Unmonitor watched episodes if enabled
+		if o.cfg.UnmonitorWatched {
+			if !o.unmonitorWatchedEpisodes(ctx, scope) {
+				return dispatchOutcome{shouldUpsert: false}
 			}
+		}
 
-			// Step 1: Unmonitor watched episodes if enabled
-			if o.cfg.UnmonitorWatched {
-				if !o.unmonitorWatchedEpisodes(ctx, scope) {
-					return dispatchOutcome{shouldUpsert: false}
-				}
-			}
-
-			// Step 2: Delete episode files if enabled (after unmonitoring)
-			if o.cfg.DeleteWatched {
-				o.deleteWatchedEpisodes(ctx, scope, o.cfg.UnmonitorWatched)
-			}
+		// Step 2: Delete episode files if enabled (after unmonitoring)
+		if o.cfg.DeleteWatched {
+			o.deleteWatchedEpisodes(ctx, scope, o.cfg.UnmonitorWatched)
 		}
 	}
 
@@ -1486,12 +1490,12 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 				})
 			}
 			if o.cfg.SonarrSearchOnAdd {
-				if len(overrideEpisodeIDs) > 0 || (o.cfg.UnmonitorWatched && watchedCount > 0) {
-					if err := o.searchUnwatchedEpisodes(ctx, candidateEpisodes, watchedCount); err != nil {
-						report.Errors = append(report.Errors, fmt.Sprintf("search unwatched episodes: %v", err))
-					}
-				} else {
-					_, _ = o.sonarr.SearchSeason(ctx, series.ID, targetSeason)
+				searchWatched := 0
+				if o.cfg.UnmonitorWatched {
+					searchWatched = watchedCount
+				}
+				if err := o.searchUnwatchedEpisodes(ctx, candidateEpisodes, searchWatched); err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("search unwatched episodes: %v", err))
 				}
 			}
 			return dispatchOutcome{monitoredStatus: "MONITORED", season: targetSeason, shouldUpsert: true}

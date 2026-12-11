@@ -5,6 +5,25 @@ All notable changes to AniList-Arr-Sync are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.1] - 2026-12-11
+
+Patch release fixing Sonarr episode monitoring and search scoping for untagged
+series with existing watch progress and full-season multi-cour AniList entries.
+
+### Fixed
+
+- Preserved watched-episode progress during additive Sonarr monitoring on
+  untagged series so already-watched episodes are not re-monitored when
+  `UnmonitorWatched` is enabled.
+- Recognized multi-cour Sonarr seasons spanned by a single full-season AniList
+  entry (without `Part` or `Cour` markers) as whole-season instead of slicing
+  to cour 1, fixing both monitoring and post-midseason watched/completed
+  cleanup.
+- Scoped episode-level Sonarr monitoring searches to `EpisodeSearch` instead of
+  falling back to `SeasonSearch` on split-cour slices.
+
+**Full Changelog**: https://github.com/lucasskywalker64/anilist-arr-sync/compare/v1.1.0...v1.1.1
+
 ## [v1.1.0] - 2026-12-10
 
 Major feature and reliability update adding item-level Activity History,
@@ -102,5 +121,6 @@ Initial stable release of AniList-Arr-Sync.
   installer with service and console-free tray modes (plus optional app-data
   removal during uninstall), and Linux container images.
 
+[v1.1.1]: https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.1.1
 [v1.1.0]: https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.1.0
 [v1.0.1]: https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.0.1
