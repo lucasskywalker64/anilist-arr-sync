@@ -38,18 +38,7 @@ func scopedEpisodeFileIDs(episodes []servarr.Episode, episodeIDs []int) []int {
 	return fileIDs
 }
 
-// FindSubSeasonEpisodeSlice partitions the episodes of targetSeason into sub-season slices
-// based on Sonarr's midseason finale indicators. If the season is split into multiple parts,
-// it selects the slice corresponding to subSeasonNumber (1-indexed) or matching startDate
-// within tolerance.
-// Returns the episode IDs in the matching slice and true if a split-cour slice was identified.
-func FindSubSeasonEpisodeSlice(
-	episodes []servarr.Episode,
-	targetSeason int,
-	subSeasonNumber int,
-	startDate time.Time,
-	tolerance time.Duration,
-) ([]int, bool) {
+func partitionSeasonEpisodes(episodes []servarr.Episode, targetSeason int) ([]servarr.Episode, [][]servarr.Episode, bool) {
 	var seasonEps []servarr.Episode
 	for _, ep := range episodes {
 		if ep.SeasonNumber == targetSeason {
@@ -57,7 +46,7 @@ func FindSubSeasonEpisodeSlice(
 		}
 	}
 	if len(seasonEps) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 
 	sort.Slice(seasonEps, func(i, j int) bool {
@@ -78,6 +67,69 @@ func FindSubSeasonEpisodeSlice(
 	}
 	if len(currentSlice) > 0 {
 		slices = append(slices, currentSlice)
+	}
+	return seasonEps, slices, hasMidseason
+}
+
+func slicePremiereMatches(sl []servarr.Episode, startDate time.Time, tolerance time.Duration) bool {
+	if tolerance <= 0 {
+		tolerance = 14 * 24 * time.Hour
+	}
+	var premiere time.Time
+	for _, ep := range sl {
+		if d, ok := ep.PremiereDate(); ok && !d.IsZero() {
+			premiere = d
+			break
+		}
+	}
+	if premiere.IsZero() {
+		return false
+	}
+	diff := startDate.Sub(premiere)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= tolerance
+}
+
+// coversWholeSplitSeason reports whether an AniList entry without an explicit
+// Part/Cour marker spans the full Sonarr season despite midseason finale markers.
+func coversWholeSplitSeason(
+	episodes []servarr.Episode,
+	targetSeason int,
+	subSeasonNumber int,
+	mediaEpisodes int,
+	startDate time.Time,
+	tolerance time.Duration,
+) bool {
+	if subSeasonNumber > 0 || mediaEpisodes <= 0 {
+		return false
+	}
+	seasonEps, slices, _ := partitionSeasonEpisodes(episodes, targetSeason)
+	if len(slices) <= 1 || mediaEpisodes < len(seasonEps) {
+		return false
+	}
+	if !startDate.IsZero() && !slicePremiereMatches(slices[0], startDate, tolerance) {
+		return false
+	}
+	return true
+}
+
+// FindSubSeasonEpisodeSlice partitions the episodes of targetSeason into sub-season slices
+// based on Sonarr's midseason finale indicators. If the season is split into multiple parts,
+// it selects the slice corresponding to subSeasonNumber (1-indexed) or matching startDate
+// within tolerance.
+// Returns the episode IDs in the matching slice and true if a split-cour slice was identified.
+func FindSubSeasonEpisodeSlice(
+	episodes []servarr.Episode,
+	targetSeason int,
+	subSeasonNumber int,
+	startDate time.Time,
+	tolerance time.Duration,
+) ([]int, bool) {
+	_, slices, hasMidseason := partitionSeasonEpisodes(episodes, targetSeason)
+	if len(slices) == 0 {
+		return nil, false
 	}
 
 	// If there is only one slice and no midseason finale, this season has no midseason split
@@ -100,27 +152,8 @@ func FindSubSeasonEpisodeSlice(
 
 	// Match by air date against slice premieres
 	if !startDate.IsZero() {
-		if tolerance <= 0 {
-			tolerance = 14 * 24 * time.Hour
-		}
-
 		for _, sl := range slices {
-			var premiere time.Time
-			for _, ep := range sl {
-				if d, ok := ep.PremiereDate(); ok && !d.IsZero() {
-					premiere = d
-					break
-				}
-			}
-			if premiere.IsZero() {
-				continue
-			}
-
-			diff := startDate.Sub(premiere)
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= tolerance {
+			if slicePremiereMatches(sl, startDate, tolerance) {
 				ids := make([]int, len(sl))
 				for i, ep := range sl {
 					ids[i] = ep.ID

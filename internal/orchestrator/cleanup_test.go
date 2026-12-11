@@ -25,6 +25,8 @@ type cleanupLibrary struct {
 	episodes      []servarr.Episode
 	movie         servarr.Movie
 	calls         []string
+	commandNames  []string
+	commandEpIDs  [][]int
 	failUnmonitor bool
 	failTags      bool
 	newSeries     bool
@@ -131,9 +133,12 @@ func newCleanupTest(t *testing.T) (*Orchestrator, *cleanupLibrary) {
 			_ = json.NewEncoder(w).Encode(library.movie)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
 			var body struct {
-				EpisodeIDs []int `json:"episodeIds"`
+				Name       string `json:"name"`
+				EpisodeIDs []int  `json:"episodeIds"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			library.commandNames = append(library.commandNames, body.Name)
+			library.commandEpIDs = append(library.commandEpIDs, body.EpisodeIDs)
 			for _, id := range body.EpisodeIDs {
 				if id == 1 {
 					t.Error("search includes watched episode")
@@ -347,6 +352,271 @@ func TestExtractSubSeasonNumber(t *testing.T) {
 		if got := extractSubSeasonNumber(tc.title); got != tc.want {
 			t.Errorf("extractSubSeasonNumber(%q) = %d, want %d", tc.title, got, tc.want)
 		}
+	}
+}
+
+func makeSplitSeasonEpisodes(total, midseasonAt int, monitoredFrom int) []servarr.Episode {
+	base := time.Date(2024, 4, 2, 0, 0, 0, 0, time.UTC)
+	eps := make([]servarr.Episode, total)
+	for i := range total {
+		epNum := i + 1
+		finale := ""
+		switch epNum {
+		case midseasonAt:
+			finale = "midseason"
+		case total:
+			finale = "season"
+		}
+		eps[i] = servarr.Episode{
+			ID:            1000 + epNum,
+			SeriesID:      1,
+			SeasonNumber:  1,
+			EpisodeNumber: epNum,
+			AirDate:       base.AddDate(0, 0, i*7).Format("2006-01-02"),
+			FinaleType:    finale,
+			Monitored:     epNum >= monitoredFrom,
+			HasFile:       epNum >= monitoredFrom,
+			EpisodeFileID: 2000 + epNum,
+		}
+		if !eps[i].HasFile {
+			eps[i].EpisodeFileID = 0
+		}
+	}
+	return eps
+}
+
+func TestAdditive_UntaggedSeriesRespectsWatchedProgress(t *testing.T) {
+	t.Run("does not re-monitor watched episodes or search season on untagged full-season entry", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorWatched = true
+		o.cfg.SonarrSearchOnAdd = true
+		lib.series.Tags = nil
+		lib.series.Seasons = []servarr.Season{{SeasonNumber: 1, Monitored: true}}
+		lib.episodes = makeSplitSeasonEpisodes(25, 13, 12)
+
+		epCount := 25
+		year, month, day := 2024, 4, 2
+		entry := anilist.MediaListEntry{
+			Status:   anilist.StatusCurrent,
+			Progress: 11,
+			Media: anilist.Media{
+				ID:        145728,
+				Format:    "TV",
+				Episodes:  &epCount,
+				StartDate: anilist.Date{Year: &year, Month: &month, Day: &day},
+				Title:     anilist.MediaTitle{Romaji: "Ookami to Koushinryou: MERCHANT MEETS THE WISE WOLF"},
+			},
+		}
+		report := &SyncReport{}
+		out := o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(report.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", report.Errors)
+		}
+		if len(lib.calls) != 0 {
+			t.Fatalf("expected no Sonarr mutations for already-monitored unwatched episodes, got calls=%v commands=%v", lib.calls, lib.commandNames)
+		}
+		if !out.shouldUpsert || out.monitoredStatus != "MONITORED" {
+			t.Fatalf("unexpected outcome: %+v", out)
+		}
+		for i := range 11 {
+			if lib.episodes[i].Monitored {
+				t.Fatalf("watched episode %d was re-monitored", i+1)
+			}
+		}
+	})
+
+	t.Run("monitors only unwatched episodes and runs EpisodeSearch on untagged unmonitored season", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorWatched = true
+		o.cfg.SonarrSearchOnAdd = true
+		lib.series.Tags = nil
+		lib.series.Seasons = []servarr.Season{{SeasonNumber: 1, Monitored: false}}
+		lib.episodes = makeSplitSeasonEpisodes(25, 13, 99) // none monitored, none have files
+
+		epCount := 25
+		year, month, day := 2024, 4, 2
+		entry := anilist.MediaListEntry{
+			Status:   anilist.StatusCurrent,
+			Progress: 11,
+			Media: anilist.Media{
+				ID:        145728,
+				Format:    "TV",
+				Episodes:  &epCount,
+				StartDate: anilist.Date{Year: &year, Month: &month, Day: &day},
+				Title:     anilist.MediaTitle{Romaji: "Ookami to Koushinryou: MERCHANT MEETS THE WISE WOLF"},
+			},
+		}
+		report := &SyncReport{}
+		o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(report.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", report.Errors)
+		}
+		for i, ep := range lib.episodes {
+			wantMon := i >= 11
+			if ep.Monitored != wantMon {
+				t.Fatalf("episode %d monitored=%v, want %v", ep.EpisodeNumber, ep.Monitored, wantMon)
+			}
+		}
+		if !reflect.DeepEqual(lib.commandNames, []string{"EpisodeSearch"}) {
+			t.Fatalf("commands = %v, want [EpisodeSearch]", lib.commandNames)
+		}
+		if len(lib.commandEpIDs) != 1 || len(lib.commandEpIDs[0]) != 14 || lib.commandEpIDs[0][0] != 1012 {
+			t.Fatalf("EpisodeSearch ids = %v, want 14 unwatched episodes starting at 1012", lib.commandEpIDs)
+		}
+	})
+}
+
+func TestCleanup_WholeSeasonEntryWithMidseasonFinale(t *testing.T) {
+	t.Run("watched pruning crosses midseason boundary when AniList entry spans full season", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorWatched = true
+		lib.episodes = makeSplitSeasonEpisodes(25, 13, 1)
+
+		epCount := 25
+		year, month, day := 2024, 4, 2
+		entry := anilist.MediaListEntry{
+			Status:   anilist.StatusCurrent,
+			Progress: 20,
+			Media: anilist.Media{
+				ID:        145728,
+				Format:    "TV",
+				Episodes:  &epCount,
+				StartDate: anilist.Date{Year: &year, Month: &month, Day: &day},
+				Title:     anilist.MediaTitle{Romaji: "Ookami to Koushinryou: MERCHANT MEETS THE WISE WOLF"},
+			},
+		}
+		report := &SyncReport{}
+		o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(report.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", report.Errors)
+		}
+		for i, ep := range lib.episodes {
+			wantMon := i >= 20
+			if ep.Monitored != wantMon {
+				t.Fatalf("episode %d monitored=%v, want %v", ep.EpisodeNumber, ep.Monitored, wantMon)
+			}
+		}
+	})
+
+	t.Run("completed cleanup unmonitors entire season without unresolved cour error", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorCompleted = true
+		lib.episodes = makeSplitSeasonEpisodes(25, 13, 1)
+
+		epCount := 25
+		year, month, day := 2024, 4, 2
+		entry := anilist.MediaListEntry{
+			Status:   anilist.StatusCompleted,
+			Progress: 25,
+			Media: anilist.Media{
+				ID:        145728,
+				Format:    "TV",
+				Episodes:  &epCount,
+				StartDate: anilist.Date{Year: &year, Month: &month, Day: &day},
+				Title:     anilist.MediaTitle{Romaji: "Ookami to Koushinryou: MERCHANT MEETS THE WISE WOLF"},
+			},
+		}
+		report := &SyncReport{}
+		out := o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(report.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", report.Errors)
+		}
+		if !out.shouldUpsert || out.monitoredStatus != "UNMONITORED" {
+			t.Fatalf("unexpected outcome: %+v", out)
+		}
+		for _, ep := range lib.episodes {
+			if ep.Monitored {
+				t.Fatalf("episode %d still monitored after full-season completion", ep.EpisodeNumber)
+			}
+		}
+	})
+
+	t.Run("single-cour AniList entry with 13 episodes still slices cour 1 only", func(t *testing.T) {
+		o, lib := newCleanupTest(t)
+		o.cfg.UnmonitorCompleted = true
+		lib.episodes = makeSplitSeasonEpisodes(25, 13, 1)
+
+		epCount := 13
+		year, month, day := 2024, 4, 2
+		entry := anilist.MediaListEntry{
+			Status:   anilist.StatusCompleted,
+			Progress: 13,
+			Media: anilist.Media{
+				ID:        145729,
+				Format:    "TV",
+				Episodes:  &epCount,
+				StartDate: anilist.Date{Year: &year, Month: &month, Day: &day},
+				Title:     anilist.MediaTitle{Romaji: "Split Cour Show"},
+			},
+		}
+		report := &SyncReport{}
+		o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+		if len(report.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", report.Errors)
+		}
+		for i, ep := range lib.episodes {
+			wantMon := i >= 13
+			if ep.Monitored != wantMon {
+				t.Fatalf("episode %d monitored=%v, want %v", ep.EpisodeNumber, ep.Monitored, wantMon)
+			}
+		}
+	})
+}
+
+func TestAdditive_SplitCourMonitoringUsesEpisodeSearch(t *testing.T) {
+	o, lib := newCleanupTest(t)
+	o.cfg.SonarrSearchOnAdd = true
+	lib.episodes = []servarr.Episode{
+		{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2024-04-02", FinaleType: "midseason", Monitored: true, HasFile: true, EpisodeFileID: 201},
+		{ID: 102, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2024-07-02", FinaleType: "season", Monitored: false, HasFile: false},
+	}
+	entry := anilist.MediaListEntry{
+		Status:   anilist.StatusCurrent,
+		Progress: 0,
+		Media:    anilist.Media{ID: 200, Format: "TV", Title: anilist.MediaTitle{Romaji: "Anime Part 2"}},
+	}
+	report := &SyncReport{}
+	o.dispatchSonarr(context.Background(), entry, &resolver.Result{TargetID: 10, TVDBSeason: 1}, report)
+	if len(report.Errors) != 0 {
+		t.Fatalf("unexpected errors: %v", report.Errors)
+	}
+	if !reflect.DeepEqual(lib.commandNames, []string{"EpisodeSearch"}) {
+		t.Fatalf("commands = %v, want [EpisodeSearch]", lib.commandNames)
+	}
+	if !reflect.DeepEqual(lib.commandEpIDs, [][]int{{102}}) {
+		t.Fatalf("EpisodeSearch ids = %v, want [[102]]", lib.commandEpIDs)
+	}
+}
+
+func TestCoversWholeSplitSeason(t *testing.T) {
+	split25 := makeSplitSeasonEpisodes(25, 13, 1)
+	trailing12 := makeSplitSeasonEpisodes(12, 12, 1)
+	premiere := time.Date(2024, 4, 2, 0, 0, 0, 0, time.UTC)
+	cour2Premiere := time.Date(2024, 7, 2, 0, 0, 0, 0, time.UTC)
+	tol := 14 * 24 * time.Hour
+
+	cases := []struct {
+		name          string
+		episodes      []servarr.Episode
+		subSeasonNum  int
+		mediaEpisodes int
+		startDate     time.Time
+		want          bool
+	}{
+		{"matches 25-ep entry on 13+12 season", split25, 0, 25, premiere, true},
+		{"matches with zero startDate when counts match", split25, 0, 25, time.Time{}, true},
+		{"rejects single-cour episode count", split25, 0, 13, premiere, false},
+		{"rejects explicit Part 1 marker", split25, 1, 25, premiere, false},
+		{"rejects cour 2 start date", split25, 0, 25, cour2Premiere, false},
+		{"rejects trailing midseason single-slice season", trailing12, 0, 12, premiere, false},
+		{"rejects unknown episode count", split25, 0, 0, premiere, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := coversWholeSplitSeason(tc.episodes, 1, tc.subSeasonNum, tc.mediaEpisodes, tc.startDate, tol); got != tc.want {
+				t.Fatalf("coversWholeSplitSeason() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
