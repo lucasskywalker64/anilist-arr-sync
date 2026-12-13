@@ -457,7 +457,7 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 					report.Errors = append(report.Errors, fmt.Sprintf("upsert synced media %d: %v", entry.Media.ID, err))
 				}
 			}
-			if !outcome.failed && len(report.Errors) == errBefore {
+			if !outcome.failed && !outcome.skipped && len(report.Errors) == errBefore {
 				succeededDispatches++
 			}
 		case "SONARR":
@@ -472,7 +472,7 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 					report.Errors = append(report.Errors, fmt.Sprintf("upsert synced media %d: %v", entry.Media.ID, err))
 				}
 			}
-			if !outcome.failed && len(report.Errors) == errBefore {
+			if !outcome.failed && !outcome.skipped && len(report.Errors) == errBefore {
 				succeededDispatches++
 			}
 		}
@@ -551,11 +551,12 @@ type dispatchOutcome struct {
 	shouldUpsert          bool
 	pendingSonarrFollowup bool
 	failed                bool
+	skipped               bool
 }
 
 func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport) dispatchOutcome {
 	if o.radarr == nil {
-		return dispatchOutcome{shouldUpsert: false}
+		return dispatchOutcome{shouldUpsert: false, skipped: true}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -842,7 +843,7 @@ func (o *Orchestrator) dispatchSonarr(ctx context.Context, entry anilist.MediaLi
 
 func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport, dryRun, searchAfterPruning bool) (outcome dispatchOutcome) {
 	if o.sonarr == nil {
-		return dispatchOutcome{shouldUpsert: false}
+		return dispatchOutcome{shouldUpsert: false, skipped: true}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -865,7 +866,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		report.Errors = append(report.Errors, err.Error())
 		return dispatchOutcome{}
 	} else if blocked {
-		return dispatchOutcome{}
+		return dispatchOutcome{skipped: true}
 	}
 	series, alreadyReported, lookupErr := o.lookupLocalSeries(ctx, res.TargetID)
 	if lookupErr != nil && !errors.Is(lookupErr, servarr.ErrNotFound) {
@@ -980,7 +981,10 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 			report.Errors = append(report.Errors, fmt.Sprintf("add series %q: %v", title, addErr))
 			return dispatchOutcome{shouldUpsert: false}
 		}
-		o.cache.markSeriesAdded(series)
+		o.cache.putSeries(series)
+		if series != nil {
+			o.cache.invalidateEpisodes(series.ID)
+		}
 
 		monitoredStatus := "UNMONITORED"
 		if monitorOnAdd {

@@ -27,7 +27,6 @@ type syncCache struct {
 
 	seriesMetadata   map[int]cachedSeriesMetadata
 	episodesBySeries map[int][]servarr.Episode
-	addedSeriesIDs   map[int]bool
 	tagsByService    map[*servarr.Client][]servarr.Tag
 }
 
@@ -37,7 +36,6 @@ func newSyncCache() *syncCache {
 		moviesByTMDB:     make(map[int]servarr.Movie),
 		seriesMetadata:   make(map[int]cachedSeriesMetadata),
 		episodesBySeries: make(map[int][]servarr.Episode),
-		addedSeriesIDs:   make(map[int]bool),
 		tagsByService:    make(map[*servarr.Client][]servarr.Tag),
 	}
 }
@@ -68,17 +66,6 @@ func (c *syncCache) putSeries(s *servarr.Series) {
 		return
 	}
 	c.seriesByTVDB[s.TVDBID] = *cloneSeries(*s)
-}
-
-func (c *syncCache) markSeriesAdded(s *servarr.Series) {
-	if c == nil || s == nil {
-		return
-	}
-	c.putSeries(s)
-	if s.ID > 0 {
-		c.addedSeriesIDs[s.ID] = true
-		delete(c.episodesBySeries, s.ID)
-	}
 }
 
 func (c *syncCache) invalidateEpisodes(seriesID int) {
@@ -196,7 +183,7 @@ func (o *Orchestrator) getEpisodes(ctx context.Context, seriesID int) ([]servarr
 	if err != nil {
 		return nil, err
 	}
-	if o.cache != nil && (!o.cache.addedSeriesIDs[seriesID] || len(episodes) > 0) {
+	if o.cache != nil && len(episodes) > 0 {
 		o.cache.episodesBySeries[seriesID] = slices.Clone(episodes)
 	}
 	return episodes, nil

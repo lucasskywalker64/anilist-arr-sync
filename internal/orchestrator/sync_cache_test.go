@@ -590,6 +590,82 @@ func TestSync_DoesNotCacheEmptyEpisodesForSeriesAddedInSameRun(t *testing.T) {
 	}
 }
 
+func TestSync_DoesNotCacheEmptyEpisodesForPreExistingSeries(t *testing.T) {
+	db := setupTestDB(t)
+	err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1461, 'SERIES', 72222, '1')`,
+			`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1462, 'SERIES', 72222, '2')`,
+			`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1463, 'SERIES', 72222, '2')`,
+		}
+		for _, s := range stmts {
+			if _, execErr := tx.ExecContext(ctx, s); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed mappings: %v", err)
+	}
+
+	entries := []anilist.MediaListEntry{
+		{ID: 1, Status: anilist.StatusCompleted, Media: anilist.Media{ID: 1461, Format: "TV", Title: anilist.MediaTitle{Romaji: "PreExisting S1"}}},
+		{ID: 2, Status: anilist.StatusCompleted, Media: anilist.Media{ID: 1462, Format: "TV", Title: anilist.MediaTitle{Romaji: "PreExisting S2a"}}},
+		{ID: 3, Status: anilist.StatusCompleted, Media: anilist.Media{ID: 1463, Format: "TV", Title: anilist.MediaTitle{Romaji: "PreExisting S2b"}}},
+	}
+
+	var epCalls atomic.Int32
+	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
+			_ = json.NewEncoder(w).Encode([]servarr.Series{{
+				ID:        72,
+				TVDBID:    72222,
+				Title:     "PreExisting Show",
+				Monitored: true,
+				Seasons: []servarr.Season{
+					{SeasonNumber: 1, Monitored: false},
+					{SeasonNumber: 2, Monitored: false},
+				},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
+			n := epCalls.Add(1)
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode([]servarr.Episode{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]servarr.Episode{
+				{ID: 1, SeriesID: 72, SeasonNumber: 2, EpisodeNumber: 1, Monitored: false},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sonarrSrv.Close()
+
+	alSrv := setupMockAniList(t, entries)
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "testuser"
+	cfg.AniListTvStatus = "CURRENT,COMPLETED"
+
+	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
+	orc := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL), sonarrClient, nil)
+
+	report, err := orc.Sync(context.Background(), orchestrator.TriggerScheduled)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if report.Status != orchestrator.SyncStatusSuccess {
+		t.Fatalf("expected SUCCESS, got %s (errors: %v)", report.Status, report.Errors)
+	}
+	// Call 1 returned [] (must NOT be cached); call 2 returned non-empty episodes and IS cached for entry 3.
+	if got := epCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 episode fetches (empty result not cached, non-empty cached), got %d", got)
+	}
+}
+
 func TestSync_BulkFetchLazyAndLatchesFailure(t *testing.T) {
 	t.Run("sonarr down with no radarr items latches error and reports FAILED", func(t *testing.T) {
 		db := setupTestDB(t)
@@ -713,6 +789,55 @@ func TestSync_BulkFetchLazyAndLatchesFailure(t *testing.T) {
 		}
 		if report.Status != orchestrator.SyncStatusPartial {
 			t.Fatalf("expected PARTIAL when Radarr succeeded and Sonarr failed, got %s", report.Status)
+		}
+	})
+
+	t.Run("sonarr down with unconfigured radarr and review-blocked series still reports FAILED", func(t *testing.T) {
+		db := setupTestDB(t)
+		err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+			stmts := []string{
+				`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1700, 'SERIES', 52000, '1')`,
+				`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1701, 'SERIES', 52001, '1')`,
+				`INSERT INTO mapping_overrides (anilist_id, media_type, tmdb_id) VALUES (1702, 'MOVIE', 62000)`,
+				`INSERT INTO review_queue (id, anilist_id, title_romaji, media_type, reason, candidates_json, status) VALUES (99, 1799, 'Blocked', 'SERIES', 'UNMAPPED', '[]', 'PENDING')`,
+				`INSERT INTO review_preparations (review_id, endpoint, tvdb_id, series_id, token, created) VALUES (99, 'http://sonarr.local', 52001, 0, 'tok', 1)`,
+			}
+			for _, s := range stmts {
+				if _, e := tx.ExecContext(ctx, s); e != nil {
+					return e
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("seed mappings: %v", err)
+		}
+
+		entries := []anilist.MediaListEntry{
+			{ID: 1, Status: anilist.StatusCurrent, Media: anilist.Media{ID: 1700, Format: "TV", Title: anilist.MediaTitle{Romaji: "S1"}}},
+			{ID: 2, Status: anilist.StatusCurrent, Media: anilist.Media{ID: 1701, Format: "TV", Title: anilist.MediaTitle{Romaji: "S2 Blocked"}}},
+			{ID: 3, Status: anilist.StatusCurrent, Media: anilist.Media{ID: 1702, Format: "MOVIE", Title: anilist.MediaTitle{Romaji: "M1 Unconfigured Radarr"}}},
+		}
+
+		sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "sonarr down", http.StatusInternalServerError)
+		}))
+		defer sonarrSrv.Close()
+
+		alSrv := setupMockAniList(t, entries)
+		cfg := config.NewDefault()
+		cfg.AniListUsername = "testuser"
+
+		sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
+		// Radarr client is nil (Sonarr-only setup).
+		orc := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL), sonarrClient, nil)
+
+		report, err := orc.Sync(context.Background(), orchestrator.TriggerScheduled)
+		if err != nil {
+			t.Fatalf("Sync returned err: %v", err)
+		}
+		if report.Status != orchestrator.SyncStatusFailed {
+			t.Fatalf("expected FAILED when only non-skipped dispatch failed, got %s", report.Status)
 		}
 	})
 }
