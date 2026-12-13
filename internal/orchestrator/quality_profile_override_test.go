@@ -53,7 +53,7 @@ func TestSync_QualityProfileOverrides_DirectAdd(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v3/series" || r.URL.Path == "/api/v3/series/lookup"):
 			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
 			var req servarr.AddSeriesRequest
@@ -159,7 +159,7 @@ func TestSync_QualityProfileOverrides_StagedDryRunAndApply(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v3/series" || r.URL.Path == "/api/v3/series/lookup"):
 			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
 			_ = json.NewDecoder(r.Body).Decode(&gotSeriesReq)
@@ -256,6 +256,8 @@ func TestPrepareReview_QualityProfileOverrides(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&tag)
 			tag.ID = 99
 			_ = json.NewEncoder(w).Encode(tag)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
+			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{ID: 0, TVDBID: 5001, Title: "Looked Up CN", Seasons: []servarr.Season{{SeasonNumber: 1}}},
@@ -390,7 +392,7 @@ func TestSync_QualityProfileOverrides_PreservesExistingMediaProfiles(t *testing.
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{{
 				ID:               61,
 				TVDBID:           6001,

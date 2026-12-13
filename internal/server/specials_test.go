@@ -97,8 +97,14 @@ func TestSpecialsOverrideValidationAndResolution(t *testing.T) {
 func TestSpecialEpisodesListsNumbersAndTitles(t *testing.T) {
 	sonarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/v3/series/lookup":
+		case "/api/v3/series":
+			if r.URL.Query().Get("tvdbId") != "423075" {
+				t.Errorf("unexpected tvdbId query: %q", r.URL.RawQuery)
+			}
 			_ = json.NewEncoder(w).Encode([]servarr.Series{{ID: 10, TVDBID: 423075}})
+		case "/api/v3/series/lookup":
+			t.Errorf("unexpected SkyHook lookup for local specials check")
+			http.Error(w, "unexpected skyhook call", http.StatusInternalServerError)
 		case "/api/v3/episode":
 			if r.URL.Query().Get("seriesId") != "10" {
 				t.Error("wrong series")

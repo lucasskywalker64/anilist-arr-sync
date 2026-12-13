@@ -135,10 +135,9 @@ func NewSonarrClient(baseURL, apiKey string, opts ...Option) (*SonarrClient, err
 	return &SonarrClient{Client: base}, nil
 }
 
-// LookupSeriesByTVDBID looks up series metadata from Sonarr by its TVDB ID.
+// LookupSeriesByTVDBID retrieves a local library series from Sonarr by its TVDB ID.
 func (c *SonarrClient) LookupSeriesByTVDBID(ctx context.Context, tvdbID int) (*Series, error) {
-	term := fmt.Sprintf("tvdb:%d", tvdbID)
-	endpoint := fmt.Sprintf("/api/v3/series/lookup?term=%s", url.QueryEscape(term))
+	endpoint := fmt.Sprintf("/api/v3/series?tvdbId=%d", tvdbID)
 	req, err := c.newRequest(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -147,7 +146,7 @@ func (c *SonarrClient) LookupSeriesByTVDBID(ctx context.Context, tvdbID int) (*S
 	var results []Series
 	_, err = c.do(req, &results)
 	if err != nil {
-		return nil, fmt.Errorf("lookup series tvdb id %d: %w", tvdbID, err)
+		return nil, fmt.Errorf("lookup library series tvdb id %d: %w", tvdbID, err)
 	}
 
 	for i := range results {
@@ -158,6 +157,47 @@ func (c *SonarrClient) LookupSeriesByTVDBID(ctx context.Context, tvdbID int) (*S
 	}
 
 	return nil, ErrNotFound
+}
+
+// LookupSeriesMetadata looks up external series metadata (SkyHook) from Sonarr by its TVDB ID.
+func (c *SonarrClient) LookupSeriesMetadata(ctx context.Context, tvdbID int) (*Series, error) {
+	term := fmt.Sprintf("tvdb:%d", tvdbID)
+	endpoint := fmt.Sprintf("/api/v3/series/lookup?term=%s", url.QueryEscape(term))
+	req, err := c.newRequest(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []Series
+	_, err = c.do(req, &results)
+	if err != nil {
+		return nil, fmt.Errorf("lookup series metadata tvdb id %d: %w", tvdbID, err)
+	}
+
+	for i := range results {
+		if results[i].TVDBID == tvdbID {
+			series := results[i]
+			return &series, nil
+		}
+	}
+
+	return nil, ErrNotFound
+}
+
+// GetAllSeries retrieves all series currently in Sonarr's local library.
+func (c *SonarrClient) GetAllSeries(ctx context.Context) ([]Series, error) {
+	req, err := c.newRequest(ctx, http.MethodGet, "/api/v3/series?includeSeasonImages=false", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []Series
+	_, err = c.do(req, &results)
+	if err != nil {
+		return nil, fmt.Errorf("list sonarr series: %w", err)
+	}
+
+	return results, nil
 }
 
 // AddSeries adds a new series to Sonarr.
