@@ -9,6 +9,11 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 )
 
+type cachedSeriesMetadata struct {
+	series *servarr.Series
+	err    error
+}
+
 // syncCache holds per-Sync-Run Servarr read caches so repeated lookups within a
 // single sync pass reuse in-memory state without cross-run staleness.
 type syncCache struct {
@@ -20,8 +25,9 @@ type syncCache struct {
 	radarrErr    error
 	moviesByTMDB map[int]servarr.Movie
 
-	seriesMetadata   map[int]*servarr.Series
+	seriesMetadata   map[int]cachedSeriesMetadata
 	episodesBySeries map[int][]servarr.Episode
+	addedSeriesIDs   map[int]bool
 	tagsByService    map[*servarr.Client][]servarr.Tag
 }
 
@@ -29,8 +35,9 @@ func newSyncCache() *syncCache {
 	return &syncCache{
 		seriesByTVDB:     make(map[int]servarr.Series),
 		moviesByTMDB:     make(map[int]servarr.Movie),
-		seriesMetadata:   make(map[int]*servarr.Series),
+		seriesMetadata:   make(map[int]cachedSeriesMetadata),
 		episodesBySeries: make(map[int][]servarr.Episode),
+		addedSeriesIDs:   make(map[int]bool),
 		tagsByService:    make(map[*servarr.Client][]servarr.Tag),
 	}
 }
@@ -54,6 +61,49 @@ func cloneMovie(m servarr.Movie) *servarr.Movie {
 		cp.AddOptions = &opts
 	}
 	return &cp
+}
+
+func (c *syncCache) putSeries(s *servarr.Series) {
+	if c == nil || s == nil || s.TVDBID <= 0 {
+		return
+	}
+	c.seriesByTVDB[s.TVDBID] = *cloneSeries(*s)
+}
+
+func (c *syncCache) markSeriesAdded(s *servarr.Series) {
+	if c == nil || s == nil {
+		return
+	}
+	c.putSeries(s)
+	if s.ID > 0 {
+		c.addedSeriesIDs[s.ID] = true
+		delete(c.episodesBySeries, s.ID)
+	}
+}
+
+func (c *syncCache) invalidateEpisodes(seriesID int) {
+	if c == nil || seriesID <= 0 {
+		return
+	}
+	delete(c.episodesBySeries, seriesID)
+}
+
+func (c *syncCache) putMovie(m *servarr.Movie) {
+	if c == nil || m == nil || m.TMDBID <= 0 {
+		return
+	}
+	c.moviesByTMDB[m.TMDBID] = *cloneMovie(*m)
+}
+
+func (c *syncCache) clearMovieFile(tmdbID int) {
+	if c == nil || tmdbID <= 0 {
+		return
+	}
+	if m, ok := c.moviesByTMDB[tmdbID]; ok {
+		m.HasFile = false
+		m.MovieFileID = 0
+		c.moviesByTMDB[tmdbID] = m
+	}
 }
 
 // lookupLocalSeries resolves a series from the per-run Sonarr library snapshot,
@@ -119,24 +169,24 @@ func (o *Orchestrator) lookupLocalMovie(ctx context.Context, tmdbID int) (movie 
 func (o *Orchestrator) lookupSeriesMetadata(ctx context.Context, tvdbID int) (*servarr.Series, error) {
 	if o.cache != nil {
 		if cached, ok := o.cache.seriesMetadata[tvdbID]; ok {
-			if cached == nil {
-				return nil, servarr.ErrNotFound
+			if cached.series != nil {
+				return cloneSeries(*cached.series), cached.err
 			}
-			return cloneSeries(*cached), nil
+			return nil, cached.err
 		}
 	}
 	series, err := o.sonarr.LookupSeriesMetadata(ctx, tvdbID)
 	if o.cache != nil {
-		if errors.Is(err, servarr.ErrNotFound) {
-			o.cache.seriesMetadata[tvdbID] = nil
-		} else if err == nil && series != nil {
-			o.cache.seriesMetadata[tvdbID] = cloneSeries(*series)
+		var stored *servarr.Series
+		if err == nil && series != nil {
+			stored = cloneSeries(*series)
 		}
+		o.cache.seriesMetadata[tvdbID] = cachedSeriesMetadata{series: stored, err: err}
 	}
 	return series, err
 }
 
-func (o *Orchestrator) getEpisodes(ctx context.Context, seriesID int, skipCacheIfEmpty bool) ([]servarr.Episode, error) {
+func (o *Orchestrator) getEpisodes(ctx context.Context, seriesID int) ([]servarr.Episode, error) {
 	if o.cache != nil {
 		if cached, ok := o.cache.episodesBySeries[seriesID]; ok {
 			return slices.Clone(cached), nil
@@ -146,42 +196,23 @@ func (o *Orchestrator) getEpisodes(ctx context.Context, seriesID int, skipCacheI
 	if err != nil {
 		return nil, err
 	}
-	if o.cache != nil && (!skipCacheIfEmpty || len(episodes) > 0) {
+	if o.cache != nil && (!o.cache.addedSeriesIDs[seriesID] || len(episodes) > 0) {
 		o.cache.episodesBySeries[seriesID] = slices.Clone(episodes)
 	}
 	return episodes, nil
 }
 
-func (o *Orchestrator) cachePutSeries(s *servarr.Series) {
-	if o.cache == nil || s == nil || s.TVDBID <= 0 {
-		return
+func (o *Orchestrator) updateSonarrSeries(ctx context.Context, series *servarr.Series) (*servarr.Series, error) {
+	updated, err := o.sonarr.UpdateSeries(ctx, series)
+	if err != nil {
+		return nil, err
 	}
-	o.cache.seriesByTVDB[s.TVDBID] = *cloneSeries(*s)
-}
-
-func (o *Orchestrator) cacheInvalidateEpisodes(seriesID int) {
-	if o.cache == nil || seriesID <= 0 {
-		return
+	if updated != nil && updated.ID > 0 && len(updated.Seasons) > 0 {
+		series = updated
 	}
-	delete(o.cache.episodesBySeries, seriesID)
-}
-
-func (o *Orchestrator) cachePutMovie(m *servarr.Movie) {
-	if o.cache == nil || m == nil || m.TMDBID <= 0 {
-		return
-	}
-	o.cache.moviesByTMDB[m.TMDBID] = *cloneMovie(*m)
-}
-
-func (o *Orchestrator) cacheClearMovieFile(tmdbID int) {
-	if o.cache == nil || tmdbID <= 0 {
-		return
-	}
-	if m, ok := o.cache.moviesByTMDB[tmdbID]; ok {
-		m.HasFile = false
-		m.MovieFileID = 0
-		o.cache.moviesByTMDB[tmdbID] = m
-	}
+	o.cache.putSeries(series)
+	o.cache.invalidateEpisodes(series.ID)
+	return series, nil
 }
 
 func (o *Orchestrator) getTags(ctx context.Context, client *servarr.Client) ([]servarr.Tag, error) {

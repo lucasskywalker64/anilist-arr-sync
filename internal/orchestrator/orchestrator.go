@@ -621,11 +621,19 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 						}
 					} else {
 						movie.Monitored = false
-						if _, updErr := o.radarr.UpdateMovie(ctx, movie); updErr != nil {
+						updatedMovie, updErr := o.radarr.UpdateMovie(ctx, movie)
+						if updErr != nil {
 							report.Errors = append(report.Errors, fmt.Sprintf("unmonitor movie %d: %v", movie.ID, updErr))
 							return dispatchOutcome{shouldUpsert: false}
 						}
-						o.cachePutMovie(movie)
+						if updatedMovie != nil && updatedMovie.ID > 0 {
+							if !updatedMovie.HasFile && updatedMovie.MovieFileID == 0 && movie.HasFile {
+								updatedMovie.HasFile = movie.HasFile
+								updatedMovie.MovieFileID = movie.MovieFileID
+							}
+							movie = updatedMovie
+						}
+						o.cache.putMovie(movie)
 						report.UnmonitoredRadarr++
 						o.recordActivity(ctx, report, storage.ActivityEntry{
 							EventType:     storage.ActivityEventUnmonitored,
@@ -671,7 +679,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 						if deleted, delErr := o.radarr.DeleteMovieFile(ctx, movie.MovieFileID); delErr != nil {
 							report.Errors = append(report.Errors, fmt.Sprintf("delete movie file %d: %v", movie.MovieFileID, delErr))
 						} else if deleted {
-							o.cacheClearMovieFile(movie.TMDBID)
+							o.cache.clearMovieFile(movie.TMDBID)
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventDeleted,
 								AniListID:     intPtrIfPositive(entry.Media.ID),
@@ -770,7 +778,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 		report.Errors = append(report.Errors, fmt.Sprintf("add movie %q: %v", title, addErr))
 		return dispatchOutcome{shouldUpsert: false}
 	}
-	o.cachePutMovie(addedMovie)
+	o.cache.putMovie(addedMovie)
 
 	report.AddedRadarr++
 	var servarrID *int
@@ -972,10 +980,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 			report.Errors = append(report.Errors, fmt.Sprintf("add series %q: %v", title, addErr))
 			return dispatchOutcome{shouldUpsert: false}
 		}
-		o.cachePutSeries(series)
-		if series != nil {
-			o.cacheInvalidateEpisodes(series.ID)
-		}
+		o.cache.markSeriesAdded(series)
 
 		monitoredStatus := "UNMONITORED"
 		if monitorOnAdd {
@@ -1041,7 +1046,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 	}
 
 	// Series already exists in Sonarr library
-	episodes, epErr := o.getEpisodes(ctx, series.ID, searchAfterPruning)
+	episodes, epErr := o.getEpisodes(ctx, series.ID)
 	if epErr != nil {
 		report.Errors = append(report.Errors, fmt.Sprintf("get episodes series %d: %v", series.ID, epErr))
 		return dispatchOutcome{shouldUpsert: false}
@@ -1187,7 +1192,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 								report.Errors = append(report.Errors, fmt.Sprintf("unmonitor episodes series %d: %v", series.ID, monErr))
 								return dispatchOutcome{shouldUpsert: false}
 							}
-							o.cacheInvalidateEpisodes(series.ID)
+							o.cache.invalidateEpisodes(series.ID)
 							report.UnmonitoredSonarr++
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventUnmonitored,
@@ -1243,16 +1248,12 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 								return dispatchOutcome{shouldUpsert: false}
 							}
 						} else {
-							updatedSeries, updErr := o.sonarr.UpdateSeries(ctx, series)
+							updatedSeries, updErr := o.updateSonarrSeries(ctx, series)
 							if updErr != nil {
 								report.Errors = append(report.Errors, fmt.Sprintf("unmonitor series %d season %d: %v", series.ID, targetSeason, updErr))
 								return dispatchOutcome{shouldUpsert: false}
 							}
-							if updatedSeries != nil && updatedSeries.ID > 0 && len(updatedSeries.Seasons) > 0 {
-								series = updatedSeries
-							}
-							o.cachePutSeries(series)
-							o.cacheInvalidateEpisodes(series.ID)
+							series = updatedSeries
 							report.UnmonitoredSonarr++
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventUnmonitored,
@@ -1491,22 +1492,18 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 			}
 			if !series.Monitored {
 				series.Monitored = true
-				updatedSeries, updErr := o.sonarr.UpdateSeries(ctx, series)
+				updatedSeries, updErr := o.updateSonarrSeries(ctx, series)
 				if updErr != nil {
 					report.Errors = append(report.Errors, fmt.Sprintf("update series %d: %v", series.ID, updErr))
 					return dispatchOutcome{shouldUpsert: false}
 				}
-				if updatedSeries != nil && updatedSeries.ID > 0 && len(updatedSeries.Seasons) > 0 {
-					series = updatedSeries
-				}
-				o.cachePutSeries(series)
-				o.cacheInvalidateEpisodes(series.ID)
+				series = updatedSeries
 			}
 			if monErr := o.sonarr.MonitorEpisodes(ctx, episodesToMonitor, true); monErr != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("monitor episodes series %d: %v", series.ID, monErr))
 				return dispatchOutcome{shouldUpsert: false}
 			}
-			o.cacheInvalidateEpisodes(series.ID)
+			o.cache.invalidateEpisodes(series.ID)
 			report.MonitoredSonarr++
 			o.recordActivity(ctx, report, storage.ActivityEntry{
 				EventType:     storage.ActivityEventMonitored,
@@ -1605,16 +1602,12 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 				Monitored:    true,
 			})
 		}
-		updatedSeries, updErr := o.sonarr.UpdateSeries(ctx, series)
+		updatedSeries, updErr := o.updateSonarrSeries(ctx, series)
 		if updErr != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("update series %d season %d: %v", series.ID, targetSeason, updErr))
 			return dispatchOutcome{shouldUpsert: false}
 		}
-		if updatedSeries != nil && updatedSeries.ID > 0 && len(updatedSeries.Seasons) > 0 {
-			series = updatedSeries
-		}
-		o.cachePutSeries(series)
-		o.cacheInvalidateEpisodes(series.ID)
+		series = updatedSeries
 		report.MonitoredSonarr++
 		o.recordActivity(ctx, report, storage.ActivityEntry{
 			EventType:     storage.ActivityEventMonitored,
@@ -2003,7 +1996,7 @@ func (o *Orchestrator) unmonitorWatchedEpisodes(ctx context.Context, s watchedCl
 		s.report.Errors = append(s.report.Errors, fmt.Sprintf("unmonitor watched episodes series %d: %v", s.series.ID, monErr))
 		return false
 	}
-	o.cacheInvalidateEpisodes(s.series.ID)
+	o.cache.invalidateEpisodes(s.series.ID)
 	s.report.UnmonitoredSonarr++
 	o.recordActivity(ctx, s.report, storage.ActivityEntry{
 		EventType:     storage.ActivityEventUnmonitored,
@@ -2107,7 +2100,7 @@ func (o *Orchestrator) deleteSonarrEpisodeFilesAndRecord(ctx context.Context, sp
 	if len(deletedFileIDs) == 0 {
 		return
 	}
-	o.cacheInvalidateEpisodes(spec.series.ID)
+	o.cache.invalidateEpisodes(spec.series.ID)
 	romaji, english := entryTitles(spec.entry)
 	details := map[string]any{
 		"anilistStatus": string(spec.entry.Status),

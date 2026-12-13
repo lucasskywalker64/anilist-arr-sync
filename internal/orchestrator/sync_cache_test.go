@@ -441,24 +441,30 @@ func TestSync_DryRunDeduplicatesSkyHookAndDoesNotMutateCachedSeries(t *testing.T
 func TestSync_SkyHook503FailsNewSeriesWithoutAdding(t *testing.T) {
 	db := setupTestDB(t)
 	err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1401, 'SERIES', 66666, '1')`)
-		return e
+		_, e1 := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1401, 'SERIES', 66666, '1')`)
+		if e1 != nil {
+			return e1
+		}
+		_, e2 := tx.ExecContext(ctx, `INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1402, 'SERIES', 66666, '2')`)
+		return e2
 	})
 	if err != nil {
 		t.Fatalf("seed mapping: %v", err)
 	}
 
 	entries := []anilist.MediaListEntry{
-		{ID: 1, Status: anilist.StatusCurrent, Media: anilist.Media{ID: 1401, Format: "TV", Title: anilist.MediaTitle{Romaji: "Failing SkyHook Show"}}},
+		{ID: 1, Status: anilist.StatusCurrent, Media: anilist.Media{ID: 1401, Format: "TV", Title: anilist.MediaTitle{Romaji: "Failing SkyHook Show S1"}}},
+		{ID: 2, Status: anilist.StatusCurrent, Media: anilist.Media{ID: 1402, Format: "TV", Title: anilist.MediaTitle{Romaji: "Failing SkyHook Show S2"}}},
 	}
 
-	var addCalls atomic.Int32
+	var lookupCalls, addCalls atomic.Int32
 	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+			lookupCalls.Add(1)
 			http.Error(w, "skyhook 503", http.StatusServiceUnavailable)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
 			addCalls.Add(1)
@@ -480,14 +486,107 @@ func TestSync_SkyHook503FailsNewSeriesWithoutAdding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Sync returned err: %v", err)
 	}
+	if lookupCalls.Load() != 1 {
+		t.Fatalf("expected 1 deduplicated SkyHook call for shared tvdbId, got %d", lookupCalls.Load())
+	}
 	if addCalls.Load() != 0 {
 		t.Fatalf("expected 0 AddSeries calls on SkyHook 503, got %d", addCalls.Load())
 	}
-	if len(report.Errors) != 1 {
-		t.Fatalf("expected 1 error, got %v", report.Errors)
+	if len(report.Errors) != 2 {
+		t.Fatalf("expected 2 item errors, got %v", report.Errors)
 	}
 	if report.Status != orchestrator.SyncStatusFailed {
 		t.Fatalf("expected FAILED status, got %s", report.Status)
+	}
+}
+
+func TestSync_DoesNotCacheEmptyEpisodesForSeriesAddedInSameRun(t *testing.T) {
+	db := setupTestDB(t)
+	err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1451, 'SERIES', 71111, '1')`,
+			`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1452, 'SERIES', 71111, '2')`,
+			`INSERT INTO mapping_overrides (anilist_id, media_type, tvdb_id, seasons) VALUES (1453, 'SERIES', 71111, '2')`,
+		}
+		for _, s := range stmts {
+			if _, execErr := tx.ExecContext(ctx, s); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed mappings: %v", err)
+	}
+
+	entries := []anilist.MediaListEntry{
+		{ID: 1, Status: anilist.StatusCurrent, Media: anilist.Media{ID: 1451, Format: "TV", Title: anilist.MediaTitle{Romaji: "Async Refresh S1"}}},
+		{ID: 2, Status: anilist.StatusCompleted, Media: anilist.Media{ID: 1452, Format: "TV", Title: anilist.MediaTitle{Romaji: "Async Refresh S2a"}}},
+		{ID: 3, Status: anilist.StatusCompleted, Media: anilist.Media{ID: 1453, Format: "TV", Title: anilist.MediaTitle{Romaji: "Async Refresh S2b"}}},
+	}
+
+	var epCalls atomic.Int32
+	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
+			_ = json.NewEncoder(w).Encode([]servarr.Series{})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+			_ = json.NewEncoder(w).Encode([]servarr.Series{{
+				TVDBID: 71111,
+				Title:  "Async Refresh",
+				Seasons: []servarr.Season{
+					{SeasonNumber: 1, Monitored: true},
+					{SeasonNumber: 2, Monitored: false},
+				},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
+			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
+			var req servarr.AddSeriesRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(servarr.Series{
+				ID:        71,
+				TVDBID:    req.TVDBID,
+				Title:     req.Title,
+				Monitored: req.Monitored,
+				Seasons:   req.Seasons,
+				Tags:      req.Tags,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
+			n := epCalls.Add(1)
+			if n == 1 {
+				// First fetch after AddSeries sees empty episodes while Sonarr refreshes asynchronously.
+				_ = json.NewEncoder(w).Encode([]servarr.Episode{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]servarr.Episode{
+				{ID: 1, SeriesID: 71, SeasonNumber: 2, EpisodeNumber: 1, Monitored: false},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sonarrSrv.Close()
+
+	alSrv := setupMockAniList(t, entries)
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "testuser"
+	cfg.AniListTvStatus = "CURRENT,COMPLETED"
+
+	sonarrClient, _ := servarr.NewSonarrClient(sonarrSrv.URL, "key")
+	orc := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL), sonarrClient, nil)
+
+	report, err := orc.Sync(context.Background(), orchestrator.TriggerScheduled)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if report.Status != orchestrator.SyncStatusSuccess {
+		t.Fatalf("expected SUCCESS, got %s (errors: %v)", report.Status, report.Errors)
+	}
+	// Call 1 returned [] (must NOT be cached); call 2 re-fetched and got non-empty episodes.
+	if got := epCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 episode fetches (empty result after AddSeries must not be cached), got %d", got)
 	}
 }
 
