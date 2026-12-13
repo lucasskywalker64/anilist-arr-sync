@@ -105,6 +105,7 @@ type Orchestrator struct {
 	resolver  *resolver.Resolver
 	notifier  Notifier
 	now       func() time.Time
+	cache     *syncCache
 }
 
 // ErrSyncInProgress indicates that a sync or staged apply already owns Servarr work.
@@ -356,6 +357,9 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 	}
 
 	report.ItemsScanned = len(entries)
+	o.cache = newSyncCache()
+	defer func() { o.cache = nil }()
+	succeededDispatches := 0
 
 	for _, entry := range entries {
 		// Step 1: Discard non-video entries immediately using router.Route without querying database
@@ -446,13 +450,18 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		)
 		switch res.TargetService {
 		case "RADARR":
+			errBefore := len(report.Errors)
 			outcome := o.dispatchRadarr(ctx, entry, res, report)
 			if outcome.shouldUpsert {
 				if err := o.upsertSyncedMedia(ctx, entry, "MOVIE", "RADARR", nil, &res.TargetID, res.TitleOverride, outcome.monitoredStatus, "", false); err != nil {
 					report.Errors = append(report.Errors, fmt.Sprintf("upsert synced media %d: %v", entry.Media.ID, err))
 				}
 			}
+			if !outcome.failed && !outcome.skipped && len(report.Errors) == errBefore {
+				succeededDispatches++
+			}
 		case "SONARR":
+			errBefore := len(report.Errors)
 			outcome := o.dispatchSonarr(ctx, entry, res, report)
 			if outcome.shouldUpsert {
 				seasonsStr := ""
@@ -463,11 +472,14 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 					report.Errors = append(report.Errors, fmt.Sprintf("upsert synced media %d: %v", entry.Media.ID, err))
 				}
 			}
+			if !outcome.failed && !outcome.skipped && len(report.Errors) == errBefore {
+				succeededDispatches++
+			}
 		}
 	}
 
 	if len(report.Errors) > 0 {
-		if report.ItemsScanned > 0 && len(report.Errors) < report.ItemsScanned {
+		if report.ItemsScanned > 0 && (succeededDispatches > 0 || report.QueuedReview > 0) && len(report.Errors) < report.ItemsScanned {
 			report.Status = SyncStatusPartial
 		} else {
 			report.Status = SyncStatusFailed
@@ -538,11 +550,13 @@ type dispatchOutcome struct {
 	season                int
 	shouldUpsert          bool
 	pendingSonarrFollowup bool
+	failed                bool
+	skipped               bool
 }
 
 func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport) dispatchOutcome {
 	if o.radarr == nil {
-		return dispatchOutcome{shouldUpsert: false}
+		return dispatchOutcome{shouldUpsert: false, skipped: true}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -556,10 +570,12 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 		title = res.TitleOverride
 	}
 
-	movie, lookupErr := o.radarr.LookupMovieByTMDBID(ctx, res.TargetID)
+	movie, alreadyReported, lookupErr := o.lookupLocalMovie(ctx, res.TargetID)
 	if lookupErr != nil && !errors.Is(lookupErr, servarr.ErrNotFound) {
-		report.Errors = append(report.Errors, fmt.Sprintf("lookup movie tmdb %d: %v", res.TargetID, lookupErr))
-		return dispatchOutcome{shouldUpsert: false}
+		if !alreadyReported {
+			report.Errors = append(report.Errors, fmt.Sprintf("lookup movie tmdb %d: %v", res.TargetID, lookupErr))
+		}
+		return dispatchOutcome{shouldUpsert: false, failed: true}
 	}
 
 	movieExists := lookupErr == nil && movie != nil && movie.ID > 0
@@ -572,10 +588,14 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 			unmonitorEnabled := (isDropped && o.cfg.UnmonitorDropped) || (isCompleted && o.cfg.UnmonitorCompleted)
 			deleteEnabled := (isDropped && o.cfg.DeleteDropped) || (isCompleted && o.cfg.DeleteCompleted)
 
-			hasManagedTag, tagErr := o.hasManagedTag(ctx, o.radarr.Client, movie.Tags)
-			if tagErr != nil && (unmonitorEnabled || deleteEnabled) {
-				report.Errors = append(report.Errors, fmt.Sprintf("check movie %d managed tag: %v", movie.ID, tagErr))
-				return dispatchOutcome{shouldUpsert: false}
+			hasManagedTag := false
+			if unmonitorEnabled || deleteEnabled {
+				var tagErr error
+				hasManagedTag, tagErr = o.hasManagedTag(ctx, o.radarr.Client, movie.Tags)
+				if tagErr != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("check movie %d managed tag: %v", movie.ID, tagErr))
+					return dispatchOutcome{shouldUpsert: false, failed: true}
+				}
 			}
 
 			if hasManagedTag {
@@ -602,10 +622,19 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 						}
 					} else {
 						movie.Monitored = false
-						if _, updErr := o.radarr.UpdateMovie(ctx, movie); updErr != nil {
+						updatedMovie, updErr := o.radarr.UpdateMovie(ctx, movie)
+						if updErr != nil {
 							report.Errors = append(report.Errors, fmt.Sprintf("unmonitor movie %d: %v", movie.ID, updErr))
 							return dispatchOutcome{shouldUpsert: false}
 						}
+						if updatedMovie != nil && updatedMovie.ID > 0 {
+							if !updatedMovie.HasFile && updatedMovie.MovieFileID == 0 && movie.HasFile {
+								updatedMovie.HasFile = movie.HasFile
+								updatedMovie.MovieFileID = movie.MovieFileID
+							}
+							movie = updatedMovie
+						}
+						o.cache.putMovie(movie)
 						report.UnmonitoredRadarr++
 						o.recordActivity(ctx, report, storage.ActivityEntry{
 							EventType:     storage.ActivityEventUnmonitored,
@@ -651,6 +680,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 						if deleted, delErr := o.radarr.DeleteMovieFile(ctx, movie.MovieFileID); delErr != nil {
 							report.Errors = append(report.Errors, fmt.Sprintf("delete movie file %d: %v", movie.MovieFileID, delErr))
 						} else if deleted {
+							o.cache.clearMovieFile(movie.TMDBID)
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventDeleted,
 								AniListID:     intPtrIfPositive(entry.Media.ID),
@@ -700,7 +730,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 
 	var tags []int
 	if !o.cfg.DryRunMode && o.cfg.TagName != "" {
-		if tagID, tagErr := o.radarr.EnsureTag(ctx, o.cfg.TagName); tagErr == nil {
+		if tagID, tagErr := o.ensureTag(ctx, o.radarr.Client, o.cfg.TagName); tagErr == nil {
 			tags = []int{tagID}
 		}
 	}
@@ -749,6 +779,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 		report.Errors = append(report.Errors, fmt.Sprintf("add movie %q: %v", title, addErr))
 		return dispatchOutcome{shouldUpsert: false}
 	}
+	o.cache.putMovie(addedMovie)
 
 	report.AddedRadarr++
 	var servarrID *int
@@ -812,7 +843,7 @@ func (o *Orchestrator) dispatchSonarr(ctx context.Context, entry anilist.MediaLi
 
 func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport, dryRun, searchAfterPruning bool) (outcome dispatchOutcome) {
 	if o.sonarr == nil {
-		return dispatchOutcome{shouldUpsert: false}
+		return dispatchOutcome{shouldUpsert: false, skipped: true}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -835,12 +866,14 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		report.Errors = append(report.Errors, err.Error())
 		return dispatchOutcome{}
 	} else if blocked {
-		return dispatchOutcome{}
+		return dispatchOutcome{skipped: true}
 	}
-	series, lookupErr := o.sonarr.LookupSeriesByTVDBID(ctx, res.TargetID)
+	series, alreadyReported, lookupErr := o.lookupLocalSeries(ctx, res.TargetID)
 	if lookupErr != nil && !errors.Is(lookupErr, servarr.ErrNotFound) {
-		report.Errors = append(report.Errors, fmt.Sprintf("lookup series tvdb %d: %v", res.TargetID, lookupErr))
-		return dispatchOutcome{shouldUpsert: false}
+		if !alreadyReported {
+			report.Errors = append(report.Errors, fmt.Sprintf("lookup series tvdb %d: %v", res.TargetID, lookupErr))
+		}
+		return dispatchOutcome{shouldUpsert: false, failed: true}
 	}
 
 	seriesExists := lookupErr == nil && series != nil && series.ID > 0
@@ -854,6 +887,15 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 	}
 
 	if !seriesExists {
+		metaSeries, metaErr := o.lookupSeriesMetadata(ctx, res.TargetID)
+		if metaErr != nil && !errors.Is(metaErr, servarr.ErrNotFound) {
+			report.Errors = append(report.Errors, fmt.Sprintf("lookup series metadata tvdb %d: %v", res.TargetID, metaErr))
+			return dispatchOutcome{shouldUpsert: false, failed: true}
+		}
+		if metaErr == nil {
+			series = metaSeries
+		}
+
 		monitorOnAdd := o.cfg.SonarrMonitorOnAdd
 		pruneOnAdd := monitorOnAdd && o.cfg.UnmonitorWatched && entry.Progress > 0 &&
 			(entry.Status == "" || entry.Status == anilist.StatusCurrent) && o.cfg.TagName != ""
@@ -883,7 +925,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 
 		var tags []int
 		if !dryRun && o.cfg.TagName != "" {
-			if tagID, tagErr := o.sonarr.EnsureTag(ctx, o.cfg.TagName); tagErr == nil {
+			if tagID, tagErr := o.ensureTag(ctx, o.sonarr.Client, o.cfg.TagName); tagErr == nil {
 				tags = []int{tagID}
 			} else if pruneOnAdd {
 				report.Errors = append(report.Errors, fmt.Sprintf("tag new series: %v", tagErr))
@@ -938,6 +980,10 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		if addErr != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("add series %q: %v", title, addErr))
 			return dispatchOutcome{shouldUpsert: false}
+		}
+		o.cache.putSeries(series)
+		if series != nil {
+			o.cache.invalidateEpisodes(series.ID)
 		}
 
 		monitoredStatus := "UNMONITORED"
@@ -1004,7 +1050,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 	}
 
 	// Series already exists in Sonarr library
-	episodes, epErr := o.sonarr.GetEpisodes(ctx, series.ID)
+	episodes, epErr := o.getEpisodes(ctx, series.ID)
 	if epErr != nil {
 		report.Errors = append(report.Errors, fmt.Sprintf("get episodes series %d: %v", series.ID, epErr))
 		return dispatchOutcome{shouldUpsert: false}
@@ -1150,6 +1196,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 								report.Errors = append(report.Errors, fmt.Sprintf("unmonitor episodes series %d: %v", series.ID, monErr))
 								return dispatchOutcome{shouldUpsert: false}
 							}
+							o.cache.invalidateEpisodes(series.ID)
 							report.UnmonitoredSonarr++
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventUnmonitored,
@@ -1205,10 +1252,12 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 								return dispatchOutcome{shouldUpsert: false}
 							}
 						} else {
-							if _, updErr := o.sonarr.UpdateSeries(ctx, series); updErr != nil {
+							updatedSeries, updErr := o.updateSonarrSeries(ctx, series)
+							if updErr != nil {
 								report.Errors = append(report.Errors, fmt.Sprintf("unmonitor series %d season %d: %v", series.ID, targetSeason, updErr))
 								return dispatchOutcome{shouldUpsert: false}
 							}
+							series = updatedSeries
 							report.UnmonitoredSonarr++
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventUnmonitored,
@@ -1447,15 +1496,18 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 			}
 			if !series.Monitored {
 				series.Monitored = true
-				if _, updErr := o.sonarr.UpdateSeries(ctx, series); updErr != nil {
+				updatedSeries, updErr := o.updateSonarrSeries(ctx, series)
+				if updErr != nil {
 					report.Errors = append(report.Errors, fmt.Sprintf("update series %d: %v", series.ID, updErr))
 					return dispatchOutcome{shouldUpsert: false}
 				}
+				series = updatedSeries
 			}
 			if monErr := o.sonarr.MonitorEpisodes(ctx, episodesToMonitor, true); monErr != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("monitor episodes series %d: %v", series.ID, monErr))
 				return dispatchOutcome{shouldUpsert: false}
 			}
+			o.cache.invalidateEpisodes(series.ID)
 			report.MonitoredSonarr++
 			o.recordActivity(ctx, report, storage.ActivityEntry{
 				EventType:     storage.ActivityEventMonitored,
@@ -1513,7 +1565,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		if series.Seasons[i].SeasonNumber == targetSeason {
 			if series.Seasons[i].Monitored {
 				seasonNeedsMonitor = false
-			} else {
+			} else if !dryRun {
 				series.Seasons[i].Monitored = true
 			}
 			break
@@ -1554,10 +1606,12 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 				Monitored:    true,
 			})
 		}
-		if _, updErr := o.sonarr.UpdateSeries(ctx, series); updErr != nil {
+		updatedSeries, updErr := o.updateSonarrSeries(ctx, series)
+		if updErr != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("update series %d season %d: %v", series.ID, targetSeason, updErr))
 			return dispatchOutcome{shouldUpsert: false}
 		}
+		series = updatedSeries
 		report.MonitoredSonarr++
 		o.recordActivity(ctx, report, storage.ActivityEntry{
 			EventType:     storage.ActivityEventMonitored,
@@ -1717,7 +1771,7 @@ func (o *Orchestrator) hasManagedTag(ctx context.Context, client *servarr.Client
 	if o.cfg.TagName == "" {
 		return false, nil
 	}
-	tags, err := client.GetTags(ctx)
+	tags, err := o.getTags(ctx, client)
 	if err != nil {
 		return false, err
 	}
@@ -1946,6 +2000,7 @@ func (o *Orchestrator) unmonitorWatchedEpisodes(ctx context.Context, s watchedCl
 		s.report.Errors = append(s.report.Errors, fmt.Sprintf("unmonitor watched episodes series %d: %v", s.series.ID, monErr))
 		return false
 	}
+	o.cache.invalidateEpisodes(s.series.ID)
 	s.report.UnmonitoredSonarr++
 	o.recordActivity(ctx, s.report, storage.ActivityEntry{
 		EventType:     storage.ActivityEventUnmonitored,
@@ -2049,6 +2104,7 @@ func (o *Orchestrator) deleteSonarrEpisodeFilesAndRecord(ctx context.Context, sp
 	if len(deletedFileIDs) == 0 {
 		return
 	}
+	o.cache.invalidateEpisodes(spec.series.ID)
 	romaji, english := entryTitles(spec.entry)
 	details := map[string]any{
 		"anilistStatus": string(spec.entry.Status),

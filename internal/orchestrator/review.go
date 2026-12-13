@@ -85,6 +85,9 @@ func (o *Orchestrator) PrepareReview(ctx context.Context, id, tvdbID int) (*Revi
 		return nil, errors.New("pending review and positive TVDB ID are required")
 	}
 	series, err := run.sonarr.LookupSeriesByTVDBID(ctx, tvdbID)
+	if errors.Is(err, servarr.ErrNotFound) {
+		series, err = run.sonarr.LookupSeriesMetadata(ctx, tvdbID)
+	}
 	if err != nil {
 		return nil, err
 	}

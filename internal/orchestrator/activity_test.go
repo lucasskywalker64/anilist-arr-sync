@@ -531,7 +531,7 @@ func TestActivityHistory_CompoundStagedAddSeriesAndPartialStagedEpisodeDelete(t 
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			if !seriesAdded.Load() {
 				_ = json.NewEncoder(w).Encode([]servarr.Series{})
 				return

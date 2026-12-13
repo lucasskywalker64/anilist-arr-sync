@@ -62,12 +62,15 @@ func TestSync_SpecialsEpisodeScope(t *testing.T) {
 							mutations++
 						}
 						switch {
-						case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
-							lookup := series
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 							if strings.HasPrefix(scenario, "absent ") {
-								lookup.ID = 0
+								_ = json.NewEncoder(w).Encode([]servarr.Series{})
+							} else {
+								_ = json.NewEncoder(w).Encode([]servarr.Series{series})
 							}
-							_ = json.NewEncoder(w).Encode([]servarr.Series{lookup})
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+							t.Errorf("unexpected SkyHook lookup for specials scenario %q", scenario)
+							http.Error(w, "unexpected skyhook lookup", http.StatusInternalServerError)
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/10":
 							_ = json.NewEncoder(w).Encode(series)
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
