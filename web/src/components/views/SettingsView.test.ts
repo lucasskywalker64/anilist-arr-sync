@@ -12,6 +12,7 @@ vi.mock('../../lib/api', () => ({
     testServarr: vi.fn(),
     getServarrOptions: vi.fn(),
     getNotifications: vi.fn(),
+    testNotificationPayload: vi.fn(),
   },
 }));
 
@@ -1156,4 +1157,46 @@ it('exposes Console Log Level and Log Rotate under Advanced settings and submits
       logRotate: 0,
     }),
   );
+});
+
+it('scrolls notification modal back to top when test surfaces an error or success alert', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
+  vi.mocked(api.getNotifications).mockResolvedValue([]);
+  vi.mocked(api.testNotificationPayload).mockRejectedValueOnce(
+    new Error('Webhook authentication failed (HTTP 401)'),
+  );
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'connect' } });
+  await vi.waitFor(() => expect(api.getNotifications).toHaveBeenCalledTimes(1));
+
+  const addBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Add Notification Connection'),
+  )!;
+  addBtn.click();
+  await tick();
+
+  const webhookCard = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.trim().startsWith('Webhook'),
+  )!;
+  webhookCard.click();
+  await tick();
+
+  const urlInput = document.querySelector<HTMLInputElement>('input[placeholder="https://example.com/webhook"]')!;
+  urlInput.value = 'https://example.com/hook';
+  urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
+  const modalBody = document.querySelector<HTMLElement>('.modalBody')!;
+  modalBody.scrollTop = 320;
+
+  const testBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.trim() === 'Test',
+  )!;
+  testBtn.click();
+
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain('Webhook authentication failed (HTTP 401)'),
+  );
+  await tick();
+  expect(modalBody.scrollTop).toBe(0);
 });
