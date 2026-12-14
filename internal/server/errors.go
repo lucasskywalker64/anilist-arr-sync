@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"strings"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
@@ -16,24 +15,25 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/updater"
 )
 
-// writeFriendlyError logs the full redacted diagnostic error and writes a sanitized
-// {"error": ...} JSON response.
+// writeFriendlyError logs the full redacted diagnostic error under contextMsg and writes
+// a sanitized {"error": ...} JSON response, appending ". Check logs for details." only
+// when falling back for unexpected internal errors.
 //
 // Log level policy:
 //   - 5xx responses log at ERROR
-//   - 4xx upstream/external failures (or non-explicit errors) log at WARN
-//   - 4xx pure input/domain validation errors (explicit apperror without an underlying cause) log at DEBUG
-func (s *Server) writeFriendlyError(w http.ResponseWriter, status int, fallback string, err error, redactFullPath bool, logAttrs ...any) {
-	s.logBoundaryError(status, fallback, err, redactFullPath, logAttrs...)
-	msg := apperror.Message(err, fallback)
+//   - 4xx upstream/external or conflict failures log at WARN
+//   - 400 pure input/domain validation errors (explicit apperror without an upstream cause) log at DEBUG
+func (s *Server) writeFriendlyError(w http.ResponseWriter, status int, contextMsg string, err error, redactFullPath bool, logAttrs ...any) {
+	s.logBoundaryError(status, contextMsg, err, redactFullPath, logAttrs...)
+	msg := apperror.Message(err, contextMsg+". Check logs for details.")
 	s.writeJSONError(w, status, msg)
 }
 
-// writeFriendlyPrefixedError behaves like writeFriendlyError, prepending prefix when err
-// resolves to an actionable public/transport message rather than falling back to fallback.
-func (s *Server) writeFriendlyPrefixedError(w http.ResponseWriter, status int, prefix, fallback string, err error, redactFullPath bool, logAttrs ...any) {
-	s.logBoundaryError(status, fallback, err, redactFullPath, logAttrs...)
-	msg := formatPrefixedPublicError(prefix, fallback, err)
+// writeFriendlyPrefixedError behaves like writeFriendlyError, prepending contextMsg when err
+// resolves to an actionable public/transport message rather than falling back.
+func (s *Server) writeFriendlyPrefixedError(w http.ResponseWriter, status int, contextMsg string, err error, redactFullPath bool, logAttrs ...any) {
+	s.logBoundaryError(status, contextMsg, err, redactFullPath, logAttrs...)
+	msg := formatPrefixedPublicError(contextMsg, contextMsg+". Check logs for details.", err)
 	s.writeJSONError(w, status, msg)
 }
 
@@ -55,15 +55,34 @@ func (s *Server) logBoundaryError(status int, contextMsg string, err error, reda
 	attrs = append(attrs, "err", logging.RedactError(err, redactFullPath))
 
 	logger := logging.Component("server")
-	logMsg := strings.TrimSuffix(contextMsg, ". Check logs for details.")
 	switch {
 	case status >= http.StatusInternalServerError:
-		logger.Error(logMsg, attrs...)
-	case apperror.IsExplicit(err) && errors.Unwrap(err) == nil:
-		logger.Debug(logMsg, attrs...)
+		logger.Error(contextMsg, attrs...)
+	case status == http.StatusBadRequest && apperror.IsExplicit(err) && classifyUpstreamStatus(err, 0) == 0:
+		logger.Debug(contextMsg, attrs...)
 	default:
-		logger.Warn(logMsg, attrs...)
+		logger.Warn(contextMsg, attrs...)
 	}
+}
+
+// resolveBoundaryStatus returns the upstream/gateway status if err originated from an
+// external service or network failure, explicitStatus if err is an intentional domain or
+// validation apperror, and 500 Internal Server Error otherwise.
+func resolveBoundaryStatus(err error, explicitStatus int) int {
+	if status := classifyUpstreamStatus(err, 0); status != 0 {
+		return status
+	}
+	if apperror.IsExplicit(err) {
+		return explicitStatus
+	}
+	return http.StatusInternalServerError
+}
+
+func gatewayStatusForCode(code int) int {
+	if code == http.StatusTooManyRequests || code >= http.StatusInternalServerError {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
 }
 
 // classifyUpstreamStatus maps upstream HTTP and transport failures to appropriate
@@ -74,17 +93,15 @@ func classifyUpstreamStatus(err error, defaultStatus int) int {
 	}
 	var servarrErr *servarr.APIError
 	if errors.As(err, &servarrErr) {
-		switch {
-		case servarrErr.StatusCode == http.StatusBadRequest || servarrErr.StatusCode == http.StatusUnprocessableEntity:
+		switch servarrErr.StatusCode {
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
 			return http.StatusBadRequest
-		case servarrErr.StatusCode == http.StatusNotFound:
+		case http.StatusNotFound:
 			return http.StatusNotFound
-		case servarrErr.StatusCode == http.StatusConflict:
+		case http.StatusConflict:
 			return http.StatusConflict
-		case servarrErr.StatusCode == http.StatusTooManyRequests || servarrErr.StatusCode >= 500:
-			return http.StatusServiceUnavailable
 		default:
-			return http.StatusBadGateway
+			return gatewayStatusForCode(servarrErr.StatusCode)
 		}
 	}
 	if errors.Is(err, servarr.ErrNotFound) {
@@ -117,18 +134,12 @@ func classifyUpstreamStatus(err error, defaultStatus int) int {
 
 	var hookErr *notification.HTTPStatusError
 	if errors.As(err, &hookErr) {
-		if hookErr.StatusCode == http.StatusTooManyRequests || hookErr.StatusCode >= 500 {
-			return http.StatusServiceUnavailable
-		}
-		return http.StatusBadGateway
+		return gatewayStatusForCode(hookErr.StatusCode)
 	}
 
 	var fribbErr *fribb.HTTPStatusError
 	if errors.As(err, &fribbErr) {
-		if fribbErr.StatusCode == http.StatusTooManyRequests || fribbErr.StatusCode >= 500 {
-			return http.StatusServiceUnavailable
-		}
-		return http.StatusBadGateway
+		return gatewayStatusForCode(fribbErr.StatusCode)
 	}
 	if errors.Is(err, fribb.ErrEmptyDataset) {
 		return http.StatusServiceUnavailable
@@ -136,10 +147,7 @@ func classifyUpstreamStatus(err error, defaultStatus int) int {
 
 	var dlErr *updater.DownloadStatusError
 	if errors.As(err, &dlErr) {
-		if dlErr.StatusCode == http.StatusTooManyRequests || dlErr.StatusCode >= 500 {
-			return http.StatusServiceUnavailable
-		}
-		return http.StatusBadGateway
+		return gatewayStatusForCode(dlErr.StatusCode)
 	}
 
 	if apperror.IsTimeout(err) {

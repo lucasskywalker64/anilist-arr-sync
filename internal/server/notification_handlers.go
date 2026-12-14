@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
 )
@@ -368,11 +367,8 @@ func (s *Server) handleTestNotificationPayload(w http.ResponseWriter, r *http.Re
 	}
 
 	if err := s.notifier.TestConnection(r.Context(), conn); err != nil {
-		status := classifyUpstreamStatus(err, http.StatusBadGateway)
-		if apperror.IsExplicit(err) {
-			status = http.StatusBadRequest
-		}
-		s.writeFriendlyError(w, status, "Notification connection test failed. Check logs for details.", err, true, "provider", prov)
+		status := resolveBoundaryStatus(err, http.StatusBadRequest)
+		s.writeFriendlyError(w, status, "Notification connection test failed", err, true, "provider", prov)
 		return
 	}
 
@@ -409,11 +405,8 @@ func (s *Server) handleTestNotificationConnection(w http.ResponseWriter, r *http
 	}
 
 	if err := s.notifier.TestConnection(r.Context(), *conn); err != nil {
-		status := classifyUpstreamStatus(err, http.StatusBadGateway)
-		if apperror.IsExplicit(err) {
-			status = http.StatusBadRequest
-		}
-		s.writeFriendlyError(w, status, "Notification connection test failed. Check logs for details.", err, true, "connectionId", id, "provider", conn.Provider)
+		status := resolveBoundaryStatus(err, http.StatusBadRequest)
+		s.writeFriendlyError(w, status, "Notification connection test failed", err, true, "connectionId", id, "provider", conn.Provider)
 		return
 	}
 

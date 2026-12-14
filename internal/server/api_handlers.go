@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
@@ -960,7 +959,7 @@ func (s *Server) handleStartSync(w http.ResponseWriter, r *http.Request) {
 	if s.prepareSync != nil {
 		if err := s.prepareSync(r.Context()); err != nil {
 			status := classifyUpstreamStatus(err, http.StatusInternalServerError)
-			s.writeFriendlyPrefixedError(w, status, "could not prepare mappings for the sync", "could not prepare mappings for the sync. Check logs for details.", err, false)
+			s.writeFriendlyPrefixedError(w, status, "could not prepare mappings for the sync", err, false)
 			return
 		}
 	}
@@ -1559,11 +1558,8 @@ func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.applyUpdate(r.Context(), false); err != nil {
-		status := classifyUpstreamStatus(err, http.StatusInternalServerError)
-		if status == http.StatusInternalServerError && apperror.IsExplicit(err) {
-			status = http.StatusConflict
-		}
-		s.writeFriendlyError(w, status, "Could not apply update. Check logs for details.", err, false)
+		status := resolveBoundaryStatus(err, http.StatusConflict)
+		s.writeFriendlyError(w, status, "Could not apply update", err, false)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1659,8 +1655,8 @@ func (s *Server) handleFilesystem(w http.ResponseWriter, r *http.Request) {
 	entries, err := os.ReadDir(target)
 	if err != nil {
 		logging.Component("server").Warn("cannot read directory", "err", logging.RedactError(err, false))
-		msg := "cannot read directory"
-		if errors.Is(err, os.ErrPermission) {
+		msg := sanitizeDirectoryError(err, "cannot read directory")
+		if msg == "permission denied" {
 			msg = "permission denied for directory"
 		}
 		s.writeJSONError(w, http.StatusForbidden, msg)

@@ -524,9 +524,9 @@ func recordError(report *SyncReport, label string, err error, logAttrs ...any) {
 		report.Errors = append(report.Errors, label)
 		return
 	}
-	detail := apperror.Message(err, "Check logs for details.")
-	if detail == "Check logs for details." {
-		report.Errors = append(report.Errors, fmt.Sprintf("%s. %s", label, detail))
+	detail := apperror.Message(err, "")
+	if detail == "" {
+		report.Errors = append(report.Errors, fmt.Sprintf("%s. Check logs for details.", label))
 		return
 	}
 	report.Errors = append(report.Errors, fmt.Sprintf("%s: %s", label, detail))

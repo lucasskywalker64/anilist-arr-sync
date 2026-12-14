@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
@@ -38,11 +37,8 @@ func (s *Server) writePreparation(w http.ResponseWriter, result *orchestrator.Re
 			s.writeJSONError(w, http.StatusNotFound, "review preparation not found")
 			return
 		default:
-			status := classifyUpstreamStatus(err, http.StatusInternalServerError)
-			if status == http.StatusInternalServerError && apperror.IsExplicit(err) {
-				status = http.StatusBadRequest
-			}
-			s.writeFriendlyError(w, status, "Could not prepare review. Check logs for details.", err, false)
+			status := resolveBoundaryStatus(err, http.StatusBadRequest)
+			s.writeFriendlyError(w, status, "Could not prepare review", err, false)
 			return
 		}
 	}
@@ -132,7 +128,7 @@ func (s *Server) handleReviewMovieLookup(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		status := classifyUpstreamStatus(err, http.StatusInternalServerError)
-		s.writeFriendlyPrefixedError(w, status, "Movie lookup failed", "Movie lookup failed. Check logs for details.", err, false, "tmdbId", id)
+		s.writeFriendlyPrefixedError(w, status, "Movie lookup failed", err, false, "tmdbId", id)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

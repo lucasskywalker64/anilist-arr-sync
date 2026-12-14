@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,7 +38,7 @@ var prereleaseVersion = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.
 // ArchiveName defines the filenames shared with the release producer.
 func ArchiveName(version, platform, arch string) (string, error) {
 	if (platform != "linux" && platform != "windows") || (arch != "amd64" && arch != "arm64") {
-		return "", errors.New("unsupported update platform")
+		return "", apperror.New("unsupported update platform")
 	}
 	ext := ".tar.gz"
 	if platform == "windows" {
@@ -111,13 +110,13 @@ func checksums(data []byte) (map[string]string, error) {
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 || len(fields[0]) != 64 {
-			return nil, errors.New("invalid checksum line")
+			return nil, apperror.New("invalid checksum line")
 		}
 		if _, err := hex.DecodeString(fields[0]); err != nil {
 			return nil, err
 		}
 		if _, exists := result[fields[1]]; exists {
-			return nil, errors.New("duplicate checksum entry")
+			return nil, apperror.New("duplicate checksum entry")
 		}
 		result[fields[1]] = fields[0]
 	}
@@ -257,11 +256,11 @@ func executable(data []byte, platform string) ([]byte, error) {
 	var result []byte
 	read := func(r io.Reader) error {
 		if result != nil {
-			return errors.New("duplicate executable in archive")
+			return apperror.New("duplicate executable in archive")
 		}
 		b, err := io.ReadAll(io.LimitReader(r, (256<<20)+1))
 		if len(b) == 0 || len(b) > 256<<20 {
-			return errors.New("invalid executable size")
+			return apperror.New("invalid executable size")
 		}
 		result = b
 		return err
@@ -276,7 +275,7 @@ func executable(data []byte, platform string) ([]byte, error) {
 				continue
 			}
 			if !f.Mode().IsRegular() {
-				return nil, errors.New("archive executable is not regular")
+				return nil, apperror.New("archive executable is not regular")
 			}
 			r, err := f.Open()
 			if err != nil {
@@ -310,7 +309,7 @@ func executable(data []byte, platform string) ([]byte, error) {
 				continue
 			}
 			if h.Typeflag != tar.TypeReg {
-				return nil, errors.New("archive executable is not regular")
+				return nil, apperror.New("archive executable is not regular")
 			}
 			if err := read(tr); err != nil {
 				return nil, err
@@ -318,7 +317,7 @@ func executable(data []byte, platform string) ([]byte, error) {
 		}
 	}
 	if result == nil {
-		return nil, errors.New("root executable missing from archive")
+		return nil, apperror.New("root executable missing from archive")
 	}
 	return result, nil
 }

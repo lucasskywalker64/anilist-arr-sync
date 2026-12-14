@@ -121,8 +121,8 @@ func (s *Server) handleSpecialEpisodes(w http.ResponseWriter, r *http.Request) {
 	series, err := client.LookupSeriesByTVDBID(r.Context(), tvdbID)
 	if err != nil || series == nil || series.ID <= 0 {
 		if err != nil && !errors.Is(err, servarr.ErrNotFound) {
-			status := classifyUpstreamStatus(err, http.StatusBadGateway)
-			s.writeFriendlyError(w, status, "Could not load Sonarr series. Check logs for details.", err, false, "tvdbId", tvdbID)
+			status := classifyUpstreamStatus(err, http.StatusInternalServerError)
+			s.writeFriendlyError(w, status, "Could not load Sonarr series", err, false, "tvdbId", tvdbID)
 			return
 		}
 		s.writeJSONError(w, http.StatusBadRequest, "series must exist in Sonarr to select Specials episodes")
@@ -130,8 +130,8 @@ func (s *Server) handleSpecialEpisodes(w http.ResponseWriter, r *http.Request) {
 	}
 	episodes, err := client.GetEpisodes(r.Context(), series.ID)
 	if err != nil {
-		status := classifyUpstreamStatus(err, http.StatusBadGateway)
-		s.writeFriendlyError(w, status, "Could not load Sonarr episodes. Check logs for details.", err, false, "tvdbId", tvdbID, "seriesId", series.ID)
+		status := classifyUpstreamStatus(err, http.StatusInternalServerError)
+		s.writeFriendlyError(w, status, "Could not load Sonarr episodes", err, false, "tvdbId", tvdbID, "seriesId", series.ID)
 		return
 	}
 	specials := make([]servarr.Episode, 0)
