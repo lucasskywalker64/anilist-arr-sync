@@ -19,6 +19,7 @@ import (
 
 	"aead.dev/minisign"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/fribb"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
@@ -443,5 +444,51 @@ func TestHandleApplyStaged_AppendsSanitizedCauseAndPreservesFields(t *testing.T)
 	}
 	if !strings.Contains(logBuf.String(), "NzbDrone.Core.Tv.AddSeries") {
 		t.Fatalf("expected raw stack trace logged server-side, got:\n%s", logBuf.String())
+	}
+}
+
+func TestLogBoundaryError_LogsWrappedExplicitCauseAtWarnAndPureValidationAtDebug(t *testing.T) {
+	logBuf := captureLogs(t)
+	cfg := config.NewDefault()
+	srv := NewServer(cfg, "", nil, nil, nil)
+
+	// Pure validation error (no wrapped cause) -> DEBUG on 400
+	w := httptest.NewRecorder()
+	srv.writeFriendlyError(w, http.StatusBadRequest, "validation failed", fmt.Errorf("outer: %w", apperror.New("bad input")), false)
+	if !strings.Contains(logBuf.String(), "level=DEBUG") {
+		t.Fatalf("expected DEBUG level for pure validation error, got:\n%s", logBuf.String())
+	}
+
+	// Explicit apperror wrapping an unexpected cause -> WARN on 400 (visible in Info logs and System Events)
+	logBuf.Reset()
+	w = httptest.NewRecorder()
+	srv.writeFriendlyError(w, http.StatusBadRequest, "review preparation failed", apperror.Wrap("Add outcome is pending verification", errors.New("decode response json: invalid character")), false)
+	if !strings.Contains(logBuf.String(), "level=WARN") {
+		t.Fatalf("expected WARN level for wrapped underlying cause, got:\n%s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "decode response json") {
+		t.Fatalf("expected wrapped cause in WARN log, got:\n%s", logBuf.String())
+	}
+}
+
+func TestNotificationTestEndpoint_InvalidHeaderReturns400(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "sync.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	cfg := config.NewDefault()
+	cfg.APIKey = "test-key"
+	srv := NewServer(cfg, "", db, nil, nil)
+
+	body := `{"name":"Test","provider":"WEBHOOK","configJson":"{\"url\":\"https://example.com/hook\",\"headers\":{\"X-Test\":\"bad\\nvalue\"}}"}`
+	res := onboardingRequest(srv, http.MethodPost, "/api/v1/notifications/test", body, cfg.APIKey)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", res.Code, res.Body.String())
+	}
+	got := decodeErrField(t, res.Body.Bytes())
+	if got != "invalid webhook header value" {
+		t.Fatalf("error = %q, want %q", got, "invalid webhook header value")
 	}
 }

@@ -212,7 +212,10 @@ func (e *Engine) Apply(ctx context.Context) (applyErr error) {
 	lock := filepath.Join(e.Staging, "update.lock")
 	f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return apperror.Wrap("update staging is locked", err)
+		if errors.Is(err, os.ErrExist) {
+			return apperror.Wrap("update staging is locked", err)
+		}
+		return err
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(lock)

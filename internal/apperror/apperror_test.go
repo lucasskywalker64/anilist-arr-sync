@@ -54,8 +54,15 @@ func TestWrapOverridesInnerPublicMessagerAndPreservesCause(t *testing.T) {
 	if !apperror.IsExplicit(outer) {
 		t.Fatal("expected IsExplicit to be true for apperror.Wrap")
 	}
+	if !apperror.HasCause(outer) {
+		t.Fatal("expected HasCause to be true for apperror.Wrap with non-nil cause")
+	}
 	if apperror.IsExplicit(inner) {
 		t.Fatal("expected IsExplicit to be false for upstream PublicMessager")
+	}
+	pureWrapped := fmt.Errorf("context: %w", apperror.New("bad input"))
+	if !apperror.IsExplicit(pureWrapped) || apperror.HasCause(pureWrapped) {
+		t.Fatal("expected fmt.Errorf wrapping apperror.New to have IsExplicit=true and HasCause=false")
 	}
 }
 

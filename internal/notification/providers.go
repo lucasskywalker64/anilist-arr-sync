@@ -103,6 +103,9 @@ func NewWebhookProvider(rawURL string, headers map[string]string, client *http.C
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return nil, apperror.New("invalid webhook URL: expected http or https URL")
 	}
+	if err := validateWebhookHeaders(headers); err != nil {
+		return nil, err
+	}
 
 	c := client
 	if c == nil {
@@ -114,6 +117,49 @@ func NewWebhookProvider(rawURL string, headers map[string]string, client *http.C
 		headers:    headers,
 		client:     c,
 	}, nil
+}
+
+func validateWebhookHeaders(headers map[string]string) error {
+	for k, v := range headers {
+		if !isValidHeaderName(k) {
+			return apperror.New("invalid webhook header name")
+		}
+		if !isValidHeaderValue(v) {
+			return apperror.New("invalid webhook header value")
+		}
+	}
+	return nil
+}
+
+func isValidHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if isAlpha || isDigit {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isValidHeaderValue(val string) bool {
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c == '\r' || c == '\n' || c == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Name returns the provider identifier.

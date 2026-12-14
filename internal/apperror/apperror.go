@@ -55,6 +55,15 @@ func IsExplicit(err error) bool {
 	return errors.As(err, &pe)
 }
 
+// HasCause reports whether the outermost explicit apperror wraps a non-nil underlying cause.
+func HasCause(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *publicError
+	return errors.As(err, &pe) && pe.cause != nil
+}
+
 // IsTimeout reports whether err represents a deadline or network timeout.
 func IsTimeout(err error) bool {
 	if err == nil {

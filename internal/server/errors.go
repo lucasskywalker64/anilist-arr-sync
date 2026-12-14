@@ -58,7 +58,7 @@ func (s *Server) logBoundaryError(status int, contextMsg string, err error, reda
 	switch {
 	case status >= http.StatusInternalServerError:
 		logger.Error(contextMsg, attrs...)
-	case status == http.StatusBadRequest && apperror.IsExplicit(err) && classifyUpstreamStatus(err, 0) == 0:
+	case status == http.StatusBadRequest && apperror.IsExplicit(err) && !apperror.HasCause(err) && classifyUpstreamStatus(err, 0) == 0:
 		logger.Debug(contextMsg, attrs...)
 	default:
 		logger.Warn(contextMsg, attrs...)
