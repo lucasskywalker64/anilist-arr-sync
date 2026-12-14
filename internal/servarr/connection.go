@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 )
 
 // NewClients creates clients for the configured Servarr URLs.
@@ -49,16 +51,18 @@ type ConnectionOptions struct {
 func (c *Client) TestConnection(ctx context.Context, app string) (ConnectionOptions, error) {
 	get := func(endpoint, resource string, target any) error {
 		req, err := c.newRequest(ctx, http.MethodGet, endpoint, nil)
-		if err == nil {
-			resp, requestErr := c.do(req, target)
-			switch {
-			case requestErr == nil:
-				return nil
-			case resp != nil:
-				return fmt.Errorf("could not load %s from %s (HTTP %d)", resource, app, resp.StatusCode)
-			}
+		if err != nil {
+			return apperror.Wrap(fmt.Sprintf("could not connect to %s to load %s", app, resource), err)
 		}
-		return fmt.Errorf("could not connect to %s to load %s", app, resource)
+		resp, requestErr := c.do(req, target)
+		switch {
+		case requestErr == nil:
+			return nil
+		case resp != nil:
+			return apperror.Wrap(fmt.Sprintf("could not load %s from %s (HTTP %d)", resource, app, resp.StatusCode), requestErr)
+		default:
+			return apperror.Wrap(fmt.Sprintf("could not connect to %s to load %s", app, resource), requestErr)
+		}
 	}
 	var status struct{ AppName string }
 	var options ConnectionOptions
@@ -66,7 +70,7 @@ func (c *Client) TestConnection(ctx context.Context, app string) (ConnectionOpti
 		return options, err
 	}
 	if !strings.EqualFold(status.AppName, app) {
-		return options, fmt.Errorf("the URL does not identify a %s instance", app)
+		return options, apperror.New(fmt.Sprintf("the URL does not identify a %s instance", app))
 	}
 	options.QualityProfiles = []QualityProfile{}
 	options.RootFolders = []RootFolder{}

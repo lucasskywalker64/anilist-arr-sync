@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
@@ -38,11 +38,11 @@ type DiscordProvider struct {
 func NewDiscordProvider(rawURL string, client *http.Client) (*DiscordProvider, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
-		return nil, errors.New("discord webhook URL is required")
+		return nil, apperror.New("discord webhook URL is required")
 	}
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, errors.New("invalid discord webhook URL: expected http or https URL")
+		return nil, apperror.New("invalid discord webhook URL: expected http or https URL")
 	}
 
 	c := client
@@ -97,11 +97,11 @@ type WebhookProvider struct {
 func NewWebhookProvider(rawURL string, headers map[string]string, client *http.Client) (*WebhookProvider, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
-		return nil, errors.New("webhook URL is required")
+		return nil, apperror.New("webhook URL is required")
 	}
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, errors.New("invalid webhook URL: expected http or https URL")
+		return nil, apperror.New("invalid webhook URL: expected http or https URL")
 	}
 
 	c := client
@@ -153,20 +153,63 @@ func NewProviderFromConnection(conn Connection, client *http.Client) (Provider, 
 	case "DISCORD":
 		var cfg DiscordConfig
 		if err := json.Unmarshal([]byte(conn.ConfigJSON), &cfg); err != nil {
-			return nil, fmt.Errorf("invalid discord config JSON: %w", err)
+			return nil, apperror.Wrap("invalid Discord notification configuration", err)
 		}
 		return NewDiscordProvider(cfg.URL, client)
 
 	case "WEBHOOK":
 		var cfg WebhookConfig
 		if err := json.Unmarshal([]byte(conn.ConfigJSON), &cfg); err != nil {
-			return nil, fmt.Errorf("invalid generic webhook config JSON: %w", err)
+			return nil, apperror.Wrap("invalid webhook notification configuration", err)
 		}
 		return NewWebhookProvider(cfg.URL, cfg.Headers, client)
 
 	default:
-		return nil, fmt.Errorf("unsupported notification provider %q", conn.Provider)
+		return nil, apperror.New(fmt.Sprintf("unsupported notification provider %q", conn.Provider))
 	}
+}
+
+// HTTPStatusError represents a non-2xx HTTP response from a webhook endpoint.
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("webhook endpoint returned status %d", e.StatusCode)
+	}
+	return fmt.Sprintf("webhook endpoint returned status %d: %s", e.StatusCode, e.Body)
+}
+
+// PublicMessage returns a concise, sanitized description without exposing response bodies.
+func (e *HTTPStatusError) PublicMessage() string {
+	switch {
+	case e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden:
+		return fmt.Sprintf("Webhook authentication failed (HTTP %d)", e.StatusCode)
+	case e.StatusCode == http.StatusNotFound:
+		return "Webhook endpoint not found (HTTP 404)"
+	case e.StatusCode == http.StatusTooManyRequests:
+		return "Webhook endpoint rate-limited the request (HTTP 429)"
+	case e.StatusCode >= 500:
+		return fmt.Sprintf("Webhook endpoint is temporarily unavailable (HTTP %d)", e.StatusCode)
+	default:
+		return fmt.Sprintf("Webhook endpoint returned HTTP %d", e.StatusCode)
+	}
+}
+
+// redactedTransportError preserves Unwrap() for errors.Is/errors.As classification
+// while ensuring Error() never exposes raw webhook URL paths or tokens.
+type redactedTransportError struct {
+	cause error
+}
+
+func (e *redactedTransportError) Error() string {
+	return fmt.Sprintf("http request failed: %s", logging.RedactError(e.cause, true))
+}
+
+func (e *redactedTransportError) Unwrap() error {
+	return e.cause
 }
 
 func postJSON(
@@ -193,13 +236,16 @@ func postJSON(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("http request failed: %s", logging.RedactError(err, true))
+		return &redactedTransportError{cause: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("webhook endpoint returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(respSnippet)))
+		return &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(respSnippet)),
+		}
 	}
 
 	_, _ = io.Copy(io.Discard, resp.Body)

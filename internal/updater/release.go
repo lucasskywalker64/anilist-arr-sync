@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"aead.dev/minisign"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"golang.org/x/mod/semver"
 )
 
@@ -64,6 +65,27 @@ type candidate struct {
 	sums                map[string]string
 }
 
+// DownloadStatusError represents a non-200 HTTP response when fetching release metadata or assets.
+type DownloadStatusError struct {
+	StatusCode int
+}
+
+func (e *DownloadStatusError) Error() string {
+	return fmt.Sprintf("release download: HTTP %d", e.StatusCode)
+}
+
+// PublicMessage returns a concise, sanitized description safe for UI display.
+func (e *DownloadStatusError) PublicMessage() string {
+	switch {
+	case e.StatusCode == http.StatusTooManyRequests:
+		return "GitHub API rate limit reached (HTTP 429). Try again later."
+	case e.StatusCode >= 500:
+		return fmt.Sprintf("GitHub is temporarily unavailable (HTTP %d)", e.StatusCode)
+	default:
+		return fmt.Sprintf("Release download failed (HTTP %d)", e.StatusCode)
+	}
+}
+
 func fetch(ctx context.Context, client *http.Client, url string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -75,11 +97,11 @@ func fetch(ctx context.Context, client *http.Client, url string, limit int64) ([
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("release download: HTTP %d", resp.StatusCode)
+		return nil, &DownloadStatusError{StatusCode: resp.StatusCode}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err == nil && int64(len(b)) > limit {
-		err = errors.New("release asset exceeds size limit")
+		err = apperror.New("release asset exceeds size limit")
 	}
 	return b, err
 }
@@ -105,11 +127,11 @@ func checksums(data []byte) (map[string]string, error) {
 func verifyChecksum(data []byte, name string, sums map[string]string) error {
 	want, ok := sums[name]
 	if !ok {
-		return fmt.Errorf("missing checksum for %s", name)
+		return apperror.New(fmt.Sprintf("missing checksum for %s", name))
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != want {
-		return fmt.Errorf("checksum mismatch for %s", name)
+		return apperror.New(fmt.Sprintf("checksum mismatch for %s", name))
 	}
 	return nil
 }
@@ -137,7 +159,7 @@ func selectDevelopRelease(releases []release) (release, bool) {
 func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error) {
 	var key minisign.PublicKey
 	if err := key.UnmarshalText([]byte(e.PublicKey)); err != nil {
-		return nil, errors.New("trusted Minisign public key is missing or invalid")
+		return nil, apperror.New("trusted Minisign public key is missing or invalid")
 	}
 	var r release
 	switch branch {
@@ -150,7 +172,7 @@ func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error
 			return nil, err
 		}
 		if r.Draft || r.Prerelease || !stableVersion.MatchString(r.Tag) {
-			return nil, errors.New("release is outside selected channel")
+			return nil, apperror.New("release is outside selected channel")
 		}
 	case "develop":
 		b, err := fetch(ctx, e.Client, e.APIBase+"/releases?per_page=100", 16<<20)
@@ -163,22 +185,22 @@ func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error
 		}
 		selected, ok := selectDevelopRelease(releases)
 		if !ok {
-			return nil, errors.New("release is outside selected channel")
+			return nil, apperror.New("release is outside selected channel")
 		}
 		r = selected
 	default:
-		return nil, errors.New("unsupported update branch")
+		return nil, apperror.New("unsupported update branch")
 	}
 	assets := make(map[string]string)
 	for _, a := range r.Assets {
 		if _, exists := assets[a.Name]; exists {
-			return nil, errors.New("duplicate release asset")
+			return nil, apperror.New("duplicate release asset")
 		}
 		assets[a.Name] = a.URL
 	}
 	get := func(name string) ([]byte, error) {
 		if assets[name] == "" {
-			return nil, fmt.Errorf("missing release asset %s", name)
+			return nil, apperror.New(fmt.Sprintf("missing release asset %s", name))
 		}
 		return fetch(ctx, e.Client, assets[name], 2<<20)
 	}
@@ -191,7 +213,7 @@ func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error
 		return nil, err
 	}
 	if !minisign.Verify(key, signed, sig) {
-		return nil, errors.New("invalid Minisign checksum signature")
+		return nil, apperror.New("invalid Minisign checksum signature")
 	}
 	sums, err := checksums(signed)
 	if err != nil {
@@ -213,14 +235,14 @@ func (e *Engine) discover(ctx context.Context, branch string) (*candidate, error
 		expectedChannel = "develop"
 	}
 	if id.Channel != expectedChannel || !commitSHA.MatchString(id.Commit) || id.Version != r.Tag || !semver.IsValid(id.Version) {
-		return nil, errors.New("invalid signed release identity")
+		return nil, apperror.New("invalid signed release identity")
 	}
 	name, err := ArchiveName(id.Version, e.Platform, e.Arch)
 	if err != nil {
 		return nil, err
 	}
 	if assets[name] == "" || sums[name] == "" {
-		return nil, errors.New("missing exact archive or checksum")
+		return nil, apperror.New("missing exact archive or checksum")
 	}
 	return &candidate{Identity: id, archive: name, url: assets[name], notes: r.Body, sums: sums}, nil
 }

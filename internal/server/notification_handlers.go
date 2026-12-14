@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
 )
 
@@ -46,6 +48,7 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request)
 
 	list, err := s.notifStore.List(r.Context())
 	if err != nil {
+		logging.Component("server").Error("failed to query notification connections", "err", logging.RedactError(err, true))
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to query notification connections")
 		return
 	}
@@ -146,6 +149,7 @@ func (s *Server) handleCreateNotification(w http.ResponseWriter, r *http.Request
 
 	id, err := s.notifStore.Insert(r.Context(), conn)
 	if err != nil {
+		logging.Component("server").Error("failed to save notification connection", "err", logging.RedactError(err, true))
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to save notification connection")
 		return
 	}
@@ -179,6 +183,7 @@ func (s *Server) handleUpdateNotification(w http.ResponseWriter, r *http.Request
 
 	existing, err := s.notifStore.Get(r.Context(), id)
 	if err != nil {
+		logging.Component("server").Error("failed to query notification connection", "id", id, "err", logging.RedactError(err, true))
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to query connection")
 		return
 	}
@@ -273,6 +278,7 @@ func (s *Server) handleUpdateNotification(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := s.notifStore.Update(r.Context(), *existing); err != nil {
+		logging.Component("server").Error("failed to update notification connection", "id", id, "err", logging.RedactError(err, true))
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to update notification connection")
 		return
 	}
@@ -305,6 +311,7 @@ func (s *Server) handleDeleteNotification(w http.ResponseWriter, r *http.Request
 			s.writeJSONError(w, http.StatusNotFound, "notification connection not found")
 			return
 		}
+		logging.Component("server").Error("failed to delete notification connection", "id", id, "err", logging.RedactError(err, true))
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to delete notification connection")
 		return
 	}
@@ -361,7 +368,11 @@ func (s *Server) handleTestNotificationPayload(w http.ResponseWriter, r *http.Re
 	}
 
 	if err := s.notifier.TestConnection(r.Context(), conn); err != nil {
-		s.writeJSONError(w, http.StatusBadRequest, err.Error())
+		status := classifyUpstreamStatus(err, http.StatusBadGateway)
+		if apperror.IsExplicit(err) {
+			status = http.StatusBadRequest
+		}
+		s.writeFriendlyError(w, status, "Notification connection test failed. Check logs for details.", err, true, "provider", prov)
 		return
 	}
 
@@ -388,6 +399,7 @@ func (s *Server) handleTestNotificationConnection(w http.ResponseWriter, r *http
 
 	conn, err := s.notifStore.Get(r.Context(), id)
 	if err != nil {
+		logging.Component("server").Error("failed to query notification connection", "id", id, "err", logging.RedactError(err, true))
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to query connection")
 		return
 	}
@@ -397,7 +409,11 @@ func (s *Server) handleTestNotificationConnection(w http.ResponseWriter, r *http
 	}
 
 	if err := s.notifier.TestConnection(r.Context(), *conn); err != nil {
-		s.writeJSONError(w, http.StatusBadGateway, err.Error())
+		status := classifyUpstreamStatus(err, http.StatusBadGateway)
+		if apperror.IsExplicit(err) {
+			status = http.StatusBadRequest
+		}
+		s.writeFriendlyError(w, status, "Notification connection test failed. Check logs for details.", err, true, "connectionId", id, "provider", conn.Provider)
 		return
 	}
 

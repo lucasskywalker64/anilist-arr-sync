@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
@@ -29,15 +30,21 @@ func (s *Server) reviewPreparationID(w http.ResponseWriter, r *http.Request) (in
 
 func (s *Server) writePreparation(w http.ResponseWriter, result *orchestrator.ReviewPreparation, err error) {
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, orchestrator.ErrSyncInProgress) {
-			status = http.StatusConflict
+		switch {
+		case errors.Is(err, orchestrator.ErrSyncInProgress):
+			s.writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		case errors.Is(err, sql.ErrNoRows):
+			s.writeJSONError(w, http.StatusNotFound, "review preparation not found")
+			return
+		default:
+			status := classifyUpstreamStatus(err, http.StatusInternalServerError)
+			if status == http.StatusInternalServerError && apperror.IsExplicit(err) {
+				status = http.StatusBadRequest
+			}
+			s.writeFriendlyError(w, status, "Could not prepare review. Check logs for details.", err, false)
+			return
 		}
-		if errors.Is(err, sql.ErrNoRows) {
-			status = http.StatusNotFound
-		}
-		s.writeJSONError(w, status, err.Error())
-		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result)
@@ -119,7 +126,13 @@ func (s *Server) handleReviewMovieLookup(w http.ResponseWriter, r *http.Request)
 	}
 	movie, err := client.LookupMovieMetadata(r.Context(), id)
 	if err != nil {
-		s.writeJSONError(w, 400, "movie lookup failed: "+err.Error())
+		if errors.Is(err, servarr.ErrNotFound) {
+			s.logBoundaryError(http.StatusNotFound, "movie lookup not found", err, false, "tmdbId", id)
+			s.writeJSONError(w, http.StatusNotFound, "Movie not found in Radarr")
+			return
+		}
+		status := classifyUpstreamStatus(err, http.StatusInternalServerError)
+		s.writeFriendlyPrefixedError(w, status, "Movie lookup failed", "Movie lookup failed. Check logs for details.", err, false, "tmdbId", id)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

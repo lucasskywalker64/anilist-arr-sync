@@ -78,6 +78,7 @@ func NewRadarrClient(baseURL, apiKey string, opts ...Option) (*RadarrClient, err
 	if err != nil {
 		return nil, err
 	}
+	base.serviceName = "Radarr"
 	return &RadarrClient{Client: base}, nil
 }
 

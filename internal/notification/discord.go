@@ -155,7 +155,7 @@ func BuildDiscordPayload(event SyncEvent) (DiscordPayload, error) {
 		embed.Title = "Sync Error"
 		embed.Color = colorError
 		if event.Error != "" {
-			embed.Description = event.Error
+			embed.Description = truncateDiscordText(event.Error, 4000)
 		} else {
 			embed.Description = "An error occurred during synchronization."
 		}
@@ -231,4 +231,15 @@ func BuildDiscordPayload(event SyncEvent) (DiscordPayload, error) {
 		Username: "AniList Arr Sync",
 		Embeds:   []DiscordEmbed{embed},
 	}, nil
+}
+
+func truncateDiscordText(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
@@ -78,14 +79,15 @@ func (e *Engine) status(ctx context.Context) (Status, *candidate, error) {
 	c, err := e.discover(ctx, cfg.UpdateBranch)
 	if err != nil {
 		logging.Component("updater").Warn("update discovery failed", "channel", cfg.UpdateBranch, "err", logging.RedactError(err, false))
-		s.Reason = err.Error()
+		s.Reason = apperror.Message(err, "Could not check for updates. Check logs for details.")
 		return s, nil, err
 	}
 	s.LatestVersion, s.LatestCommit, s.ReleaseNotes = c.Version, c.Commit, c.notes
 	s.UpdateAvailable = IsNewerVersion(e.Current.Version, c.Version)
 	blocked, err := Blocked(ctx, e.DB, c.Identity, time.Now())
 	if err != nil {
-		s.Reason = err.Error()
+		logging.Component("updater").Warn("update cooldown check failed", "err", logging.RedactError(err, false))
+		s.Reason = apperror.Message(err, "Could not verify update cooldown state. Check logs for details.")
 		return s, nil, err
 	}
 	if blocked {
@@ -105,7 +107,8 @@ func (e *Engine) stagingLockReason() (string, error) {
 	if _, err := os.Stat(filepath.Join(e.Staging, "update.lock")); err == nil {
 		return updateLockReason, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err.Error(), err
+		logging.Component("updater").Warn("update staging lock check failed", "err", logging.RedactError(err, false))
+		return "Could not inspect update staging state. Check logs for details.", err
 	}
 	return "", nil
 }
@@ -152,8 +155,9 @@ func (e *Engine) CheckLocalRestrictions(ctx context.Context, s *Status) {
 	id := Identity{Version: s.LatestVersion, Commit: s.LatestCommit, Channel: expectedChannel}
 	blocked, err := Blocked(ctx, e.DB, id, time.Now())
 	if err != nil {
+		logging.Component("updater").Warn("update cooldown check failed", "err", logging.RedactError(err, false))
 		s.CanUpdate = false
-		s.Reason = err.Error()
+		s.Reason = apperror.Message(err, "Could not verify update cooldown state. Check logs for details.")
 		return
 	}
 	if blocked {
@@ -168,7 +172,7 @@ func (e *Engine) CheckLocalRestrictions(ctx context.Context, s *Status) {
 // Apply authenticates everything before staging executable bytes or snapshotting.
 func (e *Engine) Apply(ctx context.Context) (applyErr error) {
 	if !e.mu.TryLock() {
-		return errors.New("update operation already in progress")
+		return apperror.New("update operation already in progress")
 	}
 	defer e.mu.Unlock()
 	defer func() {
@@ -182,12 +186,12 @@ func (e *Engine) Apply(ctx context.Context) (applyErr error) {
 	}
 	if !s.CanUpdate {
 		if s.Reason != "" {
-			return errors.New(s.Reason)
+			return apperror.New(s.Reason)
 		}
-		return errors.New("no newer build available")
+		return apperror.New("no newer build available")
 	}
 	if e.Launch == nil {
-		return errors.New("update worker is unavailable")
+		return apperror.New("update worker is unavailable")
 	}
 	data, err := fetch(ctx, e.Client, c.url, 256<<20)
 	if err != nil {
