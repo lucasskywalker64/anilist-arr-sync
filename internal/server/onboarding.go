@@ -112,7 +112,7 @@ func (s *Server) handleTestAniList(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusServiceUnavailable
 			}
 		}
-		s.writeJSONError(w, status, err.Error())
+		s.writeFriendlyError(w, status, "Could not verify AniList profile", err, false, "username", username)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -250,7 +250,7 @@ func (s *Server) handleGetServarrOptions(w http.ResponseWriter, r *http.Request)
 			}
 			s.servarrOptionsMu.Unlock()
 		}
-		s.writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeFriendlyError(w, http.StatusBadRequest, "Could not load options from "+app, err, false, "service", app)
 		return
 	}
 
@@ -306,7 +306,7 @@ func (s *Server) handleTestServarr(w http.ResponseWriter, r *http.Request) {
 	}
 	options, err := s.fetchServarrOptions(r.Context(), app, baseURL, key)
 	if err != nil {
-		s.writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeFriendlyError(w, http.StatusBadRequest, "Could not connect to "+app, err, false, "service", app)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

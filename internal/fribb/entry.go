@@ -4,6 +4,8 @@ package fribb
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"time"
 )
 
@@ -16,7 +18,31 @@ var (
 
 	// ErrSyncInProgress is returned when Sync is called while another sync is actively running.
 	ErrSyncInProgress = errors.New("fribb: sync already in progress")
+
+	// ErrEmptyDataset is returned when the upstream mapping download contains no entries.
+	ErrEmptyDataset = errors.New("fribb: mapping download contained no entries")
 )
+
+// HTTPStatusError represents a non-200/304 HTTP response from the upstream Fribb source.
+type HTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("fribb: unexpected HTTP response status %d", e.StatusCode)
+}
+
+// PublicMessage returns a concise, sanitized description safe for UI display.
+func (e *HTTPStatusError) PublicMessage() string {
+	switch {
+	case e.StatusCode == http.StatusTooManyRequests:
+		return "Anime mapping source is rate-limiting requests (HTTP 429). Try again later."
+	case e.StatusCode >= 500:
+		return fmt.Sprintf("Anime mapping source is temporarily unavailable (HTTP %d)", e.StatusCode)
+	default:
+		return fmt.Sprintf("Anime mapping source returned HTTP %d", e.StatusCode)
+	}
+}
 
 // Entry represents a cached mapping record from the Fribb dataset.
 type Entry struct {

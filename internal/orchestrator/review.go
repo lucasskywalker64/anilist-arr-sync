@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
@@ -57,11 +59,11 @@ func (o *Orchestrator) PrepareReview(ctx context.Context, id, tvdbID int) (*Revi
 	defer o.releaseWork()
 	run := o.snapshot()
 	if run.sonarr == nil {
-		return nil, errors.New("sonarr is not configured")
+		return nil, apperror.New("sonarr is not configured")
 	}
 	if p, err := run.reviewLease(ctx, id); err == nil {
 		if p.tvdbID != tvdbID || p.cancelled || p.confirmed {
-			return nil, errors.New("cancel the current preparation before changing its target")
+			return nil, apperror.New("cancel the current preparation before changing its target")
 		}
 		return run.pollReview(ctx, p)
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -77,12 +79,12 @@ func (o *Orchestrator) PrepareReview(ctx context.Context, id, tvdbID int) (*Revi
 		`, id).Scan(&countryOfOrigin)
 	}); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errors.New("pending review and positive TVDB ID are required")
+			return nil, apperror.New("pending review and positive TVDB ID are required")
 		}
 		return nil, err
 	}
 	if tvdbID <= 0 {
-		return nil, errors.New("pending review and positive TVDB ID are required")
+		return nil, apperror.New("pending review and positive TVDB ID are required")
 	}
 	series, err := run.sonarr.LookupSeriesByTVDBID(ctx, tvdbID)
 	if errors.Is(err, servarr.ErrNotFound) {
@@ -93,13 +95,13 @@ func (o *Orchestrator) PrepareReview(ctx context.Context, id, tvdbID int) (*Revi
 	}
 	p := reviewLease{id: id, tvdbID: tvdbID, endpoint: run.sonarr.BaseURL(), token: rand.Text(), created: series.ID == 0, seriesID: series.ID}
 	if err = run.writeReview(ctx, `INSERT INTO review_preparations(review_id,endpoint,tvdb_id,series_id,token,created) VALUES(?,?,?,?,?,?)`, id, p.endpoint, tvdbID, p.seriesID, p.token, p.created); err != nil {
-		return nil, errors.New("this series is already being prepared by another review")
+		return nil, apperror.Wrap("this series is already being prepared by another review", err)
 	}
 	if p.created {
 		qualityProfileID := run.cfg.ResolveSonarrQualityProfileID(countryOfOrigin)
 		if qualityProfileID <= 0 || run.cfg.SonarrRootFolderPath == "" {
 			_ = run.writeReview(ctx, `DELETE FROM review_preparations WHERE review_id=?`, id)
-			return nil, errors.New("configure a Sonarr quality profile and root folder before loading episodes")
+			return nil, apperror.New("configure a Sonarr quality profile and root folder before loading episodes")
 		}
 		// The ownership marker is persisted before the add, so an uncertain HTTP response can be recovered.
 		p.tagID, err = run.sonarr.EnsureTag(ctx, p.tagLabel())
@@ -130,9 +132,13 @@ func (o *Orchestrator) PrepareReview(ctx context.Context, id, tvdbID int) (*Revi
 		if err != nil {
 			var apiErr *servarr.APIError
 			if errors.Is(err, servarr.ErrUnauthorized) || errors.Is(err, servarr.ErrNotFound) || (errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest) {
-				return nil, errors.Join(err, run.releaseReview(saveCtx, p, false))
+				if relErr := run.releaseReview(saveCtx, p, false); relErr != nil {
+					logging.Component("orchestrator").Warn("review preparation cleanup failed after add error", "reviewId", id, "tvdbId", tvdbID, "err", logging.RedactError(relErr, false))
+					return nil, errors.Join(err, relErr)
+				}
+				return nil, err
 			}
-			return nil, fmt.Errorf("add outcome is pending verification; cancel or retry this preparation: %w", err)
+			return nil, apperror.Wrap("Add outcome is pending verification; cancel or retry this preparation", err)
 		}
 		p.seriesID = series.ID
 		p.baseline = reviewFingerprint(series)
@@ -178,7 +184,7 @@ func (o *Orchestrator) pollReview(ctx context.Context, p reviewLease) (*ReviewPr
 		return &ReviewPreparation{Status: "CANCELLED"}, o.releaseReview(ctx, p, false)
 	}
 	if o.sonarr == nil || p.endpoint != o.sonarr.BaseURL() {
-		return nil, errors.New("sonarr connection changed; restore the original connection to finish this preparation")
+		return nil, apperror.New("sonarr connection changed; restore the original connection to finish this preparation")
 	}
 	result := &ReviewPreparation{Status: "WAITING", Message: "Loading Sonarr episode metadata", Created: p.created}
 	if p.seriesID == 0 {
@@ -219,7 +225,7 @@ func (o *Orchestrator) pollReview(ctx context.Context, p reviewLease) (*ReviewPr
 		return nil, err
 	}
 	if series.TVDBID != p.tvdbID {
-		return nil, errors.New("the Sonarr series identity changed; preparation cannot be applied or removed")
+		return nil, apperror.New("the Sonarr series identity changed; preparation cannot be applied or removed")
 	}
 	result.Series = series
 	if p.confirmed {

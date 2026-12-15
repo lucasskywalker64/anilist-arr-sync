@@ -138,7 +138,7 @@ func (l *Loader) Sync(ctx context.Context) (*Result, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fribb: unexpected HTTP response status %d", resp.StatusCode)
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 
 	etag := resp.Header.Get("ETag")
@@ -154,7 +154,7 @@ func (l *Loader) Sync(ctx context.Context) (*Result, error) {
 		return nil, err
 	}
 	if count == 0 {
-		return nil, errors.New("fribb: mapping download contained no entries")
+		return nil, ErrEmptyDataset
 	}
 
 	if err := l.commitStagedDataset(ctx, etag, lastModified, count); err != nil {

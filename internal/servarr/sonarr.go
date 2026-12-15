@@ -132,6 +132,7 @@ func NewSonarrClient(baseURL, apiKey string, opts ...Option) (*SonarrClient, err
 	if err != nil {
 		return nil, err
 	}
+	base.serviceName = "Sonarr"
 	return &SonarrClient{Client: base}, nil
 }
 

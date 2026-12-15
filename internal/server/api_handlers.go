@@ -793,7 +793,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if s.prepareBackupSettings != nil && (s.cfg.BackupFolder != next.BackupFolder || s.cfg.BackupRetention != next.BackupRetention) {
 		activateBackupSettings, err = s.prepareBackupSettings(*s.cfg, next)
 		if err != nil {
-			s.writeJSONError(w, http.StatusBadRequest, "invalid backup folder: "+err.Error())
+			logging.Component("server").Warn("invalid backup folder", "err", logging.RedactError(err, false))
+			reason := sanitizeDirectoryError(err, "directory is not writable")
+			s.writeJSONError(w, http.StatusBadRequest, "invalid backup folder: "+reason)
 			return
 		}
 	}
@@ -956,7 +958,8 @@ func (s *Server) handleStartSync(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.prepareSync != nil {
 		if err := s.prepareSync(r.Context()); err != nil {
-			s.writeJSONError(w, http.StatusServiceUnavailable, "could not prepare mappings for the sync: "+err.Error())
+			status := classifyUpstreamStatus(err, http.StatusInternalServerError)
+			s.writeFriendlyPrefixedError(w, status, "could not prepare mappings for the sync", err, false)
 			return
 		}
 	}
@@ -1347,13 +1350,15 @@ func (s *Server) handleApplyStaged(w http.ResponseWriter, r *http.Request) {
 		}
 
 		failedID := req.IDs[len(applied)]
-		status := http.StatusInternalServerError
+		var status int
 		message := fmt.Sprintf("apply staged action %d failed", failedID)
 		if errors.Is(err, orchestrator.ErrStagedEndpointChanged) {
 			status = http.StatusConflict
 			message = err.Error()
 		} else {
-			logging.Component("server").Error("apply staged actions failed", "failedId", failedID, "appliedCount", len(applied), "err", err)
+			status = classifyUpstreamStatus(err, http.StatusInternalServerError)
+			s.logBoundaryError(status, "apply staged actions failed", err, false, "failedId", failedID, "appliedCount", len(applied))
+			message = formatPrefixedPublicError(message, message+". Check logs for details.", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -1553,7 +1558,8 @@ func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.applyUpdate(r.Context(), false); err != nil {
-		s.writeJSONError(w, http.StatusConflict, err.Error())
+		status := resolveBoundaryStatus(err, http.StatusConflict)
+		s.writeFriendlyError(w, status, "Could not apply update", err, false)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1648,7 +1654,12 @@ func (s *Server) handleFilesystem(w http.ResponseWriter, r *http.Request) {
 
 	entries, err := os.ReadDir(target)
 	if err != nil {
-		s.writeJSONError(w, http.StatusForbidden, fmt.Sprintf("cannot read directory: %v", err))
+		logging.Component("server").Warn("cannot read directory", "err", logging.RedactError(err, false))
+		msg := sanitizeDirectoryError(err, "cannot read directory")
+		if msg == "permission denied" {
+			msg = "permission denied for directory"
+		}
+		s.writeJSONError(w, http.StatusForbidden, msg)
 		return
 	}
 

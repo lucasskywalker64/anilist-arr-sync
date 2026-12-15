@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import {
     Save,
     Sliders,
@@ -88,6 +88,19 @@
   let notifSaving = false;
   let notifTestMsg = "";
   let notifError = "";
+  let notifModalBodyEl: HTMLDivElement | null = null;
+
+  async function scrollNotifModalTop() {
+    await tick();
+    const scroller = notifModalBodyEl?.parentElement;
+    if (scroller) {
+      scroller.scrollTop = 0;
+    }
+  }
+
+  $: if (isNotifModalOpen && (notifError || notifTestMsg)) {
+    void scrollNotifModalTop();
+  }
 
   $: notifModalTitle = editingNotif
     ? `Edit Notification - ${editingNotif.name || (notifType === "DISCORD" ? "Discord" : "Webhook")}`
@@ -1685,7 +1698,7 @@
     size="medium"
     on:close={() => (isNotifModalOpen = false)}
   >
-    <div slot="body">
+    <div slot="body" bind:this={notifModalBodyEl}>
       {#if notifModalStep === "select"}
         <div class="notifSelectSubtitle">
           Select a notification connection to add:

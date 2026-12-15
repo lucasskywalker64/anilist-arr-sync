@@ -177,6 +177,17 @@ func (e *RateLimitError) Error() string {
 	return ErrRateLimited.Error()
 }
 
+// PublicMessage returns a concise, sanitized description of the rate-limit error.
+func (e *RateLimitError) PublicMessage() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if secs := int(e.RetryAfter.Round(time.Second).Seconds()); secs > 0 {
+		return fmt.Sprintf("AniList is rate-limiting requests. Try again in %d seconds.", secs)
+	}
+	return "AniList is rate-limiting requests. Try again shortly."
+}
+
 // Unwrap exposes ErrRateLimited (and any underlying error) to errors.Is / errors.As.
 func (e *RateLimitError) Unwrap() []error {
 	if e.Err != nil {
@@ -197,6 +208,25 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("AniList returned HTTP %d: %s", e.StatusCode, e.Message)
 	}
 	return fmt.Sprintf("AniList returned HTTP %d", e.StatusCode)
+}
+
+// PublicMessage returns a concise, sanitized description of the HTTP error.
+func (e *APIError) PublicMessage() string {
+	switch {
+	case e.StatusCode == http.StatusTooManyRequests:
+		return "AniList is rate-limiting requests (HTTP 429). Try again shortly."
+	case e.StatusCode == http.StatusForbidden:
+		if strings.Contains(strings.ToLower(e.Message), "temporarily disabled") {
+			return "AniList API is temporarily disabled (HTTP 403). Try again later."
+		}
+		return "AniList denied access (HTTP 403)"
+	case e.StatusCode == http.StatusNotFound:
+		return "AniList resource not found (HTTP 404)"
+	case e.StatusCode >= 500:
+		return fmt.Sprintf("AniList is temporarily unavailable (HTTP %d)", e.StatusCode)
+	default:
+		return fmt.Sprintf("AniList returned HTTP %d", e.StatusCode)
+	}
 }
 
 const (

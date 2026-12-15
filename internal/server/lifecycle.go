@@ -3,13 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"net/url"
 	"runtime"
 	"strconv"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/updater"
 )
@@ -83,10 +83,10 @@ func (s *Server) applyUpdate(ctx context.Context, automatic bool) error {
 		return nil
 	}
 	if s.updatePending {
-		return errors.New("an update handoff is already committed")
+		return apperror.New("an update handoff is already committed")
 	}
 	if reason := s.updateRestriction(); reason != "" {
-		return errors.New(reason)
+		return apperror.New(reason)
 	}
 	if automatic {
 		status, err := s.updater.Status(ctx)

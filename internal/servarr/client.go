@@ -27,14 +27,102 @@ var (
 	ErrUnauthorized = errors.New("servarr unauthorized")
 )
 
+const maxErrorBodyBytes = 64 * 1024
+
 // APIError represents an error returned by the Servarr REST v3 API.
 type APIError struct {
+	Service    string
 	StatusCode int
 	Message    string
+	Cause      error
 }
 
 func (e *APIError) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("servarr api error: status %d", e.StatusCode)
+	}
 	return fmt.Sprintf("servarr api error: status %d: %s", e.StatusCode, e.Message)
+}
+
+func (e *APIError) Unwrap() error {
+	return e.Cause
+}
+
+// PublicMessage returns a concise, sanitized description safe for UI and notification display.
+func (e *APIError) PublicMessage() string {
+	svc := strings.TrimSpace(e.Service)
+	if svc == "" {
+		svc = "Servarr"
+	}
+	switch {
+	case e.StatusCode == http.StatusBadRequest || e.StatusCode == http.StatusUnprocessableEntity:
+		if detail := extractValidationMessage(e.Message); detail != "" {
+			return fmt.Sprintf("%s rejected the request: %s", svc, detail)
+		}
+		return fmt.Sprintf("%s rejected the request (HTTP %d)", svc, e.StatusCode)
+	case e.StatusCode == http.StatusUnauthorized:
+		return fmt.Sprintf("%s authentication failed (HTTP 401): check API key", svc)
+	case e.StatusCode == http.StatusForbidden:
+		return fmt.Sprintf("%s denied access (HTTP 403)", svc)
+	case e.StatusCode == http.StatusNotFound:
+		return fmt.Sprintf("%s resource not found (HTTP 404)", svc)
+	case e.StatusCode == http.StatusConflict:
+		return fmt.Sprintf("%s update conflict (HTTP 409)", svc)
+	case e.StatusCode == http.StatusTooManyRequests:
+		return fmt.Sprintf("%s rate limit exceeded (HTTP 429)", svc)
+	case e.StatusCode >= 500:
+		return fmt.Sprintf("%s is temporarily unavailable (HTTP %d)", svc, e.StatusCode)
+	default:
+		return fmt.Sprintf("%s returned HTTP %d", svc, e.StatusCode)
+	}
+}
+
+func extractValidationMessage(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var items []struct {
+		ErrorMessage string `json:"errorMessage"`
+		Message      string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &items); err == nil && len(items) > 0 {
+		parts := make([]string, 0, len(items))
+		for _, item := range items {
+			msg := sanitizeSingleLine(item.ErrorMessage)
+			if msg == "" {
+				msg = sanitizeSingleLine(item.Message)
+			}
+			if msg != "" {
+				parts = append(parts, msg)
+			}
+			if len(parts) == 3 {
+				break
+			}
+		}
+		return truncatePublicDetail(strings.Join(parts, "; "))
+	}
+	var obj struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+		return truncatePublicDetail(sanitizeSingleLine(obj.Message))
+	}
+	return ""
+}
+
+func sanitizeSingleLine(s string) string {
+	fields := strings.Fields(s)
+	return strings.Join(fields, " ")
+}
+
+func truncatePublicDetail(s string) string {
+	const maxRunes = 200
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }
 
 // Tag represents a Servarr tag entry.
@@ -60,10 +148,18 @@ type Command struct {
 
 // Client represents a base HTTP client for Servarr REST v3 services.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
-	timeout    *time.Duration
+	serviceName string
+	baseURL     string
+	apiKey      string
+	httpClient  *http.Client
+	timeout     *time.Duration
+}
+
+func (c *Client) serviceLabel() string {
+	if c.serviceName != "" {
+		return c.serviceName
+	}
+	return "Servarr"
 }
 
 // Option configures a Client instance.
@@ -185,25 +281,27 @@ func (c *Client) do(req *http.Request, target any) (*http.Response, error) {
 		return resp, nil
 	}
 
-	bodyBytes, _ := io.ReadAll(resp.Body)
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	bodyStr := strings.TrimSpace(string(bodyBytes))
 
+	apiErr := &APIError{
+		Service:    c.serviceLabel(),
+		StatusCode: resp.StatusCode,
+		Message:    bodyStr,
+	}
 	switch resp.StatusCode {
 	case http.StatusNotFound:
-		return resp, ErrNotFound
+		apiErr.Cause = ErrNotFound
 	case http.StatusConflict:
-		return resp, ErrConflict
+		apiErr.Cause = ErrConflict
 	case http.StatusUnauthorized:
-		return resp, ErrUnauthorized
+		apiErr.Cause = ErrUnauthorized
 	default:
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			logging.Component("servarr").Warn("servarr API error", "method", req.Method, "endpoint", req.URL.Path, "status", resp.StatusCode)
 		}
-		return resp, &APIError{
-			StatusCode: resp.StatusCode,
-			Message:    bodyStr,
-		}
 	}
+	return resp, apiErr
 }
 
 // GetTags retrieves all tags defined in the Servarr instance.
