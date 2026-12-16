@@ -43,7 +43,12 @@ Optional launch variants:
 ```bash
 /tmp/e2e-run/app --no-browser --data-dir /tmp/e2e-run/data > /tmp/e2e-run/server.log 2>&1 &
 APP_PID=$!
-until curl -sf http://127.0.0.1:17171/api/v1/health >/dev/null; do sleep 0.5; done
+for ((i = 0; i < 60; i++)); do
+  curl -sf http://127.0.0.1:17171/api/v1/health >/dev/null && break
+  kill -0 "$APP_PID" 2>/dev/null || { tail -n 50 /tmp/e2e-run/server.log; exit 1; }
+  sleep 0.5
+done
+curl -sf http://127.0.0.1:17171/api/v1/health >/dev/null || { tail -n 50 /tmp/e2e-run/server.log; kill "$APP_PID" 2>/dev/null || true; exit 1; }
 curl -sf -X POST -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"e2e-password-123"}' \
   http://127.0.0.1:17171/api/v1/auth/setup
