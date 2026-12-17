@@ -363,22 +363,23 @@ it('reuses an in-flight save promise when saveConfig is called concurrently', as
   await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
 });
 
-function findGroupControl<T extends HTMLElement>(labelText: string, selector: string): T {
-  const group = [...document.querySelectorAll('.group')].find(
+function findFormGroup(labelText: string, root: ParentNode = document): Element {
+  const group = [...root.querySelectorAll('.group')].find(
     (el) => el.querySelector('.label')?.textContent?.trim() === labelText,
   );
   if (!group) throw new Error(`FormGroup "${labelText}" not found`);
+  return group;
+}
+
+function findGroupControl<T extends HTMLElement>(labelText: string, selector: string): T {
+  const group = findFormGroup(labelText);
   const control = group.querySelector<T>(selector);
   if (!control) throw new Error(`Control "${selector}" in "${labelText}" not found`);
   return control;
 }
 
 function hasGroupDirtyIndicator(labelText: string, root: ParentNode = document): boolean {
-  const group = [...root.querySelectorAll('.group')].find(
-    (el) => el.querySelector('.label')?.textContent?.trim() === labelText,
-  );
-  if (!group) throw new Error(`FormGroup "${labelText}" not found`);
-  return group.querySelector('[title="Field has unsaved changes"]') !== null;
+  return findFormGroup(labelText, root).querySelector('[title="Field has unsaved changes"]') !== null;
 }
 
 it('ignores hidden proxy and SSL sub-settings when their parent toggle is disabled', async () => {

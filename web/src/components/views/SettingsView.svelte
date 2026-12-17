@@ -165,36 +165,39 @@
     return effective;
   }
 
-  function computePendingChanges(
+  function computeDirtyFields(
     saved: AppConfig | null,
     form: Partial<AppConfig>,
-    password: string,
-    passwordConfirm: string,
-  ): boolean {
-    return (
-      (saved
-        ? JSON.stringify(saved) !== JSON.stringify(projectEffectiveConfig(form, saved))
-        : false) ||
-      Boolean(password) ||
-      Boolean(passwordConfirm)
-    );
+  ): Set<keyof AppConfig> {
+    const dirty = new Set<keyof AppConfig>();
+    if (!saved) return dirty;
+    const effective = projectEffectiveConfig(form, saved);
+    const keys = new Set<keyof AppConfig>([
+      ...(Object.keys(saved) as (keyof AppConfig)[]),
+      ...(Object.keys(effective) as (keyof AppConfig)[]),
+    ]);
+    for (const key of keys) {
+      if (JSON.stringify(saved[key]) !== JSON.stringify(effective[key])) {
+        dirty.add(key);
+      }
+    }
+    return dirty;
   }
+
+  $: dirtyFields = computeDirtyFields(savedConfig, formConfig);
 
   export function hasUnsavedChanges(): boolean {
-    return computePendingChanges(
-      savedConfig,
-      formConfig,
-      formPassword,
-      formPasswordConfirm,
+    return (
+      computeDirtyFields(savedConfig, formConfig).size > 0 ||
+      Boolean(formPassword) ||
+      Boolean(formPasswordConfirm)
     );
   }
 
-  $: hasPendingChanges = computePendingChanges(
-    savedConfig,
-    formConfig,
-    formPassword,
-    formPasswordConfirm,
-  );
+  $: hasPendingChanges =
+    dirtyFields.size > 0 ||
+    Boolean(formPassword) ||
+    Boolean(formPasswordConfirm);
 
   let beforeUnloadRegistered = false;
 
@@ -219,27 +222,6 @@
   onDestroy(() => {
     syncBeforeUnload(false);
   });
-
-  function computeDirtyFields(
-    saved: AppConfig | null,
-    form: Partial<AppConfig>,
-  ): Set<keyof AppConfig> {
-    const dirty = new Set<keyof AppConfig>();
-    if (!saved) return dirty;
-    const effective = projectEffectiveConfig(form, saved);
-    const keys = new Set<keyof AppConfig>([
-      ...(Object.keys(saved) as (keyof AppConfig)[]),
-      ...(Object.keys(effective) as (keyof AppConfig)[]),
-    ]);
-    for (const key of keys) {
-      if (JSON.stringify(saved[key]) !== JSON.stringify(effective[key])) {
-        dirty.add(key);
-      }
-    }
-    return dirty;
-  }
-
-  $: dirtyFields = computeDirtyFields(savedConfig, formConfig);
 
   function normalizeOverridesMap(raw?: Record<string, number>): Record<string, number> {
     if (!raw) return {};
