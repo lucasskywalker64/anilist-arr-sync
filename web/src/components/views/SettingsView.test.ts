@@ -1311,6 +1311,54 @@ it('shows per-field unsaved-change indicators on edit and clears them on revert,
   await tick();
   expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
   expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+
+  // Password and Password Confirmation show dirty indicators on input and clear on revert, reset, and save
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  const passwordInput = document.querySelector<HTMLInputElement>('input[placeholder="New password"]')!;
+  passwordInput.value = 'secret-1';
+  passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(true);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(false);
+
+  const confirmInput = document.querySelector<HTMLInputElement>('input[placeholder="Confirm new password"]')!;
+  confirmInput.value = 'secret-1';
+  confirmInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(true);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(true);
+
+  // Clearing Password alone clears its dot while Confirmation stays dirty
+  passwordInput.value = '';
+  passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(true);
+
+  // Reset clears password fields and dirty indicators
+  const resetPasswordBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reset')!;
+  resetPasswordBtn.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+
+  // Enter matching password and save -> clears dirty indicators without switching tabs
+  passwordInput.value = 'secret-2';
+  passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  const confirmInput2 = document.querySelector<HTMLInputElement>('input[placeholder="Confirm new password"]')!;
+  confirmInput2.value = 'secret-2';
+  confirmInput2.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(true);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(true);
+
+  const savePasswordBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Save Changes'))!;
+  savePasswordBtn.click();
+  await vi.waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(2));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
 });
 
 it('updates per-field dirty indicators for Country Profile Overrides and Servarr fields on edit, revert, reset, and save', async () => {

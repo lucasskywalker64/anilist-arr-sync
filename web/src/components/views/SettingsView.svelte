@@ -875,6 +875,7 @@
           <FormGroup
             label="Password"
             helpText="Leave blank to keep existing password"
+            isDirty={Boolean(formPassword)}
           >
             <input
               type="password"
@@ -888,6 +889,7 @@
             <FormGroup
               label="Password Confirmation"
               helpText="Confirm the password entered above"
+              isDirty={Boolean(formPasswordConfirm)}
             >
               <input
                 type="password"
