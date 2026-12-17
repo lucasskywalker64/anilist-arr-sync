@@ -22,7 +22,7 @@ When working in a Git worktree, starting live dev servers, or running Windows in
 
 ### Live E2E verification
 
-For booting a disposable built instance with local auth and initial setup completed, see `docs/agents/e2e.md`.
+For booting a disposable built instance with local auth and driving the UI/API, see `.agents/skills/verify-anilist-arr-sync/SKILL.md`.
 
 ### Local scratch notes
 
