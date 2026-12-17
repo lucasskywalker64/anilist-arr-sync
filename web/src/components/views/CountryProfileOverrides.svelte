@@ -21,6 +21,7 @@
   let lastResetToken = resetToken;
 
   $: sortedEntries = Object.entries(overrides ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  $: profileNameById = new Map(qualityProfiles.map((profile) => [profile.id, profile.name]));
 
   $: if (resetToken !== lastResetToken) {
     lastResetToken = resetToken;
@@ -112,11 +113,6 @@
     }
     error = "";
   }
-
-  function formatProfileName(profileId: number): string {
-    const found = qualityProfiles.find((profile) => profile.id === profileId);
-    return found ? found.name : `Profile ID ${profileId}`;
-  }
 </script>
 
 <FormGroup
@@ -204,7 +200,7 @@
           {:else}
             <div class="countryOverrideRow">
               <span class="countryCodeBadge">{country}</span>
-              <span class="overrideProfileLabel">{formatProfileName(profileId)}</span>
+              <span class="overrideProfileLabel">{profileNameById.get(profileId) || `Profile ID ${profileId}`}</span>
               <div class="overrideRowActions">
                 <button
                   type="button"
