@@ -65,6 +65,22 @@ function baseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   };
 }
 
+function getServiceFieldSet(legendText: 'Sonarr' | 'Radarr'): HTMLFieldSetElement {
+  const fieldSet = [...document.querySelectorAll<HTMLFieldSetElement>('fieldset.fieldSet')].find(
+    (el) => el.querySelector('legend')?.textContent?.trim() === legendText,
+  );
+  if (!fieldSet) {
+    throw new Error(`Expected ${legendText} fieldset to be rendered`);
+  }
+  return fieldSet;
+}
+
+function getOverrideProfileLabels(legendText: 'Sonarr' | 'Radarr'): string[] {
+  return [...getServiceFieldSet(legendText).querySelectorAll('.overrideProfileLabel')].map(
+    (el) => el.textContent?.trim() ?? '',
+  );
+}
+
 it('adds, edits, and removes Sonarr country profile overrides using loaded profiles', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ sonarrQualityProfileOverrides: { TW: 4 } }));
   vi.mocked(api.getServarrOptions).mockResolvedValue({
@@ -79,6 +95,7 @@ it('adds, edits, and removes Sonarr country profile overrides using loaded profi
 
   component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
   await vi.waitFor(() => expect(document.querySelector('#sonarr-override-profile')?.tagName).toBe('SELECT'));
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua']);
 
   // Add CN -> Donghua (4) using lowercase input
   const countryInput = document.querySelector<HTMLInputElement>('#sonarr-override-country')!;
@@ -93,8 +110,8 @@ it('adds, edits, and removes Sonarr country profile overrides using loaded profi
 
   document.querySelector<HTMLButtonElement>('[aria-label="Add Sonarr country override"]')!.click();
   await tick();
-  expect(document.body.textContent).toContain('CN');
-  expect(document.body.textContent).toContain('Donghua');
+  expect([...getServiceFieldSet('Sonarr').querySelectorAll('.countryCodeBadge')].map((el) => el.textContent?.trim())).toEqual(['CN', 'TW']);
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua', 'Donghua']);
 
   // Edit CN -> KR with Korean (5)
   document.querySelector<HTMLButtonElement>('[aria-label="Edit Sonarr override CN"]')!.click();
@@ -110,10 +127,12 @@ it('adds, edits, and removes Sonarr country profile overrides using loaded profi
   await tick();
   document.querySelector<HTMLButtonElement>('[aria-label="Save Sonarr override edit"]')!.click();
   await tick();
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Korean', 'Donghua']);
 
   // Remove existing TW override
   document.querySelector<HTMLButtonElement>('[aria-label="Remove Sonarr override TW"]')!.click();
   await tick();
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Korean']);
 
   // Save configuration
   const saveBtn = [...document.querySelectorAll('button')].find((b) =>
@@ -849,6 +868,8 @@ it('auto-loads Sonarr and Radarr options concurrently via cached endpoint and su
   await vi.waitFor(() => expect(api.getServarrOptions).toHaveBeenCalledTimes(2));
   expect(api.getServarrOptions).toHaveBeenCalledWith('sonarr', false);
   expect(api.getServarrOptions).toHaveBeenCalledWith('radarr', false);
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 4']);
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Profile ID 9']);
 
   // Resolving Radarr first populates Radarr dropdowns and override names while Sonarr is still loading
   resolveRadarr({
@@ -857,33 +878,47 @@ it('auto-loads Sonarr and Radarr options concurrently via cached endpoint and su
   });
   await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
   expect(document.querySelector('select#radarr-settings-folder')).not.toBeNull();
-  expect(document.body.textContent).toContain('Korean Film');
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Korean Film']);
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 4']);
   expect(document.querySelector('select#sonarr-settings-profile')).toBeNull();
 
-  // Resolving Sonarr populates Sonarr dropdowns and switches the button to Refresh
+  // Resolving Sonarr populates Sonarr dropdowns and updates Sonarr override label
   resolveSonarr({
     qualityProfiles: [{ id: 1, name: 'Anime HD' }, { id: 4, name: 'Donghua' }],
     rootFolders: [{ id: 1, path: '/tv' }],
   });
   await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
   expect(document.querySelector('select#sonarr-settings-folder')).not.toBeNull();
-  expect(document.body.textContent).toContain('Donghua');
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua']);
 
-  // Clicking Refresh bypasses backend TTL cache (refresh=true)
+  // Clicking Refresh bypasses backend TTL cache (refresh=true) and updates renamed profile labels
   vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
-    qualityProfiles: [{ id: 1, name: 'Anime 4K' }],
+    qualityProfiles: [{ id: 1, name: 'Anime 4K' }, { id: 4, name: 'Donghua 4K' }],
     rootFolders: [{ id: 1, path: '/tv-4k' }],
   });
   const refreshBtn = [...document.querySelectorAll('button')].find((b) =>
     b.textContent?.includes('Refresh Sonarr profiles and folders'),
   )!;
   refreshBtn.click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain('Anime 4K'));
+  await vi.waitFor(() => expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua 4K']));
   expect(api.getServarrOptions).toHaveBeenLastCalledWith('sonarr', true);
+
+  // If a subsequent refresh no longer contains the saved profile ID, the label falls back to Profile ID <id>
+  vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
+    qualityProfiles: [{ id: 1, name: 'Anime 4K' }],
+    rootFolders: [{ id: 1, path: '/tv-4k' }],
+  });
+  refreshBtn.click();
+  await vi.waitFor(() => expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 4']));
 });
 
 it('handles per-service auto-load failure non-blockingly and restores manual entry when refresh fails', async () => {
-  vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
+  vi.mocked(api.getConfig).mockResolvedValue(
+    baseConfig({
+      sonarrQualityProfileOverrides: { CN: 1 },
+      radarrQualityProfileOverrides: { KR: 2 },
+    }),
+  );
   vi.mocked(api.getServarrOptions).mockImplementation(async (service) => {
     if (service === 'sonarr') {
       return {
@@ -901,12 +936,12 @@ it('handles per-service auto-load failure non-blockingly and restores manual ent
   // Radarr keeps fallback numeric/text inputs and displays error inline inside the Radarr section
   expect(document.querySelector('input#radarr-settings-profile')).not.toBeNull();
   expect(document.querySelector('input#radarr-settings-folder')).not.toBeNull();
-  const radarrFieldSet = [...document.querySelectorAll('fieldset.fieldSet')].find(
-    (el) => el.querySelector('legend')?.textContent?.trim() === 'Radarr',
-  )!;
+  const radarrFieldSet = getServiceFieldSet('Radarr');
   expect(radarrFieldSet.textContent).toContain('Radarr unreachable');
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Anime HD']);
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Profile ID 2']);
 
-  // Manual retry on Radarr succeeds and clears the inline error
+  // Manual retry on Radarr succeeds, clears the inline error, and resolves the override profile name
   vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
     qualityProfiles: [{ id: 2, name: 'Movies HD' }],
     rootFolders: [{ id: 1, path: '/movies' }],
@@ -918,6 +953,7 @@ it('handles per-service auto-load failure non-blockingly and restores manual ent
 
   await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
   expect(radarrFieldSet.textContent).not.toContain('Radarr unreachable');
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Movies HD']);
 
   // If a subsequent manual refresh on Sonarr fails, Sonarr clears cached dropdowns back to manual inputs while Radarr stays loaded
   vi.mocked(api.getServarrOptions).mockRejectedValueOnce(new Error('Sonarr offline'));
@@ -930,6 +966,8 @@ it('handles per-service auto-load failure non-blockingly and restores manual ent
   expect(document.querySelector('input#sonarr-settings-folder')).not.toBeNull();
   expect(document.body.textContent).toContain('Sonarr offline');
   expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull();
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 1']);
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Movies HD']);
 });
 
 it('ignores stale in-flight responses on both URL edits and API-key-only edits', async () => {
