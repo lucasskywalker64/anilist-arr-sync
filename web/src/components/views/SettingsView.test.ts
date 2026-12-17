@@ -373,6 +373,14 @@ function findGroupControl<T extends HTMLElement>(labelText: string, selector: st
   return control;
 }
 
+function hasGroupDirtyIndicator(labelText: string, root: ParentNode = document): boolean {
+  const group = [...root.querySelectorAll('.group')].find(
+    (el) => el.querySelector('.label')?.textContent?.trim() === labelText,
+  );
+  if (!group) throw new Error(`FormGroup "${labelText}" not found`);
+  return group.querySelector('[title="Field has unsaved changes"]') !== null;
+}
+
 it('ignores hidden proxy and SSL sub-settings when their parent toggle is disabled', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(
     baseConfig({ enableSsl: false, sslPort: 7272, useProxy: false, proxyHostname: 'saved.proxy', proxyPort: 8080 }),
@@ -393,6 +401,8 @@ it('ignores hidden proxy and SSL sub-settings when their parent toggle is disabl
   hostnameInput.dispatchEvent(new Event('input', { bubbles: true }));
   await tick();
   expect(component.hasUnsavedChanges()).toBe(true);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(true);
+  expect(hasGroupDirtyIndicator('Hostname')).toBe(true);
 
   useProxyCheckbox.click();
   await tick();
@@ -1237,4 +1247,147 @@ it('scrolls notification modal back to top when test surfaces an error or succes
   );
   await tick();
   expect(modalBody.scrollTop).toBe(0);
+});
+
+it('shows per-field unsaved-change indicators on edit and clears them on revert, reset, and save without switching tabs', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ port: 7171, urlBase: '', useProxy: false }));
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'general' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Port Number', 'input').value).toBe('7171'),
+  );
+
+  // Clean initial state
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(false);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(false);
+
+  // Edit Port Number -> dirty indicator appears immediately only for Port Number
+  const portInput = findGroupControl<HTMLInputElement>('Port Number', 'input');
+  portInput.value = '7172';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(true);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(false);
+
+  // Revert Port Number back to saved value -> dirty indicator clears immediately
+  portInput.value = '7171';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+
+  // Edit multiple fields -> each edited field shows dirty indicator; Reset clears all without switching tabs
+  portInput.value = '7173';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  const urlBaseInput = findGroupControl<HTMLInputElement>('URL Base', 'input');
+  urlBaseInput.value = '/anilist-sync';
+  urlBaseInput.dispatchEvent(new Event('input', { bubbles: true }));
+  const useProxyCheckbox = findGroupControl<HTMLElement>('Use Proxy', '[role="checkbox"]');
+  useProxyCheckbox.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(true);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(true);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(true);
+
+  const resetBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reset')!;
+  resetBtn.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(false);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+
+  // Edit and save -> dirty indicator clears immediately on save without switching tabs
+  portInput.value = '7174';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(true);
+
+  const saveBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Save Changes'))!;
+  saveBtn.click();
+  await vi.waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(1));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+});
+
+it('updates per-field dirty indicators for Country Profile Overrides and Servarr fields on edit, revert, reset, and save', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(
+    baseConfig({ sonarrQualityProfileOverrides: { TW: 4 }, radarrQualityProfileOverrides: {} }),
+  );
+  vi.mocked(api.getServarrOptions).mockResolvedValue({
+    qualityProfiles: [
+      { id: 1, name: 'Anime (JP)' },
+      { id: 4, name: 'Donghua' },
+      { id: 5, name: 'Korean' },
+    ],
+    rootFolders: [{ id: 1, path: '/tv' }],
+  });
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
+  await vi.waitFor(() => expect(document.querySelector('#sonarr-override-profile')?.tagName).toBe('SELECT'));
+
+  const sonarrFieldSet = getServiceFieldSet('Sonarr');
+  const radarrFieldSet = getServiceFieldSet('Radarr');
+
+  // Clean initial state
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', radarrFieldSet)).toBe(false);
+  expect(hasGroupDirtyIndicator('Arr Tag Name')).toBe(false);
+
+  // Add Sonarr override -> Sonarr dirty indicator appears immediately, Radarr stays clean
+  const countryInput = document.querySelector<HTMLInputElement>('#sonarr-override-country')!;
+  countryInput.value = 'CN';
+  countryInput.dispatchEvent(new Event('input', { bubbles: true }));
+  const profileSelect = document.querySelector<HTMLSelectElement>('#sonarr-override-profile')!;
+  profileSelect.value = '4';
+  profileSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  await tick();
+  document.querySelector<HTMLButtonElement>('[aria-label="Add Sonarr country override"]')!.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(true);
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', radarrFieldSet)).toBe(false);
+
+  // Remove the added CN override -> reverts to saved { TW: 4 } and clears dirty indicator immediately
+  document.querySelector<HTMLButtonElement>('[aria-label="Remove Sonarr override CN"]')!.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
+
+  // Edit existing TW override and Arr Tag Name -> both show dirty indicator; Reset clears both
+  document.querySelector<HTMLButtonElement>('[aria-label="Edit Sonarr override TW"]')!.click();
+  await tick();
+  const editProfile = document.querySelector<HTMLSelectElement>('#sonarr-edit-override-profile')!;
+  editProfile.value = '5';
+  editProfile.dispatchEvent(new Event('change', { bubbles: true }));
+  document.querySelector<HTMLButtonElement>('[aria-label="Save Sonarr override edit"]')!.click();
+  const tagInput = findGroupControl<HTMLInputElement>('Arr Tag Name', 'input');
+  tagInput.value = 'custom-tag';
+  tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(true);
+  expect(hasGroupDirtyIndicator('Arr Tag Name')).toBe(true);
+
+  const resetBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reset')!;
+  resetBtn.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
+  expect(hasGroupDirtyIndicator('Arr Tag Name')).toBe(false);
+
+  // Add KR override and save -> dirty indicator appears then clears on save without switching tabs
+  countryInput.value = 'KR';
+  countryInput.dispatchEvent(new Event('input', { bubbles: true }));
+  profileSelect.value = '5';
+  profileSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  await tick();
+  document.querySelector<HTMLButtonElement>('[aria-label="Add Sonarr country override"]')!.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(true);
+
+  const saveBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Save Changes'))!;
+  saveBtn.click();
+  await vi.waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(1));
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
 });
