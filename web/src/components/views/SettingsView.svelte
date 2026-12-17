@@ -165,36 +165,39 @@
     return effective;
   }
 
-  function computePendingChanges(
+  function computeDirtyFields(
     saved: AppConfig | null,
     form: Partial<AppConfig>,
-    password: string,
-    passwordConfirm: string,
-  ): boolean {
-    return (
-      (saved
-        ? JSON.stringify(saved) !== JSON.stringify(projectEffectiveConfig(form, saved))
-        : false) ||
-      Boolean(password) ||
-      Boolean(passwordConfirm)
-    );
+  ): Set<keyof AppConfig> {
+    const dirty = new Set<keyof AppConfig>();
+    if (!saved) return dirty;
+    const effective = projectEffectiveConfig(form, saved);
+    const keys = new Set<keyof AppConfig>([
+      ...(Object.keys(saved) as (keyof AppConfig)[]),
+      ...(Object.keys(effective) as (keyof AppConfig)[]),
+    ]);
+    for (const key of keys) {
+      if (JSON.stringify(saved[key]) !== JSON.stringify(effective[key])) {
+        dirty.add(key);
+      }
+    }
+    return dirty;
   }
+
+  $: dirtyFields = computeDirtyFields(savedConfig, formConfig);
 
   export function hasUnsavedChanges(): boolean {
-    return computePendingChanges(
-      savedConfig,
-      formConfig,
-      formPassword,
-      formPasswordConfirm,
+    return (
+      computeDirtyFields(savedConfig, formConfig).size > 0 ||
+      Boolean(formPassword) ||
+      Boolean(formPasswordConfirm)
     );
   }
 
-  $: hasPendingChanges = computePendingChanges(
-    savedConfig,
-    formConfig,
-    formPassword,
-    formPasswordConfirm,
-  );
+  $: hasPendingChanges =
+    dirtyFields.size > 0 ||
+    Boolean(formPassword) ||
+    Boolean(formPasswordConfirm);
 
   let beforeUnloadRegistered = false;
 
@@ -219,12 +222,6 @@
   onDestroy(() => {
     syncBeforeUnload(false);
   });
-
-  function isFieldDirty(field: keyof AppConfig): boolean {
-    if (!savedConfig) return false;
-    const effective = projectEffectiveConfig(formConfig, savedConfig);
-    return JSON.stringify(savedConfig[field]) !== JSON.stringify(effective[field]);
-  }
 
   function normalizeOverridesMap(raw?: Record<string, number>): Record<string, number> {
     if (!raw) return {};
@@ -711,7 +708,7 @@
           <FormGroup
             label="Port Number"
             helpText="Port the internal HTTP web server listens on (requires service restart)"
-            isDirty={isFieldDirty("port")}
+            isDirty={dirtyFields.has("port")}
           >
             <input
               type="number"
@@ -723,7 +720,7 @@
           <FormGroup
             label="URL Base"
             helpText="For reverse proxy subpath support (e.g. /anilist-sync) (requires service restart)"
-            isDirty={isFieldDirty("urlBase")}
+            isDirty={dirtyFields.has("urlBase")}
           >
             <input
               type="text"
@@ -737,7 +734,7 @@
               label="Allowed Hosts"
               helpText="Allowed hostnames/domains or '*' for all (comma-separated). Localhost and IP addresses are always allowed."
               isAdvanced={true}
-              isDirty={isFieldDirty("allowedHosts")}
+              isDirty={dirtyFields.has("allowedHosts")}
             >
               <input
                 type="text"
@@ -751,7 +748,7 @@
               label="Bind Address"
               helpText="Network interface address the HTTP listener binds to (* or 0.0.0.0 for all interfaces, requires service restart)"
               isAdvanced={true}
-              isDirty={isFieldDirty("bindAddress")}
+              isDirty={dirtyFields.has("bindAddress")}
             >
               <input
                 type="text"
@@ -764,7 +761,7 @@
               label="Application URL"
               helpText="URL used to access this application externally, used for notifications and redirect URLs"
               isAdvanced={true}
-              isDirty={isFieldDirty("applicationUrl")}
+              isDirty={dirtyFields.has("applicationUrl")}
             >
               <input
                 type="text"
@@ -778,7 +775,7 @@
               label="Instance Name"
               helpText="Display name rendered in header and page titles"
               isAdvanced={true}
-              isDirty={isFieldDirty("instanceName")}
+              isDirty={dirtyFields.has("instanceName")}
             >
               <input
                 type="text"
@@ -791,7 +788,7 @@
               label="Enable SSL"
               helpText="Enables HTTPS listener on configured SSL port with certificates. Changing this setting requires a service restart and signing in again after restart."
               isAdvanced={true}
-              isDirty={isFieldDirty("enableSsl")}
+              isDirty={dirtyFields.has("enableSsl")}
             >
               <CheckInput
                 checked={!!formConfig.enableSsl}
@@ -804,7 +801,7 @@
                 label="SSL Port"
                 helpText="Port the internal HTTPS listener listens on (requires service restart)"
                 isAdvanced={true}
-                isDirty={isFieldDirty("sslPort")}
+                isDirty={dirtyFields.has("sslPort")}
               >
                 <input
                   type="number"
@@ -821,7 +818,7 @@
           <FormGroup
             label="Authentication Method"
             helpText="Authentication mode: Basic (Browser popup) or Forms (Login Page)"
-            isDirty={isFieldDirty("authenticationMethod")}
+            isDirty={dirtyFields.has("authenticationMethod")}
           >
             <select
               class="formInput"
@@ -836,7 +833,7 @@
           <FormGroup
             label="Authentication Required"
             helpText="Controls whether authentication applies to all clients or is disabled for local LAN addresses"
-            isDirty={isFieldDirty("authenticationRequired")}
+            isDirty={dirtyFields.has("authenticationRequired")}
           >
             <select
               class="formInput"
@@ -853,7 +850,7 @@
           <FormGroup
             label="Trusted Networks"
             helpText="Comma-separated IP addresses or CIDR blocks allowed to proxy client addresses via X-Forwarded-For"
-            isDirty={isFieldDirty("trustedNetworks")}
+            isDirty={dirtyFields.has("trustedNetworks")}
           >
             <input
               type="text"
@@ -866,7 +863,7 @@
           <FormGroup
             label="Username"
             helpText="Username for basic and forms authentication"
-            isDirty={isFieldDirty("username")}
+            isDirty={dirtyFields.has("username")}
           >
             <input
               type="text"
@@ -878,6 +875,7 @@
           <FormGroup
             label="Password"
             helpText="Leave blank to keep existing password"
+            isDirty={Boolean(formPassword)}
           >
             <input
               type="password"
@@ -891,6 +889,7 @@
             <FormGroup
               label="Password Confirmation"
               helpText="Confirm the password entered above"
+              isDirty={Boolean(formPasswordConfirm)}
             >
               <input
                 type="password"
@@ -904,7 +903,7 @@
           <FormGroup
             label="API Key"
             helpText="Secret key used for API authentication and state-mutating requests"
-            isDirty={isFieldDirty("apiKey")}
+            isDirty={dirtyFields.has("apiKey")}
           >
             <input
               type="text"
@@ -936,7 +935,7 @@
           <FormGroup
             label="Use Proxy"
             helpText="Route outgoing HTTP and API requests through a proxy server"
-            isDirty={isFieldDirty("useProxy")}
+            isDirty={dirtyFields.has("useProxy")}
           >
             <CheckInput
               checked={!!formConfig.useProxy}
@@ -945,7 +944,7 @@
           </FormGroup>
 
           {#if formConfig.useProxy}
-            <FormGroup label="Proxy Type" isDirty={isFieldDirty("proxyType")}>
+            <FormGroup label="Proxy Type" isDirty={dirtyFields.has("proxyType")}>
               <select
                 class="formInput"
                 value={formConfig.proxyType || "Http"}
@@ -956,7 +955,7 @@
               </select>
             </FormGroup>
 
-            <FormGroup label="Hostname" isDirty={isFieldDirty("proxyHostname")}>
+            <FormGroup label="Hostname" isDirty={dirtyFields.has("proxyHostname")}>
               <input
                 type="text"
                 class="formInput"
@@ -965,7 +964,7 @@
               />
             </FormGroup>
 
-            <FormGroup label="Port" isDirty={isFieldDirty("proxyPort")}>
+            <FormGroup label="Port" isDirty={dirtyFields.has("proxyPort")}>
               <input
                 type="number"
                 class="formInput"
@@ -977,7 +976,7 @@
             <FormGroup
               label="Username"
               helpText="You only need to enter a username and password if one is required. Leave them blank otherwise."
-              isDirty={isFieldDirty("proxyUsername")}
+              isDirty={dirtyFields.has("proxyUsername")}
             >
               <input
                 type="text"
@@ -989,7 +988,7 @@
             <FormGroup
               label="Password"
               helpText="You only need to enter a username and password if one is required. Leave them blank otherwise."
-              isDirty={isFieldDirty("proxyPassword")}
+              isDirty={dirtyFields.has("proxyPassword")}
             >
               <input
                 type="password"
@@ -1001,7 +1000,7 @@
             <FormGroup
               label="Ignored Addresses"
               helpText="Use ',' as a separator, and '*.' as a wildcard for subdomains"
-              isDirty={isFieldDirty("proxyIgnoredAddresses")}
+              isDirty={dirtyFields.has("proxyIgnoredAddresses")}
             >
               <input
                 type="text"
@@ -1013,7 +1012,7 @@
 
             <FormGroup
               label="Bypass Proxy for Local Addresses"
-              isDirty={isFieldDirty("proxyBypassLocalAddresses")}
+              isDirty={dirtyFields.has("proxyBypassLocalAddresses")}
             >
               <CheckInput
                 checked={formConfig.proxyBypassLocalAddresses ?? true}
@@ -1030,7 +1029,7 @@
             label="Log Level"
             forId="logging-log-level"
             helpText="Minimum severity level recorded to disk logs"
-            isDirty={isFieldDirty("logLevel")}
+            isDirty={dirtyFields.has("logLevel")}
           >
             <select
               id="logging-log-level"
@@ -1052,7 +1051,7 @@
               forId="logging-console-level"
               helpText="Minimum severity level written to console (stderr)"
               isAdvanced={true}
-              isDirty={isFieldDirty("consoleLogLevel")}
+              isDirty={dirtyFields.has("consoleLogLevel")}
             >
               <select
                 id="logging-console-level"
@@ -1073,7 +1072,7 @@
               forId="logging-size-limit"
               helpText="Maximum log file size in MB before archiving. Default is 1MB."
               isAdvanced={true}
-              isDirty={isFieldDirty("logSizeLimit")}
+              isDirty={dirtyFields.has("logSizeLimit")}
             >
               <input
                 id="logging-size-limit"
@@ -1090,7 +1089,7 @@
               forId="logging-log-rotate"
               helpText="Maximum number of rotated log archives to keep. Set to 0 to keep no archives."
               isAdvanced={true}
-              isDirty={isFieldDirty("logRotate")}
+              isDirty={dirtyFields.has("logRotate")}
             >
               <input
                 id="logging-log-rotate"
@@ -1110,7 +1109,7 @@
               label="Branch"
               helpText="Branch used by external update mechanism"
               isAdvanced={true}
-              isDirty={isFieldDirty("updateBranch")}
+              isDirty={dirtyFields.has("updateBranch")}
             >
               <input
                 type="text"
@@ -1127,7 +1126,7 @@
                 ? "Automatic updates are disabled when using Docker. Container images must be updated externally via Docker tags."
                 : ""}
               isAdvanced={true}
-              isDirty={isFieldDirty("updateAutomatically")}
+              isDirty={dirtyFields.has("updateAutomatically")}
             >
               <CheckInput
                 checked={isBuiltInUpdateMechanism && !!formConfig.updateAutomatically}
@@ -1161,7 +1160,7 @@
               label="Folder"
               helpText="Relative paths will be under the application data directory"
               isAdvanced={true}
-              isDirty={isFieldDirty("backupFolder")}
+              isDirty={dirtyFields.has("backupFolder")}
             >
               <input
                 type="text"
@@ -1183,7 +1182,7 @@
               label="Interval"
               helpText="Interval between automatic backups"
               isAdvanced={true}
-              isDirty={isFieldDirty("backupInterval")}
+              isDirty={dirtyFields.has("backupInterval")}
             >
               <input
                 type="number"
@@ -1199,7 +1198,7 @@
               label="Retention"
               helpText="Automatic backups older than the retention period will be cleaned up automatically"
               isAdvanced={true}
-              isDirty={isFieldDirty("backupRetention")}
+              isDirty={dirtyFields.has("backupRetention")}
             >
               <input
                 type="number"
@@ -1218,7 +1217,7 @@
           <FormGroup
             label="AniList Username"
             helpText="The AniList user account to sync anime library lists from"
-            isDirty={isFieldDirty("aniListUsername")}
+            isDirty={dirtyFields.has("aniListUsername")}
           >
             <input
               type="text"
@@ -1228,7 +1227,7 @@
           </FormGroup>
 
           <div class="aniListLists">
-            <FormGroup label="Series lists" isDirty={isFieldDirty("aniListTvStatus")}>
+            <FormGroup label="Series lists" isDirty={dirtyFields.has("aniListTvStatus")}>
               <AniListStatusPicker
                 label="Series lists"
                 showLegend={false}
@@ -1244,7 +1243,7 @@
                   ? "Completed is disabled while Completed cleanup rules are enabled below."
                   : ""}
               helpText="Lists selected here are imported into Sonarr and Radarr. Enabling Dropped or Completed cleanup below inspects those AniList lists automatically."
-              isDirty={isFieldDirty("aniListMovieStatus")}
+              isDirty={dirtyFields.has("aniListMovieStatus")}
             >
               <AniListStatusPicker
                 label="Movie lists"
@@ -1258,7 +1257,7 @@
           <FormGroup
             label="Sync Interval (Hours)"
             helpText="Interval in hours between automated background synchronization cycles"
-            isDirty={isFieldDirty("syncIntervalHours")}
+            isDirty={dirtyFields.has("syncIntervalHours")}
           >
             <input
               type="number"
@@ -1274,7 +1273,7 @@
               label="Dry Run Mode"
               helpText="Stage all sync actions for manual approval on every sync cycle instead of applying changes automatically until turned off."
               isAdvanced={true}
-              isDirty={isFieldDirty("dryRunMode")}
+              isDirty={dirtyFields.has("dryRunMode")}
             >
               <CheckInput
                 ariaLabel="Dry Run Mode"
@@ -1318,7 +1317,7 @@
             <FormGroup
               label="Unmonitor Dropped"
               helpText="Unmonitor the matched Sonarr season/cour or Radarr movie when dropped on AniList."
-              isDirty={isFieldDirty("unmonitorDropped")}
+              isDirty={dirtyFields.has("unmonitorDropped")}
             >
               <CheckInput
                 ariaLabel="Unmonitor Dropped"
@@ -1333,7 +1332,7 @@
               warningText={formConfig.deleteDropped && !formConfig.unmonitorDropped
                 ? "Unmonitor Dropped is off; Sonarr/Radarr may re-download deleted files while media remains monitored."
                 : ""}
-              isDirty={isFieldDirty("deleteDropped")}
+              isDirty={dirtyFields.has("deleteDropped")}
             >
               <CheckInput
                 ariaLabel="Delete Dropped Files"
@@ -1358,7 +1357,7 @@
               warningText={completedListSelected
                 ? "Unavailable while Completed is selected in Series or Movie lists."
                 : ""}
-              isDirty={isFieldDirty("unmonitorCompleted")}
+              isDirty={dirtyFields.has("unmonitorCompleted")}
             >
               <CheckInput
                 ariaLabel="Unmonitor Completed"
@@ -1376,7 +1375,7 @@
                 : formConfig.deleteCompleted && !formConfig.unmonitorCompleted
                   ? "Unmonitor Completed is off; Sonarr/Radarr may re-download deleted files while media remains monitored."
                   : ""}
-              isDirty={isFieldDirty("deleteCompleted")}
+              isDirty={dirtyFields.has("deleteCompleted")}
             >
               <CheckInput
                 ariaLabel="Delete Completed Files"
@@ -1399,7 +1398,7 @@
             <FormGroup
               label="Unmonitor Watched"
               helpText="Unmonitor watched episodes in Sonarr based on AniList episode progress."
-              isDirty={isFieldDirty("unmonitorWatched")}
+              isDirty={dirtyFields.has("unmonitorWatched")}
             >
               <CheckInput
                 ariaLabel="Unmonitor Watched"
@@ -1414,7 +1413,7 @@
               warningText={formConfig.deleteWatched && !formConfig.unmonitorWatched
                 ? "Unmonitor Watched is off; Sonarr may re-download deleted episodes while they remain monitored."
                 : ""}
-              isDirty={isFieldDirty("deleteWatched")}
+              isDirty={dirtyFields.has("deleteWatched")}
             >
               <CheckInput
                 ariaLabel="Delete Watched Files"
@@ -1430,7 +1429,7 @@
               label="Delete Grace Period (Minutes)"
               helpText="Wait this many minutes after an AniList update before deleting files in Sonarr/Radarr (0 disables deferral)"
               isAdvanced={true}
-              isDirty={isFieldDirty("deleteGraceMinutes")}
+              isDirty={dirtyFields.has("deleteGraceMinutes")}
             >
               <input
                 type="number"
@@ -1449,7 +1448,7 @@
               label="Date Tolerance (Days)"
               helpText="Maximum allowable divergence in release dates when matching entries"
               isAdvanced={true}
-              isDirty={isFieldDirty("dateToleranceDays")}
+              isDirty={dirtyFields.has("dateToleranceDays")}
             >
               <input
                 type="number"
@@ -1464,7 +1463,7 @@
               label="Confidence Threshold"
               helpText="Minimum fuzzy match score (0.0 - 1.0) required to auto-bind without review diversion"
               isAdvanced={true}
-              isDirty={isFieldDirty("confidenceThreshold")}
+              isDirty={dirtyFields.has("confidenceThreshold")}
             >
               <input
                 type="number"
@@ -1489,12 +1488,12 @@
           {@const options = serviceState.options}
           <FieldSet legend={service.name}>
             <FormGroup label={`${service.name} URL`} forId={`${service.kind}-settings-url`}
-              helpText={`Full base URL to your ${service.name} ${service.versions} server (e.g. http://localhost:${service.port})`} isDirty={isFieldDirty(service.url)}>
+              helpText={`Full base URL to your ${service.name} ${service.versions} server (e.g. http://localhost:${service.port})`} isDirty={dirtyFields.has(service.url)}>
               <input id={`${service.kind}-settings-url`} type="text" class="formInput" placeholder={`http://localhost:${service.port}`}
                 bind:value={formConfig[service.url]} on:input={() => clearServarrOptions(service.kind)} />
             </FormGroup>
             <FormGroup label={`${service.name} API Key`} forId={`${service.kind}-settings-key`}
-              helpText={`API key from ${service.name} -> Settings -> General -> Security`} isDirty={isFieldDirty(service.key)}>
+              helpText={`API key from ${service.name} -> Settings -> General -> Security`} isDirty={dirtyFields.has(service.key)}>
               <input id={`${service.kind}-settings-key`} type="text" class="formInput"
                 bind:value={formConfig[service.key]} on:input={() => clearServarrOptions(service.kind)} />
             </FormGroup>
@@ -1512,7 +1511,7 @@
                     : `Load ${service.name} profiles and folders`}
               </Button>
             </FormGroup>
-            <FormGroup label="Quality Profile" forId={`${service.kind}-settings-profile`} isDirty={isFieldDirty(service.profile)}>
+            <FormGroup label="Quality Profile" forId={`${service.kind}-settings-profile`} isDirty={dirtyFields.has(service.profile)}>
               {#if options?.qualityProfiles?.length}
                 <select id={`${service.kind}-settings-profile`} class="formInput"
                   bind:value={() => formConfig[service.profile], (value: number | undefined) => (formConfig[service.profile] = value)}>
@@ -1531,14 +1530,14 @@
               serviceName={service.name}
               overrides={formConfig[service.overrides] ?? {}}
               qualityProfiles={options?.qualityProfiles ?? []}
-              isDirty={isFieldDirty(service.overrides)}
+              isDirty={dirtyFields.has(service.overrides)}
               disabled={saving}
               resetToken={overridesResetToken}
               on:change={(e) => {
                 formConfig = { ...formConfig, [service.overrides]: e.detail };
               }}
             />
-            <FormGroup label="Root Folder" forId={`${service.kind}-settings-folder`} isDirty={isFieldDirty(service.folder)}>
+            <FormGroup label="Root Folder" forId={`${service.kind}-settings-folder`} isDirty={dirtyFields.has(service.folder)}>
               {#if options?.rootFolders?.length}
                 <select id={`${service.kind}-settings-folder`} class="formInput"
                   bind:value={() => formConfig[service.folder], (value: string | undefined) => (formConfig[service.folder] = value)}>
@@ -1551,11 +1550,11 @@
                 <input id={`${service.kind}-settings-folder`} type="text" class="formInput" bind:value={formConfig[service.folder]} />
               {/if}
             </FormGroup>
-            <FormGroup label="Monitor on Add" isDirty={isFieldDirty(service.monitor)}>
+            <FormGroup label="Monitor on Add" isDirty={dirtyFields.has(service.monitor)}>
               <CheckInput ariaLabel={`${service.name} monitor on add`} checked={!!formConfig[service.monitor]}
                 on:change={(e) => (formConfig[service.monitor] = e.detail)} />
             </FormGroup>
-            <FormGroup label="Search on Add" isDirty={isFieldDirty(service.search)}
+            <FormGroup label="Search on Add" isDirty={dirtyFields.has(service.search)}
               helpText={service.kind === 'sonarr'
                 ? 'Search for missing episodes when adding a monitored series or newly monitoring a season.'
                 : 'Search immediately when adding a monitored movie.'}>
@@ -1569,7 +1568,7 @@
           <FormGroup
             label="Arr Tag Name"
             helpText="Tag applied to items managed by AniList sync in Sonarr and Radarr"
-            isDirty={isFieldDirty("tagName")}
+            isDirty={dirtyFields.has("tagName")}
           >
             <input
               type="text"
