@@ -751,6 +751,18 @@ it('renders concise Details summaries across all event types, Season 0, range co
       wantCell: '-',
       wantTitle: null,
     },
+    {
+      id: 44,
+      occurredAt,
+      eventType: 'OVERRIDE_SAVED',
+      triggerType: 'USER',
+      titleRomaji: 'Mixed Unreadable Seasons Token',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Created mapping override (SERIES)',
+      details: { mediaType: 'SERIES', updated: false, seasons: '+1,2' },
+      wantCell: 'Created · Seasons +1,2',
+    },
   ];
 
   const fetchMock = vi.fn().mockResolvedValue(

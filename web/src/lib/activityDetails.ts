@@ -115,9 +115,10 @@ function parseSeasonsString(raw: unknown): number[] {
   for (const part of trimmed.split(/[,;\s]+/)) {
     if (!part) continue;
     const n = parseNonNegInt(part);
-    if (n !== null) {
-      seen.add(n);
+    if (n === null) {
+      return [];
     }
+    seen.add(n);
   }
   return [...seen].sort((a, b) => a - b);
 }
