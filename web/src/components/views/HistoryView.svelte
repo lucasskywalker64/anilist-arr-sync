@@ -10,6 +10,7 @@
   import Alert from '../common/Alert.svelte';
   import DescriptionList from '../common/DescriptionList.svelte';
   import { api } from '../../lib/api';
+  import { formatActivitySummary } from '../../lib/activityDetails';
   import type { ActivityRecord } from '../../lib/types';
 
   export let completedSyncRunId = 0;
@@ -265,6 +266,7 @@
             <tr>
               <th>Event</th>
               <th>Title</th>
+              <th>Details</th>
               <th>Target</th>
               <th>Trigger</th>
               <th>Date</th>
@@ -272,6 +274,7 @@
           </thead>
           <tbody>
             {#each records as item (item.id)}
+              {@const summary = formatActivitySummary(item)}
               <tr class="clickableRow" on:click={() => openDetails(item)}>
                 <td class="eventCell">
                   <Label kind={eventKind(item.eventType)} size="small">
@@ -289,6 +292,13 @@
                       <span class="titleEnglish">{item.titleEnglish}</span>
                     {/if}
                   </button>
+                </td>
+                <td class="detailsCell" title={summary.full || undefined}>
+                  {#if summary.inline}
+                    {summary.inline}
+                  {:else}
+                    <span class="muted">-</span>
+                  {/if}
                 </td>
                 <td>
                   {#if item.targetService === 'SONARR' || item.targetService === 'RADARR'}
@@ -336,6 +346,7 @@
   >
     <div slot="body">
       {#if selectedRecord}
+        {@const selectedSummary = formatActivitySummary(selectedRecord)}
         <DescriptionList>
           <dt>Event</dt>
           <dd>
@@ -343,6 +354,11 @@
               {eventLabel(selectedRecord.eventType)}
             </Label>
           </dd>
+
+          {#if selectedSummary.full}
+            <dt>Summary</dt>
+            <dd>{selectedSummary.full}</dd>
+          {/if}
 
           <dt>Trigger</dt>
           <dd>{formatTrigger(selectedRecord.triggerType)}</dd>
@@ -503,6 +519,15 @@
 
   .titleCell {
     min-width: 220px;
+  }
+
+  .detailsCell {
+    max-width: 320px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--textColor);
+    font-size: var(--smallFontSize);
   }
 
   .titleButton {

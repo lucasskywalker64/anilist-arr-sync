@@ -253,6 +253,105 @@ func resolveStagedIdentity(ctx context.Context, q storage.Querier, action Staged
 	return id
 }
 
+func setStagedEpisodeScope(details map[string]any, season int, episodes []int, override *EpisodeOverrideScope) {
+	// EpisodeSeason uses omitempty, so Season 0 (Specials) omits the key and unmarshals as 0.
+	// Require a positive season or post-specials scope metadata so pre-specials legacy rows
+	// without episodeSeason/episodeNumbers are not misattributed to Season 0 (Specials).
+	if season > 0 || len(episodes) > 0 || override != nil {
+		details["season"] = season
+	}
+	if len(episodes) > 0 {
+		details["episodes"] = episodes
+	}
+}
+
+func stagedRejectionDetails(action StagedAction) map[string]any {
+	details := map[string]any{
+		"stagedActionId":   action.ID,
+		"stagedActionType": string(action.ActionType),
+	}
+
+	var common struct {
+		Rule          string `json:"rule"`
+		AnilistStatus string `json:"anilistStatus"`
+	}
+	if err := json.Unmarshal([]byte(action.PayloadJSON), &common); err != nil {
+		return details
+	}
+	if common.Rule != "" {
+		details["rule"] = common.Rule
+	}
+	if common.AnilistStatus != "" {
+		details["anilistStatus"] = common.AnilistStatus
+	}
+
+	switch action.ActionType {
+	case ActionAddSeries:
+		var payload AddSeriesPayload
+		if err := json.Unmarshal([]byte(action.PayloadJSON), &payload); err == nil {
+			season := payload.TargetSeason
+			hasSeason := season > 0
+			if !hasSeason {
+				for _, s := range payload.Seasons {
+					if s.Monitored {
+						season = s.SeasonNumber
+						hasSeason = true
+						break
+					}
+				}
+			}
+			if !hasSeason && len(payload.Seasons) == 1 {
+				season = payload.Seasons[0].SeasonNumber
+				hasSeason = true
+			}
+			// Current-schema ADD_SERIES payloads (anilistId > 0) omit targetSeason via omitempty when targeting Season 0.
+			if !hasSeason && payload.AnilistID > 0 {
+				for _, s := range payload.Seasons {
+					if s.SeasonNumber == 0 {
+						season = 0
+						hasSeason = true
+						break
+					}
+				}
+			}
+			if hasSeason {
+				details["season"] = season
+			}
+		}
+	case ActionMonitorSeason, ActionUnmonitorSeason:
+		var payload MonitorSeasonPayload
+		if err := json.Unmarshal([]byte(action.PayloadJSON), &payload); err == nil {
+			details["season"] = payload.SeasonNumber
+			if len(payload.EpisodeNumbers) > 0 {
+				details["episodes"] = payload.EpisodeNumbers
+			}
+		}
+	case ActionUnmonitorEpisode:
+		var payload UnmonitorEpisodePayload
+		if err := json.Unmarshal([]byte(action.PayloadJSON), &payload); err == nil {
+			setStagedEpisodeScope(details, payload.EpisodeSeason, payload.EpisodeNumbers, payload.EpisodeOverride)
+			details["rule"] = "UNMONITOR_WATCHED"
+		}
+	case ActionDeleteEpisodeFile:
+		var payload DeleteEpisodeFilePayload
+		if err := json.Unmarshal([]byte(action.PayloadJSON), &payload); err == nil {
+			setStagedEpisodeScope(details, payload.EpisodeSeason, payload.EpisodeNumbers, payload.EpisodeOverride)
+			details["rule"] = "DELETE_WATCHED"
+		}
+	case ActionDeleteFile:
+		var payload DeleteFilePayload
+		if err := json.Unmarshal([]byte(action.PayloadJSON), &payload); err == nil {
+			isSonarr := strings.EqualFold(action.TargetService, storage.ActivityTargetSonarr) ||
+				(strings.TrimSpace(action.TargetService) == "" && strings.EqualFold(action.MediaType, "SERIES"))
+			if isSonarr {
+				setStagedEpisodeScope(details, payload.EpisodeSeason, payload.EpisodeNumbers, payload.EpisodeOverride)
+			}
+		}
+	}
+
+	return details
+}
+
 // RejectStagedActionTx marks a single pending staged action as REJECTED and atomically
 // records a STAGED_REJECTED Activity History entry inside the caller's transaction.
 func RejectStagedActionTx(ctx context.Context, tx *sql.Tx, id int) error {
@@ -297,10 +396,7 @@ func RejectStagedActionTx(ctx context.Context, tx *sql.Tx, id int) error {
 		TVDBID:        ident.TVDBID,
 		TMDBID:        ident.TMDBID,
 		Reason:        fmt.Sprintf("Rejected staged %s action", strings.ToLower(strings.ReplaceAll(string(action.ActionType), "_", " "))),
-		Details: map[string]any{
-			"stagedActionId":   action.ID,
-			"stagedActionType": string(action.ActionType),
-		},
+		Details:       stagedRejectionDetails(action),
 	})
 	return err
 }
