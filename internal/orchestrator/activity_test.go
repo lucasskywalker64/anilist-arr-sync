@@ -950,3 +950,355 @@ func TestActivityHistory_MidBatchDeleteFailureDedupAndAmbiguousTVDBFallback(t *t
 		t.Errorf("expected partial delete episodes=[1], got %+v", page.Records[2].Details)
 	}
 }
+
+func TestActivityHistory_RejectStagedActionPreservesScopeAndCleanupContext(t *testing.T) {
+	t.Parallel()
+
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	reqUnmon := true
+	mustJSON := func(v any) string {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		return string(b)
+	}
+
+	type testCase struct {
+		name          string
+		actionType    orchestrator.StagedActionType
+		mediaType     string
+		targetService string
+		title         string
+		payloadJSON   string
+		wantSeason    *int
+		wantEpisodes  []int
+		wantRule      string
+		wantStatus    string
+	}
+
+	intPtr := func(v int) *int { return &v }
+
+	cases := []testCase{
+		{
+			name:          "add_series_season_2",
+			actionType:    orchestrator.ActionAddSeries,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Add Series S2",
+			payloadJSON: mustJSON(orchestrator.AddSeriesPayload{
+				AddSeriesRequest: servarr.AddSeriesRequest{
+					Title:   "Add Series S2",
+					TVDBID:  1001,
+					Seasons: []servarr.Season{{SeasonNumber: 1, Monitored: false}, {SeasonNumber: 2, Monitored: true}},
+				},
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Add Series S2", AnilistStatus: "CURRENT"},
+				TargetSeason:       2,
+				AnilistID:          1001,
+			}),
+			wantSeason: intPtr(2),
+			wantStatus: "CURRENT",
+		},
+		{
+			name:          "add_series_specials_monitored",
+			actionType:    orchestrator.ActionAddSeries,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Add Specials Monitored",
+			payloadJSON: mustJSON(orchestrator.AddSeriesPayload{
+				AddSeriesRequest: servarr.AddSeriesRequest{
+					Title:   "Add Specials Monitored",
+					TVDBID:  1002,
+					Seasons: []servarr.Season{{SeasonNumber: 0, Monitored: true}, {SeasonNumber: 1, Monitored: false}},
+				},
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Add Specials Monitored", AnilistStatus: "PLANNING"},
+				TargetSeason:       0,
+				AnilistID:          1002,
+			}),
+			wantSeason: intPtr(0),
+			wantStatus: "PLANNING",
+		},
+		{
+			name:          "add_series_specials_unmonitored_single_season",
+			actionType:    orchestrator.ActionAddSeries,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Add Specials Single",
+			payloadJSON: mustJSON(orchestrator.AddSeriesPayload{
+				AddSeriesRequest: servarr.AddSeriesRequest{
+					Title:   "Add Specials Single",
+					TVDBID:  1003,
+					Seasons: []servarr.Season{{SeasonNumber: 0, Monitored: false}},
+				},
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Add Specials Single"},
+				TargetSeason:       0,
+				AnilistID:          1003,
+			}),
+			wantSeason: intPtr(0),
+		},
+		{
+			name:          "add_movie",
+			actionType:    orchestrator.ActionAddMovie,
+			mediaType:     "MOVIE",
+			targetService: "RADARR",
+			title:         "Add Movie",
+			payloadJSON: mustJSON(orchestrator.AddMoviePayload{
+				AddMovieRequest:    servarr.AddMovieRequest{Title: "Add Movie", TMDBID: 2001},
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Add Movie", AnilistStatus: "CURRENT"},
+				AnilistID:          2001,
+			}),
+			wantStatus: "CURRENT",
+		},
+		{
+			name:          "monitor_season_episode_slice",
+			actionType:    orchestrator.ActionMonitorSeason,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Monitor Split Cour",
+			payloadJSON: mustJSON(orchestrator.MonitorSeasonPayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Monitor Split Cour", AnilistStatus: "CURRENT"},
+				SeriesID:           10,
+				TVDBID:             1004,
+				SeasonNumber:       1,
+				EpisodeNumbers:     []int{13, 14},
+				AnilistID:          1004,
+				SplitCour:          true,
+			}),
+			wantSeason:   intPtr(1),
+			wantEpisodes: []int{13, 14},
+			wantStatus:   "CURRENT",
+		},
+		{
+			name:          "monitor_season_specials_whole",
+			actionType:    orchestrator.ActionMonitorSeason,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Monitor Specials",
+			payloadJSON: mustJSON(orchestrator.MonitorSeasonPayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Monitor Specials"},
+				SeriesID:           11,
+				TVDBID:             1005,
+				SeasonNumber:       0,
+				AnilistID:          1005,
+			}),
+			wantSeason: intPtr(0),
+		},
+		{
+			name:          "unmonitor_season_completed",
+			actionType:    orchestrator.ActionUnmonitorSeason,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Unmonitor S2",
+			payloadJSON: mustJSON(orchestrator.MonitorSeasonPayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Unmonitor S2", AnilistStatus: "COMPLETED"},
+				SeriesID:           12,
+				TVDBID:             1006,
+				SeasonNumber:       2,
+				Rule:               "UNMONITOR_COMPLETED",
+				AnilistID:          1006,
+			}),
+			wantSeason: intPtr(2),
+			wantRule:   "UNMONITOR_COMPLETED",
+			wantStatus: "COMPLETED",
+		},
+		{
+			name:          "unmonitor_movie_dropped",
+			actionType:    orchestrator.ActionUnmonitorMovie,
+			mediaType:     "MOVIE",
+			targetService: "RADARR",
+			title:         "Unmonitor Movie",
+			payloadJSON: mustJSON(orchestrator.UnmonitorMoviePayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Unmonitor Movie", AnilistStatus: "DROPPED"},
+				MovieID:            20,
+				TMDBID:             2002,
+				Title:              "Unmonitor Movie",
+				Rule:               "UNMONITOR_DROPPED",
+				AnilistID:          2002,
+			}),
+			wantRule:   "UNMONITOR_DROPPED",
+			wantStatus: "DROPPED",
+		},
+		{
+			name:          "unmonitor_episode_specials",
+			actionType:    orchestrator.ActionUnmonitorEpisode,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Unmonitor Watched Specials",
+			payloadJSON: mustJSON(orchestrator.UnmonitorEpisodePayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Unmonitor Watched Specials", AnilistStatus: "CURRENT"},
+				SeriesID:           13,
+				TVDBID:             1007,
+				EpisodeSeason:      0,
+				EpisodeIDs:         []int{1, 2},
+				EpisodeNumbers:     []int{1, 2},
+				AnilistID:          1007,
+			}),
+			wantSeason:   intPtr(0),
+			wantEpisodes: []int{1, 2},
+			wantRule:     "UNMONITOR_WATCHED",
+			wantStatus:   "CURRENT",
+		},
+		{
+			name:          "delete_episode_file_watched",
+			actionType:    orchestrator.ActionDeleteEpisodeFile,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Delete Watched Ep",
+			payloadJSON: mustJSON(orchestrator.DeleteEpisodeFilePayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Delete Watched Ep", AnilistStatus: "CURRENT"},
+				SeriesID:           14,
+				TVDBID:             1008,
+				EpisodeSeason:      1,
+				EpisodeIDs:         []int{5},
+				EpisodeNumbers:     []int{5},
+				EpisodeFileIDs:     []int{500},
+				RequireUnmonitored: &reqUnmon,
+				AnilistID:          1008,
+			}),
+			wantSeason:   intPtr(1),
+			wantEpisodes: []int{5},
+			wantRule:     "DELETE_WATCHED",
+			wantStatus:   "CURRENT",
+		},
+		{
+			name:          "delete_file_sonarr_specials_dropped",
+			actionType:    orchestrator.ActionDeleteFile,
+			mediaType:     "SERIES",
+			targetService: "SONARR",
+			title:         "Delete Dropped Specials",
+			payloadJSON: mustJSON(orchestrator.DeleteFilePayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Delete Dropped Specials", AnilistStatus: "DROPPED"},
+				SeriesID:           15,
+				TVDBID:             1009,
+				EpisodeSeason:      0,
+				EpisodeIDs:         []int{3, 4},
+				EpisodeNumbers:     []int{3, 4},
+				EpisodeFileIDs:     []int{601, 602},
+				RequireUnmonitored: &reqUnmon,
+				Rule:               "DELETE_DROPPED",
+				AnilistID:          1009,
+			}),
+			wantSeason:   intPtr(0),
+			wantEpisodes: []int{3, 4},
+			wantRule:     "DELETE_DROPPED",
+			wantStatus:   "DROPPED",
+		},
+		{
+			name:          "delete_file_radarr_completed",
+			actionType:    orchestrator.ActionDeleteFile,
+			mediaType:     "MOVIE",
+			targetService: "RADARR",
+			title:         "Delete Completed Movie",
+			payloadJSON: mustJSON(orchestrator.DeleteFilePayload{
+				StagedActivityMeta: orchestrator.StagedActivityMeta{TitleRomaji: "Delete Completed Movie", AnilistStatus: "COMPLETED"},
+				MovieID:            21,
+				MovieFileID:        701,
+				TMDBID:             2003,
+				RequireUnmonitored: &reqUnmon,
+				Rule:               "DELETE_COMPLETED",
+				AnilistID:          2003,
+			}),
+			wantRule:   "DELETE_COMPLETED",
+			wantStatus: "COMPLETED",
+		},
+	}
+
+	ids := make([]int, len(cases))
+	if err := db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for i, tc := range cases {
+			res, err := tx.ExecContext(ctx, `
+				INSERT INTO staged_sync_actions (action_type, media_type, title, target_service, target_endpoint, payload_json, status)
+				VALUES (?, ?, ?, ?, 'http://example.invalid', ?, 'PENDING');
+			`, string(tc.actionType), tc.mediaType, tc.title, tc.targetService, tc.payloadJSON)
+			if err != nil {
+				return err
+			}
+			id, _ := res.LastInsertId()
+			ids[i] = int(id)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed staged actions: %v", err)
+	}
+
+	if err := db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for _, id := range ids {
+			if err := orchestrator.RejectStagedActionTx(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("RejectStagedActionTx failed: %v", err)
+	}
+
+	page, err := db.QueryActivityHistory(ctx, storage.ActivityQuery{Page: 1, PageSize: 50, EventType: storage.ActivityEventStagedRejected})
+	if err != nil {
+		t.Fatalf("query activity: %v", err)
+	}
+	if page.TotalRecords != len(cases) {
+		t.Fatalf("expected %d STAGED_REJECTED rows, got %d", len(cases), page.TotalRecords)
+	}
+
+	byStagedID := make(map[int]storage.ActivityRecord, len(page.Records))
+	for _, rec := range page.Records {
+		sid, ok := rec.Details["stagedActionId"].(float64)
+		if !ok {
+			t.Fatalf("record %d missing stagedActionId: %+v", rec.ID, rec.Details)
+		}
+		byStagedID[int(sid)] = rec
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, ok := byStagedID[ids[i]]
+			if !ok {
+				t.Fatalf("missing activity record for staged action %d", ids[i])
+			}
+			if tc.wantSeason != nil {
+				got, exists := rec.Details["season"]
+				if !exists {
+					t.Errorf("expected season=%d, got missing in details=%+v", *tc.wantSeason, rec.Details)
+				} else if gotNum, ok := got.(float64); !ok || int(gotNum) != *tc.wantSeason {
+					t.Errorf("expected season=%d, got %T(%v)", *tc.wantSeason, got, got)
+				}
+			} else if _, exists := rec.Details["season"]; exists {
+				t.Errorf("expected no season key, got %+v", rec.Details["season"])
+			}
+
+			if len(tc.wantEpisodes) > 0 {
+				rawEps, ok := rec.Details["episodes"].([]any)
+				if !ok || len(rawEps) != len(tc.wantEpisodes) {
+					t.Errorf("expected episodes=%v, got %+v", tc.wantEpisodes, rec.Details["episodes"])
+				} else {
+					for j, wantEp := range tc.wantEpisodes {
+						if int(rawEps[j].(float64)) != wantEp {
+							t.Errorf("episodes[%d]: want %d, got %v", j, wantEp, rawEps[j])
+						}
+					}
+				}
+			} else if _, exists := rec.Details["episodes"]; exists {
+				t.Errorf("expected no episodes key, got %+v", rec.Details["episodes"])
+			}
+
+			if tc.wantRule != "" {
+				if got, _ := rec.Details["rule"].(string); got != tc.wantRule {
+					t.Errorf("expected rule=%q, got %+v", tc.wantRule, rec.Details["rule"])
+				}
+			} else if _, exists := rec.Details["rule"]; exists {
+				t.Errorf("expected no rule key, got %+v", rec.Details["rule"])
+			}
+
+			if tc.wantStatus != "" {
+				if got, _ := rec.Details["anilistStatus"].(string); got != tc.wantStatus {
+					t.Errorf("expected anilistStatus=%q, got %+v", tc.wantStatus, rec.Details["anilistStatus"])
+				}
+			} else if _, exists := rec.Details["anilistStatus"]; exists {
+				t.Errorf("expected no anilistStatus key, got %+v", rec.Details["anilistStatus"])
+			}
+		})
+	}
+}

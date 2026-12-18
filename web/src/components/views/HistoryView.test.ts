@@ -111,19 +111,22 @@ it('renders item-level activity history columns, filters, debounced search, pagi
 
   // Verify table columns and row content.
   const headers = [...document.querySelectorAll('thead th')].map((th) => th.textContent?.trim());
-  expect(headers).toEqual(['Event', 'Title', 'Target', 'Trigger', 'Date']);
+  expect(headers).toEqual(['Event', 'Title', 'Details', 'Target', 'Trigger', 'Date']);
 
   const firstRow = document.querySelector('tbody tr') as HTMLTableRowElement;
   expect(firstRow.textContent).toContain('Added');
   expect(firstRow.textContent).toContain('Sousou no Frieren');
   expect(firstRow.textContent).toContain("Frieren: Beyond Journey's End");
+  expect(firstRow.textContent).toContain('Series · Season 1');
   expect(firstRow.textContent).toContain('Sonarr');
   expect(firstRow.textContent).toContain('Scheduled');
   expect(firstRow.textContent).toContain(new Date(occurredAt).toLocaleString());
 
-  // Click row -> Details modal opens with AniList link, Sync Run ID, Reason, and JSON details.
+  // Click row -> Details modal opens with Summary, AniList link, Sync Run ID, Reason, and JSON details.
   firstRow.click();
   await vi.waitFor(() => expect(document.body.textContent).toContain('Activity Details'));
+  const modalTerms = [...document.querySelectorAll('dl dt')].map((dt) => dt.textContent?.trim());
+  expect(modalTerms).toContain('Summary');
   const anilistLink = document.querySelector('a[href="https://anilist.co/anime/154587"]');
   expect(anilistLink).not.toBeNull();
   expect(document.body.textContent).toContain('#42');
@@ -229,4 +232,427 @@ it('supports keyboard-focusable title button and keeps page/filter state consist
   eventSelect.dispatchEvent(new Event('change'));
   await vi.waitFor(() => expect(document.querySelectorAll('tbody tr')).toHaveLength(0));
   expect(document.body.textContent).toContain('backend unavailable');
+});
+
+it('renders concise Details summaries across all event types, Season 0, range collapsing, and untruncated modal Summary', async () => {
+  const occurredAt = '2026-12-05T18:30:00Z';
+  const rows = [
+    {
+      id: 1,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Single Ep Delete',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted 1 watched episode file in season 1',
+      details: { season: 1, episodes: [5], filesDeleted: 1, rule: 'DELETE_WATCHED', anilistStatus: 'CURRENT' },
+      wantCell: 'Episode file · S01E05 (watched)',
+    },
+    {
+      id: 2,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Multi-Ep Single File',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted 1 watched episode file in season 1',
+      details: { season: 1, episodes: [1, 2], filesDeleted: 1, rule: 'DELETE_WATCHED' },
+      wantCell: 'Episode file · S01E01-E02 (watched)',
+    },
+    {
+      id: 3,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Completed Season Delete',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted 12 episode file(s) in season 1',
+      details: { season: 1, episodes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], filesDeleted: 12, rule: 'DELETE_COMPLETED' },
+      wantCell: 'Episode files · S01E01-E12 (completed)',
+    },
+    {
+      id: 4,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Specials Delete',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted 2 episode file(s) in season 0',
+      details: { season: 0, episodes: [1, 2], filesDeleted: 2, rule: 'DELETE_DROPPED' },
+      wantCell: 'Episode files · S00E01-E02 (dropped)',
+    },
+    {
+      id: 5,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Long Running Episode',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted 1 watched episode file in season 21',
+      details: { season: 21, episodes: [1105], filesDeleted: 1, rule: 'DELETE_WATCHED' },
+      wantCell: 'Episode file · S21E1105 (watched)',
+    },
+    {
+      id: 6,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Legacy Missing Episodes',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted 3 episode file(s) in season 1',
+      details: { season: 1, filesDeleted: 3, anilistStatus: 'COMPLETED' },
+      wantCell: '3 episode files · Season 1 (completed)',
+    },
+    {
+      id: 7,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Legacy Missing Count Specials',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted episode files',
+      details: { season: 0 },
+      wantCell: 'Episode files · Specials',
+    },
+    {
+      id: 8,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'USER',
+      titleRomaji: 'Radarr Completed Movie',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Deleted movie file in Radarr (COMPLETED)',
+      details: { filesDeleted: 1, rule: 'DELETE_COMPLETED' },
+      wantCell: 'Movie file (completed)',
+    },
+    {
+      id: 9,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'USER',
+      titleRomaji: 'Radarr Legacy Movie',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Deleted movie file in Radarr (COMPLETED, staged action)',
+      details: { filesDeleted: 1, stagedActionId: 9, stagedActionType: 'DELETE_FILE' },
+      wantCell: 'Movie file',
+    },
+    {
+      id: 10,
+      occurredAt,
+      eventType: 'UNMONITORED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Unmonitor Watched Eps',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Unmonitored 3 watched episode(s) in season 1',
+      details: { season: 1, episodes: [1, 2, 3], rule: 'UNMONITOR_WATCHED' },
+      wantCell: 'S01E01-E03 (watched)',
+    },
+    {
+      id: 11,
+      occurredAt,
+      eventType: 'UNMONITORED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Unmonitor Specials Dropped',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Unmonitored season 0 in Sonarr (DROPPED)',
+      details: { season: 0, rule: 'UNMONITOR_DROPPED' },
+      wantCell: 'Specials (dropped)',
+    },
+    {
+      id: 12,
+      occurredAt,
+      eventType: 'UNMONITORED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Unmonitor Radarr Movie',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Unmonitored movie in Radarr (DROPPED)',
+      details: { anilistStatus: 'DROPPED' },
+      wantCell: 'Movie (dropped)',
+    },
+    {
+      id: 13,
+      occurredAt,
+      eventType: 'MONITORED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Fragmented Monitor',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Monitored 7 episode(s) in season 1 (CURRENT)',
+      details: { season: 1, episodes: [11, 5, 1, 3, 7, 8, 10, 5], anilistStatus: 'CURRENT' },
+      wantCell: 'S01E01, E03, E05, +4 more',
+      wantTitle: 'S01E01, E03, E05, E07-E08, E10-E11',
+    },
+    {
+      id: 14,
+      occurredAt,
+      eventType: 'MONITORED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Monitor Specials',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Monitored season 0 in Sonarr',
+      details: { season: 0, anilistStatus: 'PLANNING' },
+      wantCell: 'Specials',
+    },
+    {
+      id: 15,
+      occurredAt,
+      eventType: 'ADDED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Added Specials',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Added series to Sonarr (PLANNING)',
+      details: { season: 0, anilistStatus: 'PLANNING' },
+      wantCell: 'Series · Specials',
+    },
+    {
+      id: 16,
+      occurredAt,
+      eventType: 'ADDED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Added Movie',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Added movie to Radarr (CURRENT)',
+      details: { anilistStatus: 'CURRENT', qualityProfileId: 4 },
+      wantCell: 'Movie',
+    },
+    {
+      id: 17,
+      occurredAt,
+      eventType: 'ADDED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Added Legacy Series',
+      targetService: 'SONARR',
+      reason: 'Added series to Sonarr',
+      wantCell: 'Series',
+    },
+    {
+      id: 18,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Delete Ep',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged delete episode file action',
+      details: { stagedActionId: 1, stagedActionType: 'DELETE_EPISODE_FILE', season: 1, episodes: [5], rule: 'DELETE_WATCHED' },
+      wantCell: 'Delete episode file · S01E05 (watched)',
+    },
+    {
+      id: 19,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Delete Specials',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged delete file action',
+      details: { stagedActionId: 2, stagedActionType: 'DELETE_FILE', season: 0, episodes: [1, 2], rule: 'DELETE_DROPPED' },
+      wantCell: 'Delete episode files · S00E01-E02 (dropped)',
+    },
+    {
+      id: 20,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Delete Movie',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Rejected staged delete file action',
+      details: { stagedActionId: 3, stagedActionType: 'DELETE_FILE', rule: 'DELETE_COMPLETED' },
+      wantCell: 'Delete movie file (completed)',
+    },
+    {
+      id: 21,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Split Cour Monitor',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged monitor season action',
+      details: { stagedActionId: 4, stagedActionType: 'MONITOR_SEASON', season: 1, episodes: [13, 14] },
+      wantCell: 'Monitor episodes · S01E13-E14',
+    },
+    {
+      id: 22,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Unmonitor Season',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged unmonitor season action',
+      details: { stagedActionId: 5, stagedActionType: 'UNMONITOR_SEASON', season: 2, rule: 'UNMONITOR_COMPLETED' },
+      wantCell: 'Unmonitor season · Season 2 (completed)',
+    },
+    {
+      id: 23,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Add Movie',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Rejected staged add movie action',
+      details: { stagedActionId: 6, stagedActionType: 'ADD_MOVIE' },
+      wantCell: 'Add movie',
+    },
+    {
+      id: 24,
+      occurredAt,
+      eventType: 'QUEUED_FOR_REVIEW',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Missing Override Eps',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Queued for review (MISSING_OVERRIDE_EPISODES)',
+      details: { queueReason: 'MISSING_OVERRIDE_EPISODES', season: 1, episodes: [13, 14] },
+      wantCell: 'Missing override episodes · S01E13-E14',
+    },
+    {
+      id: 25,
+      occurredAt,
+      eventType: 'QUEUED_FOR_REVIEW',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Special Needs Mapping',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Queued for review (SPECIAL_WITHOUT_MAPPING)',
+      details: { queueReason: 'SPECIAL_WITHOUT_MAPPING' },
+      wantCell: 'Special without mapping',
+    },
+    {
+      id: 26,
+      occurredAt,
+      eventType: 'REVIEW_RESOLVED',
+      triggerType: 'USER',
+      titleRomaji: 'Resolved Mixed Specials',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Resolved review item #10 (SERIES)',
+      details: { seasons: '0,1', titleOverride: 'Hidden In Cell' },
+      wantCell: 'Specials, Season 1',
+    },
+    {
+      id: 27,
+      occurredAt,
+      eventType: 'REVIEW_RESOLVED',
+      triggerType: 'USER',
+      titleRomaji: 'Resolved Multi Season',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Resolved review item #11 (SERIES)',
+      details: { seasons: '1,2' },
+      wantCell: 'Seasons 1, 2',
+    },
+    {
+      id: 28,
+      occurredAt,
+      eventType: 'OVERRIDE_SAVED',
+      triggerType: 'USER',
+      titleRomaji: 'Updated Specials Override',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Updated mapping override (SERIES)',
+      details: { mediaType: 'SERIES', updated: true, seasons: '0', episodes: [1, 2], titleOverride: 'Alt Title' },
+      wantCell: 'Updated · S00E01-E02',
+    },
+    {
+      id: 29,
+      occurredAt,
+      eventType: 'OVERRIDE_SAVED',
+      triggerType: 'USER',
+      titleRomaji: 'Created Movie Override',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Created mapping override (MOVIE)',
+      details: { mediaType: 'MOVIE', updated: false },
+      wantCell: 'Created · Movie',
+    },
+    {
+      id: 30,
+      occurredAt,
+      eventType: 'OVERRIDE_DELETED',
+      triggerType: 'USER',
+      titleRomaji: 'Deleted Override',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted mapping override (SERIES)',
+      details: { mediaType: 'SERIES', seasons: '2' },
+      wantCell: 'Season 2',
+    },
+    {
+      id: 31,
+      occurredAt,
+      eventType: 'IGNORED',
+      triggerType: 'USER',
+      titleRomaji: 'Ignored Recap',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Recap special not needed',
+      details: { ignoreReason: 'Recap special not needed' },
+      wantCell: 'Recap special not needed',
+    },
+    {
+      id: 32,
+      occurredAt,
+      eventType: 'UNIGNORED',
+      triggerType: 'USER',
+      titleRomaji: 'Unignored Show',
+      mediaType: 'SERIES',
+      targetService: 'NONE',
+      reason: 'Removed from blocklist',
+      details: { ignoreReason: 'Old reason should stay modal only' },
+      wantCell: 'Removed from blocklist',
+    },
+  ];
+
+  const fetchMock = vi.fn().mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        page: 1,
+        pageSize: 50,
+        totalRecords: rows.length,
+        records: rows.map(({ wantCell: _wc, wantTitle: _wt, ...rec }) => rec),
+      }),
+      { headers: { 'content-type': 'application/json' } },
+    ),
+  );
+  vi.stubGlobal('fetch', fetchMock);
+
+  component = new HistoryView({ target: document.body });
+  await vi.waitFor(() => expect(document.querySelectorAll('tbody tr')).toHaveLength(rows.length));
+
+  const trs = [...document.querySelectorAll('tbody tr')] as HTMLTableRowElement[];
+  rows.forEach((row, idx) => {
+    const detailsCell = trs[idx].querySelector('td.detailsCell') as HTMLTableCellElement | null;
+    expect(detailsCell, `row ${row.id} (${row.titleRomaji}) missing td.detailsCell`).not.toBeNull();
+    expect(detailsCell?.textContent?.trim(), `row ${row.id} (${row.titleRomaji})`).toBe(row.wantCell);
+    expect(detailsCell?.getAttribute('title'), `row ${row.id} tooltip`).toBe(row.wantTitle ?? row.wantCell);
+  });
+
+  // Click fragmented row (#13) -> modal Summary displays full untruncated episode list.
+  const fragmentedRowIndex = rows.findIndex((r) => r.id === 13);
+  trs[fragmentedRowIndex].click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Activity Details'));
+
+  const dts = [...document.querySelectorAll('dl dt')];
+  const summaryDt = dts.find((dt) => dt.textContent?.trim() === 'Summary');
+  expect(summaryDt).toBeDefined();
+  expect(summaryDt?.nextElementSibling?.textContent?.trim()).toBe('S01E01, E03, E05, E07-E08, E10-E11');
 });
