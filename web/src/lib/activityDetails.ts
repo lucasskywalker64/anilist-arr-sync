@@ -17,6 +17,10 @@ function exact(text: string): ActivitySummary {
   return { inline: text, full: text };
 }
 
+function recordDetails(record: ActivityRecord): Record<string, unknown> {
+  return record.details ?? {};
+}
+
 function padNum(n: number): string {
   return String(n).padStart(2, '0');
 }
@@ -65,6 +69,18 @@ function collapseEpisodeSegments(sortedEpisodes: number[]): EpisodeSegment[] {
   return segments;
 }
 
+function formatCappedSegments(segments: EpisodeSegment[], formatted: string[], prefix = ''): ActivitySummary {
+  const full = `${prefix}${formatted.join(', ')}`;
+  if (segments.length <= MAX_INLINE_SEGMENTS) {
+    return { inline: full, full };
+  }
+  const remainingEpisodes = segments
+    .slice(MAX_INLINE_SEGMENTS)
+    .reduce((sum, seg) => sum + seg.count, 0);
+  const inline = `${prefix}${formatted.slice(0, MAX_INLINE_SEGMENTS).join(', ')}, +${remainingEpisodes} more`;
+  return { inline, full };
+}
+
 function formatEpisodeRanges(season: number, sortedEpisodes: number[]): ActivitySummary {
   const segments = collapseEpisodeSegments(sortedEpisodes);
   const seasonPrefix = `S${padNum(season)}`;
@@ -75,17 +91,7 @@ function formatEpisodeRanges(season: number, sortedEpisodes: number[]): Activity
     }
     return `${prefix}${padNum(seg.start)}-E${padNum(seg.end)}`;
   });
-
-  const full = formatted.join(', ');
-  if (segments.length <= MAX_INLINE_SEGMENTS) {
-    return { inline: full, full };
-  }
-
-  const remainingEpisodes = segments
-    .slice(MAX_INLINE_SEGMENTS)
-    .reduce((sum, seg) => sum + seg.count, 0);
-  const inline = `${formatted.slice(0, MAX_INLINE_SEGMENTS).join(', ')}, +${remainingEpisodes} more`;
-  return { inline, full };
+  return formatCappedSegments(segments, formatted);
 }
 
 function formatBareEpisodeRanges(sortedEpisodes: number[]): ActivitySummary {
@@ -93,16 +99,8 @@ function formatBareEpisodeRanges(sortedEpisodes: number[]): ActivitySummary {
   const formatted = segments.map((seg) =>
     seg.start === seg.end ? String(seg.start) : `${seg.start}-${seg.end}`,
   );
-  const label = sortedEpisodes.length === 1 ? 'Episode' : 'Episodes';
-  const full = `${label} ${formatted.join(', ')}`;
-  if (segments.length <= MAX_INLINE_SEGMENTS) {
-    return { inline: full, full };
-  }
-  const remainingEpisodes = segments
-    .slice(MAX_INLINE_SEGMENTS)
-    .reduce((sum, seg) => sum + seg.count, 0);
-  const inline = `${label} ${formatted.slice(0, MAX_INLINE_SEGMENTS).join(', ')}, +${remainingEpisodes} more`;
-  return { inline, full };
+  const label = sortedEpisodes.length === 1 ? 'Episode ' : 'Episodes ';
+  return formatCappedSegments(segments, formatted, label);
 }
 
 function formatSeasonOnly(season: number): string {
@@ -169,7 +167,7 @@ function singleSeasonScope(details: Record<string, unknown>): ActivitySummary | 
   return null;
 }
 
-function resolveMediaKind(record: ActivityRecord, details: Record<string, unknown>): 'MOVIE' | 'SERIES' | 'UNKNOWN' {
+function resolveMediaKind(record: ActivityRecord): 'MOVIE' | 'SERIES' | 'UNKNOWN' {
   const target = (record.targetService || '').toUpperCase();
   if (target === 'RADARR') return 'MOVIE';
   if (target === 'SONARR') return 'SERIES';
@@ -177,6 +175,7 @@ function resolveMediaKind(record: ActivityRecord, details: Record<string, unknow
   const topMedia = (record.mediaType || '').toUpperCase();
   if (topMedia === 'MOVIE' || topMedia === 'SERIES') return topMedia;
 
+  const details = recordDetails(record);
   const detailMedia = typeof details.mediaType === 'string' ? details.mediaType.toUpperCase() : '';
   if (detailMedia === 'MOVIE' || detailMedia === 'SERIES') return detailMedia;
 
@@ -220,8 +219,9 @@ function humanizeToken(raw: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
-function formatDeleted(record: ActivityRecord, details: Record<string, unknown>): ActivitySummary {
-  const kind = resolveMediaKind(record, details);
+function formatDeleted(record: ActivityRecord): ActivitySummary {
+  const details = recordDetails(record);
+  const kind = resolveMediaKind(record);
   const qualifier = cleanupQualifier(details);
 
   if (kind === 'MOVIE') {
@@ -248,8 +248,9 @@ function formatDeleted(record: ActivityRecord, details: Record<string, unknown>)
   return withQualifier(joinWithScope('Episode files', scope), qualifier);
 }
 
-function formatUnmonitored(record: ActivityRecord, details: Record<string, unknown>): ActivitySummary {
-  const kind = resolveMediaKind(record, details);
+function formatUnmonitored(record: ActivityRecord): ActivitySummary {
+  const details = recordDetails(record);
+  const kind = resolveMediaKind(record);
   const qualifier = cleanupQualifier(details);
 
   if (kind === 'MOVIE') {
@@ -263,35 +264,38 @@ function formatUnmonitored(record: ActivityRecord, details: Record<string, unkno
   return kind === 'SERIES' ? withQualifier(exact('Series'), qualifier) : exact('');
 }
 
-function formatMonitored(record: ActivityRecord, details: Record<string, unknown>): ActivitySummary {
-  const scope = singleSeasonScope(details);
+function formatMonitored(record: ActivityRecord): ActivitySummary {
+  const scope = singleSeasonScope(recordDetails(record));
   if (scope) return scope;
-  const kind = resolveMediaKind(record, details);
+  const kind = resolveMediaKind(record);
   if (kind === 'MOVIE') return exact('Movie');
   if (kind === 'SERIES') return exact('Series');
   return exact('');
 }
 
-function formatAdded(record: ActivityRecord, details: Record<string, unknown>): ActivitySummary {
-  const kind = resolveMediaKind(record, details);
+function formatAdded(record: ActivityRecord): ActivitySummary {
+  const kind = resolveMediaKind(record);
   if (kind === 'MOVIE') {
     return exact('Movie');
   }
-  const season = parseNonNegInt(details.season);
+  const season = parseNonNegInt(recordDetails(record).season);
   if (season !== null) {
     return exact(`Series · ${formatSeasonOnly(season)}`);
   }
   return kind === 'SERIES' ? exact('Series') : exact('');
 }
 
-function formatStagedRejected(record: ActivityRecord, details: Record<string, unknown>): ActivitySummary {
+function formatStagedRejected(record: ActivityRecord): ActivitySummary {
+  const details = recordDetails(record);
   const actionType = typeof details.stagedActionType === 'string'
     ? details.stagedActionType.trim().toUpperCase()
     : '';
-  const kind = resolveMediaKind(record, details);
+  const kind = resolveMediaKind(record);
   const episodes = parseEpisodes(details.episodes);
   const scope = singleSeasonScope(details);
   const qualifier = cleanupQualifier(details);
+  const episodeWord = episodes.length === 1 ? 'episode' : 'episodes';
+  const episodeFileLabel = episodes.length === 1 ? 'Delete episode file' : 'Delete episode files';
 
   switch (actionType) {
     case 'ADD_MOVIE':
@@ -299,32 +303,23 @@ function formatStagedRejected(record: ActivityRecord, details: Record<string, un
     case 'ADD_SERIES':
       return joinWithScope('Add series', scope);
     case 'MONITOR_SEASON':
-      return joinWithScope(episodes.length > 0 ? 'Monitor episodes' : 'Monitor season', scope);
+      return joinWithScope(episodes.length > 0 ? `Monitor ${episodeWord}` : 'Monitor season', scope);
     case 'UNMONITOR_SEASON':
       return withQualifier(
-        joinWithScope(episodes.length > 0 ? 'Unmonitor episodes' : 'Unmonitor season', scope),
+        joinWithScope(episodes.length > 0 ? `Unmonitor ${episodeWord}` : 'Unmonitor season', scope),
         qualifier,
       );
     case 'UNMONITOR_MOVIE':
       return withQualifier(exact('Unmonitor movie'), qualifier);
     case 'UNMONITOR_EPISODE':
-      return withQualifier(
-        joinWithScope(episodes.length === 1 ? 'Unmonitor episode' : 'Unmonitor episodes', scope),
-        qualifier,
-      );
-    case 'DELETE_EPISODE_FILE':
-      return withQualifier(
-        joinWithScope(episodes.length === 1 ? 'Delete episode file' : 'Delete episode files', scope),
-        qualifier,
-      );
+      return withQualifier(joinWithScope(`Unmonitor ${episodeWord}`, scope), qualifier);
     case 'DELETE_FILE':
       if (kind === 'MOVIE') {
         return withQualifier(exact('Delete movie file'), qualifier);
       }
-      return withQualifier(
-        joinWithScope(episodes.length === 1 ? 'Delete episode file' : 'Delete episode files', scope),
-        qualifier,
-      );
+      return withQualifier(joinWithScope(episodeFileLabel, scope), qualifier);
+    case 'DELETE_EPISODE_FILE':
+      return withQualifier(joinWithScope(episodeFileLabel, scope), qualifier);
     default: {
       const label = humanizeToken(actionType);
       return label ? joinWithScope(label, scope) : (scope ?? exact(''));
@@ -355,8 +350,9 @@ function formatQueuedForReview(details: Record<string, unknown>): ActivitySummar
   return joinWithScope(label, scope);
 }
 
-function formatMappingScope(record: ActivityRecord, details: Record<string, unknown>): ActivitySummary {
-  const kind = resolveMediaKind(record, details);
+function formatMappingScope(record: ActivityRecord): ActivitySummary {
+  const details = recordDetails(record);
+  const kind = resolveMediaKind(record);
   if (kind === 'MOVIE') {
     return exact('Movie');
   }
@@ -366,29 +362,29 @@ function formatMappingScope(record: ActivityRecord, details: Record<string, unkn
 }
 
 export function formatActivitySummary(record: ActivityRecord): ActivitySummary {
-  const details = record.details ?? {};
+  const details = recordDetails(record);
   switch (record.eventType) {
     case 'DELETED':
-      return formatDeleted(record, details);
+      return formatDeleted(record);
     case 'UNMONITORED':
-      return formatUnmonitored(record, details);
+      return formatUnmonitored(record);
     case 'MONITORED':
-      return formatMonitored(record, details);
+      return formatMonitored(record);
     case 'ADDED':
-      return formatAdded(record, details);
+      return formatAdded(record);
     case 'STAGED_REJECTED':
-      return formatStagedRejected(record, details);
+      return formatStagedRejected(record);
     case 'QUEUED_FOR_REVIEW':
       return formatQueuedForReview(details);
     case 'REVIEW_RESOLVED':
-      return formatMappingScope(record, details);
+      return formatMappingScope(record);
     case 'OVERRIDE_SAVED': {
       const verb = details.updated ? 'Updated' : 'Created';
-      const scope = formatMappingScope(record, details);
+      const scope = formatMappingScope(record);
       return scope.inline ? joinWithScope(verb, scope) : exact(verb);
     }
     case 'OVERRIDE_DELETED':
-      return formatMappingScope(record, details);
+      return formatMappingScope(record);
     case 'IGNORED': {
       const reason =
         (typeof details.ignoreReason === 'string' && details.ignoreReason.trim()) ||

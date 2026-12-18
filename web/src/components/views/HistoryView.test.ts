@@ -620,6 +620,137 @@ it('renders concise Details summaries across all event types, Season 0, range co
       details: { ignoreReason: 'Old reason should stay modal only' },
       wantCell: 'Removed from blocklist',
     },
+    {
+      id: 33,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Delete Plural Fallback Single',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted episode file',
+      details: { season: 1, episodes: [5], rule: 'DELETE_WATCHED' },
+      wantCell: 'Episode file · S01E05 (watched)',
+    },
+    {
+      id: 34,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Delete Plural Fallback Multi',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted episode files',
+      details: { season: 1, episodes: [5, 6], rule: 'DELETE_WATCHED' },
+      wantCell: 'Episode files · S01E05-E06 (watched)',
+    },
+    {
+      id: 35,
+      occurredAt,
+      eventType: 'DELETED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Delete Missing Episodes Singular',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Deleted 1 episode file in season 1',
+      details: { season: 1, filesDeleted: 1, rule: 'DELETE_COMPLETED' },
+      wantCell: '1 episode file · Season 1 (completed)',
+    },
+    {
+      id: 36,
+      occurredAt,
+      eventType: 'IGNORED',
+      triggerType: 'USER',
+      titleRomaji: 'Ignored Reason Fallback',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Ignored from review queue',
+      details: {},
+      wantCell: 'Ignored from review queue',
+    },
+    {
+      id: 37,
+      occurredAt,
+      eventType: 'OVERRIDE_DELETED',
+      triggerType: 'USER',
+      titleRomaji: 'Override Details MediaType Fallback',
+      targetService: 'NONE',
+      reason: 'Deleted mapping override (MOVIE)',
+      details: { mediaType: 'MOVIE' },
+      wantCell: 'Movie',
+    },
+    {
+      id: 38,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Add Series',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged add series action',
+      details: { stagedActionId: 7, stagedActionType: 'ADD_SERIES', season: 1 },
+      wantCell: 'Add series · Season 1',
+    },
+    {
+      id: 39,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Unmonitor Single Ep',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged unmonitor episode action',
+      details: { stagedActionId: 8, stagedActionType: 'UNMONITOR_EPISODE', season: 1, episodes: [4], rule: 'UNMONITOR_WATCHED' },
+      wantCell: 'Unmonitor episode · S01E04 (watched)',
+    },
+    {
+      id: 40,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Unmonitor Movie',
+      mediaType: 'MOVIE',
+      targetService: 'RADARR',
+      reason: 'Rejected staged unmonitor movie action',
+      details: { stagedActionId: 9, stagedActionType: 'UNMONITOR_MOVIE', rule: 'UNMONITOR_DROPPED' },
+      wantCell: 'Unmonitor movie (dropped)',
+    },
+    {
+      id: 41,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Unmonitor Split Cour',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged unmonitor season action',
+      details: { stagedActionId: 10, stagedActionType: 'UNMONITOR_SEASON', season: 1, episodes: [13, 14], rule: 'UNMONITOR_COMPLETED' },
+      wantCell: 'Unmonitor episodes · S01E13-E14 (completed)',
+    },
+    {
+      id: 42,
+      occurredAt,
+      eventType: 'STAGED_REJECTED',
+      triggerType: 'USER',
+      titleRomaji: 'Rejected Monitor Whole Season',
+      mediaType: 'SERIES',
+      targetService: 'SONARR',
+      reason: 'Rejected staged monitor season action',
+      details: { stagedActionId: 11, stagedActionType: 'MONITOR_SEASON', season: 2 },
+      wantCell: 'Monitor season · Season 2',
+    },
+    {
+      id: 43,
+      occurredAt,
+      eventType: 'MONITORED',
+      triggerType: 'SCHEDULED',
+      titleRomaji: 'Empty Summary Row',
+      targetService: 'NONE',
+      reason: '',
+      details: {},
+      wantCell: '-',
+      wantTitle: null,
+    },
   ];
 
   const fetchMock = vi.fn().mockResolvedValue(
@@ -643,7 +774,8 @@ it('renders concise Details summaries across all event types, Season 0, range co
     const detailsCell = trs[idx].querySelector('td.detailsCell') as HTMLTableCellElement | null;
     expect(detailsCell, `row ${row.id} (${row.titleRomaji}) missing td.detailsCell`).not.toBeNull();
     expect(detailsCell?.textContent?.trim(), `row ${row.id} (${row.titleRomaji})`).toBe(row.wantCell);
-    expect(detailsCell?.getAttribute('title'), `row ${row.id} tooltip`).toBe(row.wantTitle ?? row.wantCell);
+    const expectedTitle = row.wantTitle === undefined ? row.wantCell : row.wantTitle;
+    expect(detailsCell?.getAttribute('title'), `row ${row.id} tooltip`).toBe(expectedTitle);
   });
 
   // Click fragmented row (#13) -> modal Summary displays full untruncated episode list.
@@ -655,4 +787,13 @@ it('renders concise Details summaries across all event types, Season 0, range co
   const summaryDt = dts.find((dt) => dt.textContent?.trim() === 'Summary');
   expect(summaryDt).toBeDefined();
   expect(summaryDt?.nextElementSibling?.textContent?.trim()).toBe('S01E01, E03, E05, E07-E08, E10-E11');
+
+  // Close modal, open empty-summary row (#43) -> modal omits Summary row.
+  const closeBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Close');
+  closeBtn?.click();
+  const emptyRowIndex = rows.findIndex((r) => r.id === 43);
+  trs[emptyRowIndex].click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Empty Summary Row'));
+  const emptyModalTerms = [...document.querySelectorAll('dl dt')].map((dt) => dt.textContent?.trim());
+  expect(emptyModalTerms).not.toContain('Summary');
 });
