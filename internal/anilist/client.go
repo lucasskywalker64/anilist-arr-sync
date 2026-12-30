@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
+	"math/rand/v2" // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used -- non-cryptographic retry backoff jitter
 	"net/http"
 	"regexp"
 	"slices"
@@ -595,6 +595,7 @@ func addJitter(d time.Duration) time.Duration {
 	if maxExtra <= 0 {
 		return d
 	}
+	// #nosec G404 -- non-cryptographic retry backoff jitter
 	jittered := d + rand.N(maxExtra+1)
 	if jittered > defaultMaxBackoff {
 		return defaultMaxBackoff

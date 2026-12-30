@@ -1632,11 +1632,14 @@ func (s *Server) handleFilesystem(w http.ResponseWriter, r *http.Request) {
 		target += string(filepath.Separator)
 	}
 
+	// nosemgrep: go.lang.security.filepath-clean-misuse.filepath-clean-misuse -- authenticated host folder browser intentionally browses host roots
 	target = filepath.Clean(target)
+	// #nosec G703 -- authenticated host folder browser intentionally browses host directories
 	fi, err := os.Stat(target)
 	if err != nil || !fi.IsDir() {
 		// If path doesn't exist, try parent directory or first root
 		if parent := filepath.Dir(target); parent != target {
+			// #nosec G703 -- falls back to parent directory in authenticated host folder browser
 			if pfi, perr := os.Stat(parent); perr == nil && pfi.IsDir() {
 				target = parent
 			} else if len(roots) > 0 {
@@ -1678,6 +1681,7 @@ func (s *Server) handleFilesystem(w http.ResponseWriter, r *http.Request) {
 
 		isDir := entry.IsDir()
 		if !isDir && (entry.Type()&fs.ModeSymlink != 0) {
+			// #nosec G703 -- resolves symlink target type inside the browsed host directory
 			if resolved, err := os.Stat(filepath.Join(target, name)); err == nil && resolved.IsDir() {
 				isDir = true
 			}

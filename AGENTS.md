@@ -14,7 +14,7 @@ Single-context layout. See `docs/agents/domain.md`.
 
 ### Build and test entrypoints
 
-Run Go builds, lint, and tests through `make` targets (`make build`, `make lint`, `make test`, `make go-test`) so `web/dist` is built before Go embeds it.
+Run Go builds, lint, and tests through `make` targets (`make build`, `make lint`, `make test`, `make go-test`, `make go-vulncheck`) so `web/dist` is built before Go embeds it. Run `./scripts/security-check.sh` to mirror the repository secret, SAST, dependency/Dockerfile, and Go vulnerability checks locally.
 
 ### Git worktrees
 

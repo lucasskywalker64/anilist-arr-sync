@@ -45,7 +45,7 @@ func openPools(path string, isMemory bool) (*sql.DB, *sql.DB, error) {
 		dsn = fmt.Sprintf("file:memdb_%d?mode=memory&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", id)
 	} else {
 		dir := filepath.Dir(path)
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0750); err != nil {
 			return nil, nil, fmt.Errorf("storage: failed to create database directory %s: %w", dir, err)
 		}
 		cleanPath := filepath.ToSlash(path)
@@ -59,21 +59,22 @@ func openPools(path string, isMemory bool) (*sql.DB, *sql.DB, error) {
 	writePool.SetMaxOpenConns(1)
 	writePool.SetMaxIdleConns(1)
 
+	ctx := context.Background()
 	if !isMemory {
-		if _, err := writePool.Exec("PRAGMA journal_mode = WAL;"); err != nil {
+		if _, err := writePool.ExecContext(ctx, "PRAGMA journal_mode = WAL;"); err != nil {
 			_ = writePool.Close()
 			return nil, nil, fmt.Errorf("storage: failed to set WAL mode: %w", err)
 		}
-		if _, err := writePool.Exec("PRAGMA synchronous = NORMAL;"); err != nil {
+		if _, err := writePool.ExecContext(ctx, "PRAGMA synchronous = NORMAL;"); err != nil {
 			_ = writePool.Close()
 			return nil, nil, fmt.Errorf("storage: failed to set synchronous mode: %w", err)
 		}
 	}
-	if _, err := writePool.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+	if _, err := writePool.ExecContext(ctx, "PRAGMA busy_timeout = 5000;"); err != nil {
 		_ = writePool.Close()
 		return nil, nil, fmt.Errorf("storage: failed to set busy_timeout: %w", err)
 	}
-	if _, err := writePool.Exec("PRAGMA foreign_keys = ON;"); err != nil {
+	if _, err := writePool.ExecContext(ctx, "PRAGMA foreign_keys = ON;"); err != nil {
 		_ = writePool.Close()
 		return nil, nil, fmt.Errorf("storage: failed to enable foreign keys: %w", err)
 	}
@@ -267,7 +268,7 @@ func (db *DB) VacuumInto(ctx context.Context, destPath string) error {
 	query := fmt.Sprintf("VACUUM INTO '%s';", escapedPath)
 
 	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0750); err != nil {
 		return fmt.Errorf("storage: failed to create destination directory %s: %w", dir, err)
 	}
 

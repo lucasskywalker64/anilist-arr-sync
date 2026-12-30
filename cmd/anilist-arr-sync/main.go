@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -185,11 +186,13 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 		removeDashboard := func() {}
 		if runtime.GOOS == "windows" && (o.tray || service) {
 			// Publish before shortcuts can discover the tray window or running service.
-			path := dashboardEndpointPath(paths.config, uint32(os.Getpid()))
-			if err := publishDashboardEndpoint(path, url); err != nil {
-				logger.Warn("publish dashboard URL failed", "err", err)
-			} else {
-				removeDashboard = func() { _ = os.Remove(path) }
+			if pid := os.Getpid(); pid > 0 && uint64(pid) <= math.MaxUint32 {
+				path := dashboardEndpointPath(paths.config, uint32(pid))
+				if err := publishDashboardEndpoint(path, url); err != nil {
+					logger.Warn("publish dashboard URL failed", "err", err)
+				} else {
+					removeDashboard = func() { _ = os.Remove(path) }
+				}
 			}
 		}
 		stopTray := func() {}
@@ -271,14 +274,18 @@ func runInstance(ctx context.Context, args []string, out io.Writer, ready func()
 }
 
 func openBrowser(url string) error {
+	ctx := context.Background()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+		// #nosec G204,G702 -- launches the local dashboard URL in the desktop browser
+		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", url)
 	case "darwin":
-		cmd = exec.Command("open", url)
+		// #nosec G204,G702 -- launches the local dashboard URL in the desktop browser
+		cmd = exec.CommandContext(ctx, "open", url)
 	default:
-		cmd = exec.Command("xdg-open", url)
+		// #nosec G204,G702 -- launches the local dashboard URL in the desktop browser
+		cmd = exec.CommandContext(ctx, "xdg-open", url)
 	}
 	if err := cmd.Start(); err != nil {
 		return err

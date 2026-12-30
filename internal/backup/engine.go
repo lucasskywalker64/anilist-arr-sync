@@ -107,7 +107,7 @@ func (e *Engine) Create(ctx context.Context, backupType Type) (*Info, error) {
 		backupType = TypeManual
 	}
 
-	if err := os.MkdirAll(settings.dir, 0755); err != nil {
+	if err := os.MkdirAll(settings.dir, 0750); err != nil {
 		return nil, fmt.Errorf("backup: failed to create backup directory: %w", err)
 	}
 
@@ -129,6 +129,7 @@ func (e *Engine) Create(ctx context.Context, backupType Type) (*Info, error) {
 	}
 
 	tempZipPath := filepath.Join(settings.dir, fmt.Sprintf(".%s.tmp", archiveName))
+	// #nosec G304 -- archive path is constructed from the configured backup directory and timestamped filename
 	zipFile, err := os.OpenFile(tempZipPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("backup: failed to create temporary zip archive: %w", err)
@@ -137,6 +138,7 @@ func (e *Engine) Create(ctx context.Context, backupType Type) (*Info, error) {
 	zw := zip.NewWriter(zipFile)
 
 	// 1. Add sync.db to zip archive
+	// #nosec G304 -- reads snapshot created inside the private staging directory
 	dbIn, err := os.Open(stagedDBPath)
 	if err != nil {
 		_ = zw.Close()
@@ -358,6 +360,7 @@ func (e *Engine) Restore(ctx context.Context, archivePath string) error {
 
 	// 2. Validate staged configuration XML if present
 	if stagedConfigPath != "" {
+		// #nosec G304 -- reads staged config.xml extracted into the private staging directory
 		cfgData, err := os.ReadFile(stagedConfigPath)
 		if err != nil {
 			return fmt.Errorf("backup: failed to read staged config: %w", err)
@@ -446,6 +449,7 @@ func extractArchive(archivePath, stagingDir string) (string, string, error) {
 			return "", "", fmt.Errorf("backup: failed to open zip entry %s: %w", file.Name, err)
 		}
 
+		// #nosec G304 -- destPath is constrained to a validated allowlisted filename inside stagingDir
 		outFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			_ = rc.Close()
@@ -485,7 +489,7 @@ func extractArchive(archivePath, stagingDir string) (string, string, error) {
 // atomicReplace replaces dst with src, handling Windows file locking and cross-volume boundaries.
 func atomicReplace(src, dst string) error {
 	dstDir := filepath.Dir(dst)
-	if err := os.MkdirAll(dstDir, 0755); err != nil {
+	if err := os.MkdirAll(dstDir, 0750); err != nil {
 		return err
 	}
 
@@ -517,6 +521,7 @@ func atomicReplace(src, dst string) error {
 
 // copyFile copies src contents to dst and flushes buffers to disk.
 func copyFile(ctx context.Context, src, dst string) error {
+	// #nosec G304 -- internal backup helper copies staged snapshot files to configured backup targets
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -525,6 +530,7 @@ func copyFile(ctx context.Context, src, dst string) error {
 		_ = in.Close()
 	}()
 
+	// #nosec G304 -- internal backup helper writes replacement files in the configured destination directory
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err

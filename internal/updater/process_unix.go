@@ -16,7 +16,7 @@ func workerCommand(p Plan, worker, path string) *exec.Cmd {
 	if p.Service != "" {
 		return systemdWorkerCommand(p, worker, path)
 	}
-	return exec.Command(worker, "--update-worker", path)
+	return exec.CommandContext(context.Background(), worker, "--update-worker", path)
 }
 func currentService() (string, bool, error) {
 	b, err := os.ReadFile("/proc/self/cgroup")

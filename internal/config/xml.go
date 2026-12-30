@@ -282,6 +282,7 @@ func (c *Config) ToXML() ([]byte, error) {
 		DryRunMode:                    formatBool(c.DryRunMode),
 	}
 
+	// #nosec G117 -- config.xml intentionally persists configured API keys with 0600 permissions
 	data, err := xml.MarshalIndent(xc, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize config XML: %w", err)

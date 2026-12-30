@@ -94,6 +94,44 @@ jobs:
               out.write(f"go={'true' if go else 'false'}\n")
               out.write(f"licenses={'true' if licenses else 'false'}\n")
 
+  security-scan:
+    name: Security scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks, trivy, and semgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
+            -o /tmp/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks_8.30.1_linux_x64.tar.gz" \
+            | sha256sum -c -
+          sudo tar -C /usr/local/bin -xzf /tmp/gitleaks_8.30.1_linux_x64.tar.gz gitleaks
+          rm -f /tmp/gitleaks_8.30.1_linux_x64.tar.gz
+
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" \
+            -o /tmp/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  /tmp/trivy_0.77.0_Linux-64bit.tar.gz" \
+            | sha256sum -c -
+          sudo tar -C /usr/local/bin -xzf /tmp/trivy_0.77.0_Linux-64bit.tar.gz trivy
+          rm -f /tmp/trivy_0.77.0_Linux-64bit.tar.gz
+
+          python3 -m venv /tmp/semgrep-venv
+          /tmp/semgrep-venv/bin/pip install --quiet --no-cache-dir semgrep==1.190.0
+          sudo ln -sf /tmp/semgrep-venv/bin/semgrep /usr/local/bin/semgrep
+
+      - name: Run secret, SAST, and dependency security checks
+        run: ./scripts/security-check.sh --gitleaks --semgrep --trivy-fs
+
   web:
     name: Web
     needs: changes
@@ -101,12 +139,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -121,7 +159,7 @@ jobs:
 
       - name: Upload built frontend assets
         if: needs.changes.outputs.go == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: web-dist
           path: web/dist/*
@@ -138,7 +176,7 @@ jobs:
 
       - name: Set up Go for embedded SPA check
         if: needs.changes.outputs.web == 'true' && needs.changes.outputs.go == 'false'
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -158,18 +196,18 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Download built frontend assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: web-dist
           path: web/dist
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -184,18 +222,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Download built frontend assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: web-dist
           path: web/dist
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -212,9 +250,12 @@ jobs:
         run: go vet ./...
 
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.14
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   licenses:
     name: Licenses
@@ -223,18 +264,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: 'go.mod'
           cache: true
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -249,11 +290,12 @@ jobs:
 
   ci-passed:
     name: ci-passed
-    needs: [changes, web, test-go, lint-go, licenses]
+    needs: [changes, security-scan, web, test-go, lint-go, licenses]
     if: always()
     runs-on: ubuntu-latest
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
+      SECURITY_SCAN_RESULT: ${{ needs.security-scan.result }}
       WEB_RESULT: ${{ needs.web.result }}
       TEST_GO_RESULT: ${{ needs.test-go.result }}
       LINT_GO_RESULT: ${{ needs.lint-go.result }}
@@ -265,6 +307,10 @@ jobs:
           set -euo pipefail
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$SECURITY_SCAN_RESULT" != "success" ]; then
+            echo "security-scan job did not pass: $SECURITY_SCAN_RESULT" >&2
             exit 1
           fi
           for name in WEB TEST_GO LINT_GO LICENSES; do

@@ -360,6 +360,7 @@ func OpenLogFile(dir, filename string) (*os.File, os.FileInfo, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, nil, os.ErrNotExist
 	}
+	// #nosec G304 -- filename is validated by IsManagedLogFilename and verified as a non-symlink regular file
 	f, err := os.Open(fullPath)
 	if err != nil {
 		return nil, nil, err
@@ -391,11 +392,13 @@ func pruneArchives(dir string, keep int) error {
 }
 
 func copyRegularFile(src, dst string) error {
+	// #nosec G304 -- internal log rotation copies managed active log files inside the configured log directory
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	// #nosec G304 -- internal log rotation writes archive files inside the configured log directory
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err

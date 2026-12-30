@@ -1,17 +1,23 @@
 name: "PR Reviewer (Vertex AI)"
 
 on:
-  issue_comment:
-    types: [created]
+  pull_request:
+    branches:
+      - main
+      - develop
+    types: [opened, ready_for_review, labeled]
 
 jobs:
   pr_agent_job:
     if: |
       github.event.sender.type != 'Bot' &&
-      github.event.issue.pull_request != null &&
-      startsWith(github.event.comment.body, '/')
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (
+        (github.event.action == 'labeled' && github.event.label.name == 'pr-agent: review') ||
+        (github.event.action != 'labeled' && !github.event.pull_request.draft)
+      )
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event.issue.number }}
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
@@ -21,24 +27,45 @@ jobs:
       issues: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: refs/pull/${{ github.event.issue.number }}/head
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          persist-credentials: false
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           project_id: ${{ secrets.GCP_PROJECT_ID }}
           workload_identity_provider: "projects/${{ secrets.GCP_PROJECT_NUMBER }}/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
           service_account: "github-pr-reviewer@${{ secrets.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
 
       - name: Run PR-Agent
-        uses: the-pr-agent/pr-agent@main
+        uses: the-pr-agent/pr-agent@dc8d4aedd95886ac6a03e567144f8dd20b6a8934 # main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           config.fallback_models: "[]"
           VERTEXAI.VERTEX_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
           VERTEXAI.VERTEX_LOCATION: "global"
           PR_AGENT_CONFIG_BRANCH: ${{ github.base_ref || 'develop' }}
-          github_action_config.auto_review: "false"
+          github_action_config.pr_actions: "opened,ready_for_review,labeled"
+          github_action_config.feedback_on_draft_pr: ${{ github.event.action == 'labeled' && 'true' || 'false' }}
+          github_action_config.auto_review: "true"
           github_action_config.auto_describe: "false"
+          github_action_config.auto_improve: "false"
+
+      - name: Remove trigger label
+        if: "always() && github.event.action == 'labeled' && github.event.label.name == 'pr-agent: review'"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            try {
+              await github.rest.issues.removeLabel({
+                owner,
+                repo,
+                issue_number: context.payload.pull_request.number,
+                name: 'pr-agent: review'
+              });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
