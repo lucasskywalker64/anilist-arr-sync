@@ -90,17 +90,18 @@ func OpenEventStore(path string, maxRows, _ int) (*EventStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	ctx := context.Background()
 	if !isMemory {
-		if _, err := db.Exec("PRAGMA journal_mode = WAL;"); err != nil {
+		if _, err := db.ExecContext(ctx, "PRAGMA journal_mode = WAL;"); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("logging: set WAL mode on logs.db: %w", err)
 		}
-		if _, err := db.Exec("PRAGMA synchronous = NORMAL;"); err != nil {
+		if _, err := db.ExecContext(ctx, "PRAGMA synchronous = NORMAL;"); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("logging: set synchronous mode on logs.db: %w", err)
 		}
 	}
-	if _, err := db.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 5000;"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("logging: set busy_timeout on logs.db: %w", err)
 	}
@@ -117,18 +118,18 @@ func OpenEventStore(path string, maxRows, _ int) (*EventStore, error) {
 		);
 		CREATE INDEX IF NOT EXISTS idx_logs_level_id ON logs(level, id DESC);
 	`
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.ExecContext(ctx, schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("logging: initialize logs.db schema: %w", err)
 	}
 
 	var existing int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM logs;`).Scan(&existing); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM logs;`).Scan(&existing); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("logging: count existing logs: %w", err)
 	}
 	if existing > maxRows {
-		if _, err := db.Exec(`DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?);`, maxRows); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?);`, maxRows); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("logging: prune logs.db on open: %w", err)
 		}
@@ -178,7 +179,9 @@ func (s *EventStore) insert(ts time.Time, level, component, message, errStr stri
 	if s.closed || s.db == nil {
 		return
 	}
-	if _, err := s.db.Exec(
+	ctx := context.Background()
+	if _, err := s.db.ExecContext(
+		ctx,
 		`INSERT INTO logs (time, level, component, message, error, fields_json) VALUES (?, ?, ?, ?, ?, ?);`,
 		tsStr, level, component, message, errStr, fieldsJSON,
 	); err != nil {
@@ -186,7 +189,8 @@ func (s *EventStore) insert(ts time.Time, level, component, message, errStr stri
 	}
 	s.rowCount++
 	if s.rowCount > s.maxRows {
-		if _, err := s.db.Exec(
+		if _, err := s.db.ExecContext(
+			ctx,
 			`DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?);`,
 			s.maxRows,
 		); err == nil {

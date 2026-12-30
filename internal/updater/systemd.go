@@ -47,7 +47,7 @@ func systemdWorkerCommand(p Plan, worker, path string) *exec.Cmd {
 	// A scope moves the worker outside the application's unit while inheriting
 	// the caller's cwd, environment and credentials, without putting secrets in argv.
 	args = append(args, "--scope", "--quiet", "--collect", "--no-ask-password", "--unit=anilist-arr-sync-"+filepath.Base(filepath.Dir(path))+".scope", "--", worker, "--update-worker", path)
-	return exec.Command("systemd-run", args...)
+	return exec.CommandContext(context.Background(), "systemd-run", args...)
 }
 
 type systemdProcess struct{ plan Plan }

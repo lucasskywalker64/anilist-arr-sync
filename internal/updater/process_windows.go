@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"errors"
+	"math"
 	"os/exec"
 	"syscall"
 	"time"
@@ -18,10 +19,13 @@ func detach(c *exec.Cmd) {
 }
 
 func workerCommand(_ Plan, worker, path string) *exec.Cmd {
-	return exec.Command(worker, "--update-worker", path)
+	return exec.CommandContext(context.Background(), worker, "--update-worker", path)
 }
 
 func waitProcess(ctx context.Context, pid int) error {
+	if pid <= 0 || uint64(pid) > math.MaxUint32 {
+		return nil
+	}
 	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
 	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 		return nil

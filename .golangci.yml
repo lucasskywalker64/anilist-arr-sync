@@ -3,13 +3,39 @@ run:
   modules-download-mode: readonly
 linters:
   enable:
+    - bodyclose
+    - errcheck
+    - gosec
+    - noctx
     - revive
+    - sqlclosecheck
   exclusions:
     generated: lax
     paths:
       - third_party$
       - builtin$
       - examples$
+    rules:
+      # Test files legitimately use synthetic credentials, httptest.NewRequest, and fixture I/O.
+      - path: _test\.go$
+        linters:
+          - gosec
+          - noctx
+      # Release packaging CLI operates on local release artifacts and invokes git/pwsh.
+      - path: ^cmd/release/
+        linters:
+          - gosec
+        text: "G(204|301|304|306|702|703):"
+      # Win32 tray FFI requires unsafe.Pointer struct pointers and Win32 BOOL/POINT casts.
+      - path: ^cmd/anilist-arr-sync/tray_windows\.go$
+        linters:
+          - gosec
+        text: "G(103|115):"
+      # Self-updater intentionally stages executable binaries, manages staging paths, and spawns worker/service commands.
+      - path: ^internal/updater/
+        linters:
+          - gosec
+        text: "G(204|304|306|702|703):"
 formatters:
   enable:
     - gofmt

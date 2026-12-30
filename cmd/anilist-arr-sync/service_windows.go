@@ -60,6 +60,7 @@ func openServiceDashboard(name, configPath string, start bool) error {
 
 func openInstalledDashboard(configPath string, pid uint32) error {
 	if pid != 0 {
+		// #nosec G703 -- reads the local dashboard endpoint file derived from the installed config path and service PID
 		data, err := os.ReadFile(dashboardEndpointPath(configPath, pid))
 		if err != nil {
 			return fmt.Errorf("read the running app's dashboard URL: %w", err)
@@ -70,6 +71,7 @@ func openInstalledDashboard(configPath string, pid uint32) error {
 		}
 		return launchBrowser(endpoint.String())
 	}
+	// #nosec G304,G703 -- reads the local installed config.xml passed by the Windows shortcut entrypoint
 	data, err := os.ReadFile(configPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return launchBrowser(dashboardURL(*config.NewDefault()))

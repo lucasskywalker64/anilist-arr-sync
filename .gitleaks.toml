@@ -1,0 +1,24 @@
+title = "anilist-arr-sync gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic middleware API key test fixture"
+condition = "AND"
+paths = [
+  '''^internal/server/middleware_test\.go$''',
+]
+regexes = [
+  '''secret-api-key-12345''',
+]
+
+[[allowlists]]
+description = "Generated build and dependency artifacts"
+paths = [
+  '''^web/node_modules/''',
+  '''^web/dist/''',
+  '''^packaging/node_modules/''',
+  '''^\.release/''',
+  '''^\.tmp/''',
+]

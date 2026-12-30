@@ -1,7 +1,7 @@
 .PHONY: all verify-elevated help \
 	frontend-install frontend-dev frontend-build frontend-preview frontend-check frontend-test \
 	licenses licenses-update \
-	fmt-check go-vet go-lint go-test go-test-race build test test-race lint \
+	fmt-check go-vet go-lint go-vulncheck security-check go-test go-test-race build test test-race lint \
 	packaging-release-test packaging-production-test packaging-test \
 	windows-resources installer installer-only installer-process-test installer-test release-snapshot \
 	docker clean
@@ -47,6 +47,8 @@ help:
 		'  fmt-check                 Check gofmt formatting across all Go files', \
 		'  go-vet                    Run go vet ./...', \
 		'  go-lint                   Run golangci-lint v2.14.0', \
+		'  go-vulncheck              Run govulncheck ./... against Go stdlib and dependencies', \
+		'  security-check            Run ./scripts/security-check.sh (gitleaks, semgrep, trivy, govulncheck)', \
 		'  go-test                   Run go test ./...', \
 		'  go-test-race              Run go test -race ./...', \
 		'  build                     Build frontend, check notices, and compile anilist-arr-sync', \
@@ -101,6 +103,12 @@ go-vet: frontend-build
 
 go-lint: frontend-build
 	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run
+
+go-vulncheck: frontend-build
+	go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+security-check:
+	./scripts/security-check.sh
 
 go-test: frontend-build
 	go test ./...

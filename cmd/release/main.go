@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
@@ -171,7 +172,7 @@ func verifyInstallerAuthenticode(dir string, id updater.Identity, signWindows bo
 		return errors.New("authenticode verification requires a Windows host")
 	}
 	for _, arch := range []string{"amd64", "arm64"} {
-		command := exec.Command("pwsh", "-NoProfile", "-File", "packaging/verify-authenticode.ps1", "-Path", filepath.Join(dir, installerName(id.Version, arch)))
+		command := exec.CommandContext(context.Background(), "pwsh", "-NoProfile", "-File", "packaging/verify-authenticode.ps1", "-Path", filepath.Join(dir, installerName(id.Version, arch)))
 		if err := command.Run(); err != nil {
 			return errors.New("final installer Authenticode verification failed")
 		}
@@ -372,7 +373,7 @@ func verifyAuthenticode(data []byte) error {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		return err
 	}
-	return exec.Command("pwsh", "-NoProfile", "-File", "packaging/verify-authenticode.ps1", "-Path", path).Run()
+	return exec.CommandContext(context.Background(), "pwsh", "-NoProfile", "-File", "packaging/verify-authenticode.ps1", "-Path", path).Run()
 }
 
 func run(args []string) error {
@@ -396,11 +397,11 @@ func run(args []string) error {
 			return errors.New("build the frontend before release compilation")
 		}
 		if os.Getenv("RELEASE_MODE") != "fixture" {
-			head, err := exec.Command("git", "rev-parse", "HEAD").Output()
+			head, err := exec.CommandContext(context.Background(), "git", "rev-parse", "HEAD").Output()
 			if err != nil || strings.TrimSpace(string(head)) != id.Commit {
 				return errors.New("release source commit does not match the embedded identity")
 			}
-			status, err := exec.Command("git", "status", "--porcelain", "--untracked-files=normal").Output()
+			status, err := exec.CommandContext(context.Background(), "git", "status", "--porcelain", "--untracked-files=normal").Output()
 			if err != nil || len(bytes.TrimSpace(status)) != 0 {
 				return errors.New("release source must be a clean commit so the source offer matches the binaries")
 			}

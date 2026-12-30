@@ -262,10 +262,11 @@ func (c *Client) newRequest(ctx context.Context, method, endpoint string, body a
 	return req, nil
 }
 
-func (c *Client) do(req *http.Request, target any) (*http.Response, error) {
+func (c *Client) do(req *http.Request, target any) (int, error) {
+	// #nosec G704 -- requests target the administrator-configured Servarr base URL
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("execute request: %w", err)
+		return 0, fmt.Errorf("execute request: %w", err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -275,10 +276,10 @@ func (c *Client) do(req *http.Request, target any) (*http.Response, error) {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if target != nil && resp.StatusCode != http.StatusNoContent {
 			if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
-				return resp, fmt.Errorf("decode response json: %w", err)
+				return resp.StatusCode, fmt.Errorf("decode response json: %w", err)
 			}
 		}
-		return resp, nil
+		return resp.StatusCode, nil
 	}
 
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
@@ -301,7 +302,7 @@ func (c *Client) do(req *http.Request, target any) (*http.Response, error) {
 			logging.Component("servarr").Warn("servarr API error", "method", req.Method, "endpoint", req.URL.Path, "status", resp.StatusCode)
 		}
 	}
-	return resp, apiErr
+	return resp.StatusCode, apiErr
 }
 
 // GetTags retrieves all tags defined in the Servarr instance.

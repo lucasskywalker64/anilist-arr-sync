@@ -54,12 +54,12 @@ func (c *Client) TestConnection(ctx context.Context, app string) (ConnectionOpti
 		if err != nil {
 			return apperror.Wrap(fmt.Sprintf("could not connect to %s to load %s", app, resource), err)
 		}
-		resp, requestErr := c.do(req, target)
+		statusCode, requestErr := c.do(req, target)
 		switch {
 		case requestErr == nil:
 			return nil
-		case resp != nil:
-			return apperror.Wrap(fmt.Sprintf("could not load %s from %s (HTTP %d)", resource, app, resp.StatusCode), requestErr)
+		case statusCode != 0:
+			return apperror.Wrap(fmt.Sprintf("could not load %s from %s (HTTP %d)", resource, app, statusCode), requestErr)
 		default:
 			return apperror.Wrap(fmt.Sprintf("could not connect to %s to load %s", app, resource), requestErr)
 		}

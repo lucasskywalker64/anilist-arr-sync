@@ -42,6 +42,7 @@ func Load(path string, environ []string) (*Config, error) {
 		return nil, err
 	}
 
+	// #nosec G304 -- reads the operator-configured config.xml path
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file %s: %w", path, err)
@@ -67,6 +68,7 @@ func Save(path string, cfg *Config) error {
 // SaveAPIKey changes only the stored key, without persisting environment overrides.
 // The file may rely on environment overrides to pass effective validation.
 func SaveAPIKey(path, key string) error {
+	// #nosec G304 -- reads the operator-configured config.xml path
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
