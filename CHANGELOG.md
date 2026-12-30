@@ -5,6 +5,41 @@ All notable changes to AniList-Arr-Sync are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.2.0] - 2026-12-30
+
+Feature and reliability release adding concise episode and scope details to
+Activity History, sanitized user-facing errors at API and sync boundaries,
+reduced Servarr/SkyHook API traffic during syncs, and reactive UI fixes in
+Settings.
+
+### Added
+
+- Concise `Details` column and modal `Summary` row in `Activity -> History`
+  using existing event metadata, preserving scope and cleanup context when
+  rejecting a Staged Action.
+
+### Changed
+
+- Separated verbose diagnostic errors (kept in console, file logs, and System
+  Events) from sanitized user-facing messages at HTTP, Sync Run, Review Queue,
+  Staged Action, and notification boundaries.
+- Added local and CI security scanning gates (gitleaks, semgrep, trivy, and
+  govulncheck) and expanded `golangci-lint` checks.
+
+### Fixed
+
+- Split local Sonarr library lookups from SkyHook metadata lookups and cached
+  libraries, tags, episodes, and new-series lookups per Sync Run to reduce
+  redundant API calls.
+- Resolved Country Profile Override profile names reactively once Sonarr and
+  Radarr quality profiles load or refresh.
+- Updated Settings per-field dirty indicators reactively from `savedConfig` and
+  `formConfig`, including the General tab password fields.
+- Kept the `:develop` container tag pointed at the highest stable or RC image
+  and serialized container publication across stable and RC workflows.
+
+**Full Changelog**: https://github.com/lucasskywalker64/anilist-arr-sync/compare/v1.1.1...v1.2.0
+
 ## [v1.1.1] - 2026-12-11
 
 Patch release fixing Sonarr episode monitoring and search scoping for untagged
@@ -121,6 +156,7 @@ Initial stable release of AniList-Arr-Sync.
   installer with service and console-free tray modes (plus optional app-data
   removal during uninstall), and Linux container images.
 
+[v1.2.0]: https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.2.0
 [v1.1.1]: https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.1.1
 [v1.1.0]: https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.1.0
 [v1.0.1]: https://github.com/lucasskywalker64/anilist-arr-sync/releases/tag/v1.0.1
