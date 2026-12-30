@@ -12,6 +12,7 @@ vi.mock('../../lib/api', () => ({
     testServarr: vi.fn(),
     getServarrOptions: vi.fn(),
     getNotifications: vi.fn(),
+    testNotificationPayload: vi.fn(),
   },
 }));
 
@@ -64,6 +65,22 @@ function baseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   };
 }
 
+function getServiceFieldSet(legendText: 'Sonarr' | 'Radarr'): HTMLFieldSetElement {
+  const fieldSet = [...document.querySelectorAll<HTMLFieldSetElement>('fieldset.fieldSet')].find(
+    (el) => el.querySelector('legend')?.textContent?.trim() === legendText,
+  );
+  if (!fieldSet) {
+    throw new Error(`Expected ${legendText} fieldset to be rendered`);
+  }
+  return fieldSet;
+}
+
+function getOverrideProfileLabels(legendText: 'Sonarr' | 'Radarr'): string[] {
+  return [...getServiceFieldSet(legendText).querySelectorAll('.overrideProfileLabel')].map(
+    (el) => el.textContent?.trim() ?? '',
+  );
+}
+
 it('adds, edits, and removes Sonarr country profile overrides using loaded profiles', async () => {
   vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ sonarrQualityProfileOverrides: { TW: 4 } }));
   vi.mocked(api.getServarrOptions).mockResolvedValue({
@@ -78,6 +95,7 @@ it('adds, edits, and removes Sonarr country profile overrides using loaded profi
 
   component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
   await vi.waitFor(() => expect(document.querySelector('#sonarr-override-profile')?.tagName).toBe('SELECT'));
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua']);
 
   // Add CN -> Donghua (4) using lowercase input
   const countryInput = document.querySelector<HTMLInputElement>('#sonarr-override-country')!;
@@ -92,8 +110,8 @@ it('adds, edits, and removes Sonarr country profile overrides using loaded profi
 
   document.querySelector<HTMLButtonElement>('[aria-label="Add Sonarr country override"]')!.click();
   await tick();
-  expect(document.body.textContent).toContain('CN');
-  expect(document.body.textContent).toContain('Donghua');
+  expect([...getServiceFieldSet('Sonarr').querySelectorAll('.countryCodeBadge')].map((el) => el.textContent?.trim())).toEqual(['CN', 'TW']);
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua', 'Donghua']);
 
   // Edit CN -> KR with Korean (5)
   document.querySelector<HTMLButtonElement>('[aria-label="Edit Sonarr override CN"]')!.click();
@@ -109,10 +127,12 @@ it('adds, edits, and removes Sonarr country profile overrides using loaded profi
   await tick();
   document.querySelector<HTMLButtonElement>('[aria-label="Save Sonarr override edit"]')!.click();
   await tick();
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Korean', 'Donghua']);
 
   // Remove existing TW override
   document.querySelector<HTMLButtonElement>('[aria-label="Remove Sonarr override TW"]')!.click();
   await tick();
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Korean']);
 
   // Save configuration
   const saveBtn = [...document.querySelectorAll('button')].find((b) =>
@@ -343,14 +363,23 @@ it('reuses an in-flight save promise when saveConfig is called concurrently', as
   await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
 });
 
-function findGroupControl<T extends HTMLElement>(labelText: string, selector: string): T {
-  const group = [...document.querySelectorAll('.group')].find(
+function findFormGroup(labelText: string, root: ParentNode = document): Element {
+  const group = [...root.querySelectorAll('.group')].find(
     (el) => el.querySelector('.label')?.textContent?.trim() === labelText,
   );
   if (!group) throw new Error(`FormGroup "${labelText}" not found`);
+  return group;
+}
+
+function findGroupControl<T extends HTMLElement>(labelText: string, selector: string): T {
+  const group = findFormGroup(labelText);
   const control = group.querySelector<T>(selector);
   if (!control) throw new Error(`Control "${selector}" in "${labelText}" not found`);
   return control;
+}
+
+function hasGroupDirtyIndicator(labelText: string, root: ParentNode = document): boolean {
+  return findFormGroup(labelText, root).querySelector('[title="Field has unsaved changes"]') !== null;
 }
 
 it('ignores hidden proxy and SSL sub-settings when their parent toggle is disabled', async () => {
@@ -373,6 +402,8 @@ it('ignores hidden proxy and SSL sub-settings when their parent toggle is disabl
   hostnameInput.dispatchEvent(new Event('input', { bubbles: true }));
   await tick();
   expect(component.hasUnsavedChanges()).toBe(true);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(true);
+  expect(hasGroupDirtyIndicator('Hostname')).toBe(true);
 
   useProxyCheckbox.click();
   await tick();
@@ -848,6 +879,8 @@ it('auto-loads Sonarr and Radarr options concurrently via cached endpoint and su
   await vi.waitFor(() => expect(api.getServarrOptions).toHaveBeenCalledTimes(2));
   expect(api.getServarrOptions).toHaveBeenCalledWith('sonarr', false);
   expect(api.getServarrOptions).toHaveBeenCalledWith('radarr', false);
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 4']);
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Profile ID 9']);
 
   // Resolving Radarr first populates Radarr dropdowns and override names while Sonarr is still loading
   resolveRadarr({
@@ -856,33 +889,47 @@ it('auto-loads Sonarr and Radarr options concurrently via cached endpoint and su
   });
   await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
   expect(document.querySelector('select#radarr-settings-folder')).not.toBeNull();
-  expect(document.body.textContent).toContain('Korean Film');
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Korean Film']);
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 4']);
   expect(document.querySelector('select#sonarr-settings-profile')).toBeNull();
 
-  // Resolving Sonarr populates Sonarr dropdowns and switches the button to Refresh
+  // Resolving Sonarr populates Sonarr dropdowns and updates Sonarr override label
   resolveSonarr({
     qualityProfiles: [{ id: 1, name: 'Anime HD' }, { id: 4, name: 'Donghua' }],
     rootFolders: [{ id: 1, path: '/tv' }],
   });
   await vi.waitFor(() => expect(document.querySelector('select#sonarr-settings-profile')).not.toBeNull());
   expect(document.querySelector('select#sonarr-settings-folder')).not.toBeNull();
-  expect(document.body.textContent).toContain('Donghua');
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua']);
 
-  // Clicking Refresh bypasses backend TTL cache (refresh=true)
+  // Clicking Refresh bypasses backend TTL cache (refresh=true) and updates renamed profile labels
   vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
-    qualityProfiles: [{ id: 1, name: 'Anime 4K' }],
+    qualityProfiles: [{ id: 1, name: 'Anime 4K' }, { id: 4, name: 'Donghua 4K' }],
     rootFolders: [{ id: 1, path: '/tv-4k' }],
   });
   const refreshBtn = [...document.querySelectorAll('button')].find((b) =>
     b.textContent?.includes('Refresh Sonarr profiles and folders'),
   )!;
   refreshBtn.click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain('Anime 4K'));
+  await vi.waitFor(() => expect(getOverrideProfileLabels('Sonarr')).toEqual(['Donghua 4K']));
   expect(api.getServarrOptions).toHaveBeenLastCalledWith('sonarr', true);
+
+  // If a subsequent refresh no longer contains the saved profile ID, the label falls back to Profile ID <id>
+  vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
+    qualityProfiles: [{ id: 1, name: 'Anime 4K' }],
+    rootFolders: [{ id: 1, path: '/tv-4k' }],
+  });
+  refreshBtn.click();
+  await vi.waitFor(() => expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 4']));
 });
 
 it('handles per-service auto-load failure non-blockingly and restores manual entry when refresh fails', async () => {
-  vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
+  vi.mocked(api.getConfig).mockResolvedValue(
+    baseConfig({
+      sonarrQualityProfileOverrides: { CN: 1 },
+      radarrQualityProfileOverrides: { KR: 2 },
+    }),
+  );
   vi.mocked(api.getServarrOptions).mockImplementation(async (service) => {
     if (service === 'sonarr') {
       return {
@@ -900,12 +947,12 @@ it('handles per-service auto-load failure non-blockingly and restores manual ent
   // Radarr keeps fallback numeric/text inputs and displays error inline inside the Radarr section
   expect(document.querySelector('input#radarr-settings-profile')).not.toBeNull();
   expect(document.querySelector('input#radarr-settings-folder')).not.toBeNull();
-  const radarrFieldSet = [...document.querySelectorAll('fieldset.fieldSet')].find(
-    (el) => el.querySelector('legend')?.textContent?.trim() === 'Radarr',
-  )!;
+  const radarrFieldSet = getServiceFieldSet('Radarr');
   expect(radarrFieldSet.textContent).toContain('Radarr unreachable');
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Anime HD']);
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Profile ID 2']);
 
-  // Manual retry on Radarr succeeds and clears the inline error
+  // Manual retry on Radarr succeeds, clears the inline error, and resolves the override profile name
   vi.mocked(api.getServarrOptions).mockResolvedValueOnce({
     qualityProfiles: [{ id: 2, name: 'Movies HD' }],
     rootFolders: [{ id: 1, path: '/movies' }],
@@ -917,6 +964,7 @@ it('handles per-service auto-load failure non-blockingly and restores manual ent
 
   await vi.waitFor(() => expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull());
   expect(radarrFieldSet.textContent).not.toContain('Radarr unreachable');
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Movies HD']);
 
   // If a subsequent manual refresh on Sonarr fails, Sonarr clears cached dropdowns back to manual inputs while Radarr stays loaded
   vi.mocked(api.getServarrOptions).mockRejectedValueOnce(new Error('Sonarr offline'));
@@ -929,6 +977,8 @@ it('handles per-service auto-load failure non-blockingly and restores manual ent
   expect(document.querySelector('input#sonarr-settings-folder')).not.toBeNull();
   expect(document.body.textContent).toContain('Sonarr offline');
   expect(document.querySelector('select#radarr-settings-profile')).not.toBeNull();
+  expect(getOverrideProfileLabels('Sonarr')).toEqual(['Profile ID 1']);
+  expect(getOverrideProfileLabels('Radarr')).toEqual(['Movies HD']);
 });
 
 it('ignores stale in-flight responses on both URL edits and API-key-only edits', async () => {
@@ -1156,4 +1206,237 @@ it('exposes Console Log Level and Log Rotate under Advanced settings and submits
       logRotate: 0,
     }),
   );
+});
+
+it('scrolls notification modal back to top when test surfaces an error or success alert', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig());
+  vi.mocked(api.getNotifications).mockResolvedValue([]);
+  vi.mocked(api.testNotificationPayload).mockRejectedValueOnce(
+    new Error('Webhook authentication failed (HTTP 401)'),
+  );
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'connect' } });
+  await vi.waitFor(() => expect(api.getNotifications).toHaveBeenCalledTimes(1));
+
+  const addBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Add Notification Connection'),
+  )!;
+  addBtn.click();
+  await tick();
+
+  const webhookCard = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.trim().startsWith('Webhook'),
+  )!;
+  webhookCard.click();
+  await tick();
+
+  const urlInput = document.querySelector<HTMLInputElement>('input[placeholder="https://example.com/webhook"]')!;
+  urlInput.value = 'https://example.com/hook';
+  urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
+  const modalBody = document.querySelector<HTMLElement>('.modalBody')!;
+  modalBody.scrollTop = 320;
+
+  const testBtn = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.trim() === 'Test',
+  )!;
+  testBtn.click();
+
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain('Webhook authentication failed (HTTP 401)'),
+  );
+  await tick();
+  expect(modalBody.scrollTop).toBe(0);
+});
+
+it('shows per-field unsaved-change indicators on edit and clears them on revert, reset, and save without switching tabs', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(baseConfig({ port: 7171, urlBase: '', useProxy: false }));
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'general' } });
+  await vi.waitFor(() =>
+    expect(findGroupControl<HTMLInputElement>('Port Number', 'input').value).toBe('7171'),
+  );
+
+  // Clean initial state
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(false);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(false);
+
+  // Edit Port Number -> dirty indicator appears immediately only for Port Number
+  const portInput = findGroupControl<HTMLInputElement>('Port Number', 'input');
+  portInput.value = '7172';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(true);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(false);
+
+  // Revert Port Number back to saved value -> dirty indicator clears immediately
+  portInput.value = '7171';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+
+  // Edit multiple fields -> each edited field shows dirty indicator; Reset clears all without switching tabs
+  portInput.value = '7173';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  const urlBaseInput = findGroupControl<HTMLInputElement>('URL Base', 'input');
+  urlBaseInput.value = '/anilist-sync';
+  urlBaseInput.dispatchEvent(new Event('input', { bubbles: true }));
+  const useProxyCheckbox = findGroupControl<HTMLElement>('Use Proxy', '[role="checkbox"]');
+  useProxyCheckbox.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(true);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(true);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(true);
+
+  const resetBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reset')!;
+  resetBtn.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+  expect(hasGroupDirtyIndicator('URL Base')).toBe(false);
+  expect(hasGroupDirtyIndicator('Use Proxy')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+
+  // Edit and save -> dirty indicator clears immediately on save without switching tabs
+  portInput.value = '7174';
+  portInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(true);
+
+  const saveBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Save Changes'))!;
+  saveBtn.click();
+  await vi.waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(1));
+  await tick();
+  expect(hasGroupDirtyIndicator('Port Number')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+
+  // Password and Password Confirmation show dirty indicators on input and clear on revert, reset, and save
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  const passwordInput = document.querySelector<HTMLInputElement>('input[placeholder="New password"]')!;
+  passwordInput.value = 'secret-1';
+  passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(true);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(false);
+
+  const confirmInput = document.querySelector<HTMLInputElement>('input[placeholder="Confirm new password"]')!;
+  confirmInput.value = 'secret-1';
+  confirmInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(true);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(true);
+
+  // Clearing Password alone clears its dot while Confirmation stays dirty
+  passwordInput.value = '';
+  passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(true);
+
+  // Reset clears password fields and dirty indicators
+  const resetPasswordBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reset')!;
+  resetPasswordBtn.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+
+  // Enter matching password and save -> clears dirty indicators without switching tabs
+  passwordInput.value = 'secret-2';
+  passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  const confirmInput2 = document.querySelector<HTMLInputElement>('input[placeholder="Confirm new password"]')!;
+  confirmInput2.value = 'secret-2';
+  confirmInput2.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(true);
+  expect(hasGroupDirtyIndicator('Password Confirmation')).toBe(true);
+
+  const savePasswordBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Save Changes'))!;
+  savePasswordBtn.click();
+  await vi.waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(2));
+  await tick();
+  expect(hasGroupDirtyIndicator('Password')).toBe(false);
+  expect(document.querySelector('[title="Field has unsaved changes"]')).toBeNull();
+});
+
+it('updates per-field dirty indicators for Country Profile Overrides and Servarr fields on edit, revert, reset, and save', async () => {
+  vi.mocked(api.getConfig).mockResolvedValue(
+    baseConfig({ sonarrQualityProfileOverrides: { TW: 4 }, radarrQualityProfileOverrides: {} }),
+  );
+  vi.mocked(api.getServarrOptions).mockResolvedValue({
+    qualityProfiles: [
+      { id: 1, name: 'Anime (JP)' },
+      { id: 4, name: 'Donghua' },
+      { id: 5, name: 'Korean' },
+    ],
+    rootFolders: [{ id: 1, path: '/tv' }],
+  });
+  vi.mocked(api.updateConfig).mockResolvedValue({ status: 'ok' });
+
+  component = new SettingsView({ target: document.body, props: { subTab: 'servarr' } });
+  await vi.waitFor(() => expect(document.querySelector('#sonarr-override-profile')?.tagName).toBe('SELECT'));
+
+  const sonarrFieldSet = getServiceFieldSet('Sonarr');
+  const radarrFieldSet = getServiceFieldSet('Radarr');
+
+  // Clean initial state
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', radarrFieldSet)).toBe(false);
+  expect(hasGroupDirtyIndicator('Arr Tag Name')).toBe(false);
+
+  // Add Sonarr override -> Sonarr dirty indicator appears immediately, Radarr stays clean
+  const countryInput = document.querySelector<HTMLInputElement>('#sonarr-override-country')!;
+  countryInput.value = 'CN';
+  countryInput.dispatchEvent(new Event('input', { bubbles: true }));
+  const profileSelect = document.querySelector<HTMLSelectElement>('#sonarr-override-profile')!;
+  profileSelect.value = '4';
+  profileSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  await tick();
+  document.querySelector<HTMLButtonElement>('[aria-label="Add Sonarr country override"]')!.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(true);
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', radarrFieldSet)).toBe(false);
+
+  // Remove the added CN override -> reverts to saved { TW: 4 } and clears dirty indicator immediately
+  document.querySelector<HTMLButtonElement>('[aria-label="Remove Sonarr override CN"]')!.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
+
+  // Edit existing TW override and Arr Tag Name -> both show dirty indicator; Reset clears both
+  document.querySelector<HTMLButtonElement>('[aria-label="Edit Sonarr override TW"]')!.click();
+  await tick();
+  const editProfile = document.querySelector<HTMLSelectElement>('#sonarr-edit-override-profile')!;
+  editProfile.value = '5';
+  editProfile.dispatchEvent(new Event('change', { bubbles: true }));
+  document.querySelector<HTMLButtonElement>('[aria-label="Save Sonarr override edit"]')!.click();
+  const tagInput = findGroupControl<HTMLInputElement>('Arr Tag Name', 'input');
+  tagInput.value = 'custom-tag';
+  tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(true);
+  expect(hasGroupDirtyIndicator('Arr Tag Name')).toBe(true);
+
+  const resetBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reset')!;
+  resetBtn.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
+  expect(hasGroupDirtyIndicator('Arr Tag Name')).toBe(false);
+
+  // Add KR override and save -> dirty indicator appears then clears on save without switching tabs
+  countryInput.value = 'KR';
+  countryInput.dispatchEvent(new Event('input', { bubbles: true }));
+  profileSelect.value = '5';
+  profileSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  await tick();
+  document.querySelector<HTMLButtonElement>('[aria-label="Add Sonarr country override"]')!.click();
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(true);
+
+  const saveBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Save Changes'))!;
+  saveBtn.click();
+  await vi.waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(1));
+  await tick();
+  expect(hasGroupDirtyIndicator('Country Profile Overrides', sonarrFieldSet)).toBe(false);
 });

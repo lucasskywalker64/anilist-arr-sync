@@ -72,6 +72,12 @@ func newCleanupTest(t *testing.T) (*Orchestrator, *cleanupLibrary) {
 			_ = json.NewEncoder(w).Encode(servarr.Movie{TMDBID: 20})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie/2":
 			_ = json.NewEncoder(w).Encode(library.movie)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
+			if library.newSeries {
+				_ = json.NewEncoder(w).Encode([]servarr.Series{})
+			} else {
+				_ = json.NewEncoder(w).Encode([]servarr.Series{library.series})
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
 			series := library.series
 			if library.newSeries {

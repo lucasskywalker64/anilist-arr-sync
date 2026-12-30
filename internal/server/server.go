@@ -392,7 +392,8 @@ func (s *Server) Start() error {
 		s.httpServer.ErrorLog = s.logManager.NewHTTPErrorLogger()
 	}
 
-	httpListener, err := net.Listen("tcp", httpAddr)
+	var lc net.ListenConfig
+	httpListener, err := lc.Listen(context.Background(), "tcp", httpAddr)
 	if err != nil {
 		return fmt.Errorf("server: failed to bind HTTP listener on %s: %w", httpAddr, err)
 	}

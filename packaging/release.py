@@ -135,24 +135,29 @@ def parse_ls_remote_tags(text):
     return tags
 
 
-def is_latest_channel_version(mode, version, tags):
+def channel_tags(mode, version, tags):
     current = parse_release_version(version)
     if mode == 'production':
         if current is None or current[3] != 1:
             raise ValueError(f'Invalid production version: {version}')
-        candidates = [parsed for tag in tags if (parsed := parse_release_version(tag)) is not None and parsed[3] == 1]
     elif mode == 'prerelease':
         if current is None or current[3] != 0:
             raise ValueError(f'Invalid prerelease version: {version}')
-        candidates = [parsed for tag in tags if (parsed := parse_release_version(tag)) is not None]
     else:
         raise ValueError(f'Unsupported release mode: {mode}')
-    return all(parsed <= current for parsed in candidates)
+
+    versions = [parsed for tag in tags if (parsed := parse_release_version(tag)) is not None]
+    channels = []
+    if mode == 'production' and all(v <= current for v in versions if v[3] == 1):
+        channels.append('latest')
+    if all(v <= current for v in versions):
+        channels.append('develop')
+    return channels
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('operation', choices=['release-notes', 'prerelease-notes', 'check-channel-tag', 'validate-changelog'])
+    parser.add_argument('operation', choices=['release-notes', 'prerelease-notes', 'channel-tags', 'validate-changelog'])
     args = parser.parse_args()
     if args.operation == 'release-notes':
         write_release_notes()
@@ -162,8 +167,7 @@ def main():
         load_changelog_section(os.environ['RELEASE_VERSION'])
     else:
         tags = parse_ls_remote_tags(sys.stdin.read())
-        latest = is_latest_channel_version(os.environ['RELEASE_MODE'], os.environ['RELEASE_VERSION'], tags)
-        print('true' if latest else 'false')
+        print(*channel_tags(os.environ['RELEASE_MODE'], os.environ['RELEASE_VERSION'], tags))
 
 
 if __name__ == '__main__':

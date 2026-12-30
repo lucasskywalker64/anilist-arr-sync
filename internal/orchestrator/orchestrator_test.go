@@ -80,7 +80,7 @@ func setupMockSonarr(t *testing.T) *httptest.Server {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v3/series" || r.URL.Path == "/api/v3/series/lookup"):
 			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		default:
 			http.NotFound(w, r)
@@ -412,7 +412,7 @@ func TestSync_DryRunStagesActionsAndAppliesOnConfirmation(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v3/series" || r.URL.Path == "/api/v3/series/lookup"):
 			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/series":
 			sonarrAddCount++
@@ -706,6 +706,8 @@ func TestSync_ActiveModeSonarr_AdditiveAdditionAndSearchDispatch(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 42, Label: "anilist-sync"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
+			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{
@@ -804,7 +806,7 @@ func TestSync_ActiveModeSonarr_SelectiveMonitoringAndSplitCour(t *testing.T) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 					_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 42, Label: "anilist-sync"}})
-				case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 					_ = json.NewEncoder(w).Encode([]servarr.Series{
 						{
 							ID:        901, // Already exists in library
@@ -918,7 +920,7 @@ func TestSync_ActiveModeSonarr_AdditivePreservesUntaggedAndExistingMedia(t *test
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 42, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{
 					ID:        950,
@@ -1043,7 +1045,7 @@ func TestSync_ActiveMode_UnmonitorDroppedOnlyWhenEnabledAndTagged(t *testing.T) 
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 42, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{
 					ID:        991,
@@ -1078,27 +1080,30 @@ func TestSync_ActiveMode_UnmonitorDroppedOnlyWhenEnabledAndTagged(t *testing.T) 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 42, Label: "anilist-sync"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie":
-			if r.URL.Query().Get("tmdbId") == "20202" {
-				_ = json.NewEncoder(w).Encode([]servarr.Movie{{
-					ID:        992,
-					TMDBID:    20202,
-					Title:     "Dropped Movie Managed",
-					Monitored: true,
-					Tags:      []int{42}, // Tagged!
-				}})
-				return
+			managed := servarr.Movie{
+				ID:        992,
+				TMDBID:    20202,
+				Title:     "Dropped Movie Managed",
+				Monitored: true,
+				Tags:      []int{42}, // Tagged!
 			}
-			if r.URL.Query().Get("tmdbId") == "30303" {
-				_ = json.NewEncoder(w).Encode([]servarr.Movie{{
-					ID:        993,
-					TMDBID:    30303,
-					Title:     "Dropped Movie Untagged",
-					Monitored: true,
-					Tags:      []int{}, // Untagged!
-				}})
-				return
+			untagged := servarr.Movie{
+				ID:        993,
+				TMDBID:    30303,
+				Title:     "Dropped Movie Untagged",
+				Monitored: true,
+				Tags:      []int{}, // Untagged!
 			}
-			http.NotFound(w, r)
+			switch r.URL.Query().Get("tmdbId") {
+			case "":
+				_ = json.NewEncoder(w).Encode([]servarr.Movie{managed, untagged})
+			case "20202":
+				_ = json.NewEncoder(w).Encode([]servarr.Movie{managed})
+			case "30303":
+				_ = json.NewEncoder(w).Encode([]servarr.Movie{untagged})
+			default:
+				http.NotFound(w, r)
+			}
 		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/movie":
 			radarrMovieUpdatedCount++
 			var body servarr.Movie
@@ -1340,6 +1345,8 @@ func TestSync_ActiveModeSonarr_AppendsMissingTargetSeasonOnAdd(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 42, Label: "anilist-sync"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
+			_ = json.NewEncoder(w).Encode([]servarr.Series{})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
 			// Lookup only knows seasons 1 and 2
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
@@ -1433,7 +1440,7 @@ func TestSync_ActiveModeSonarr_SplitCourUnmonitorIdempotent(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 42, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{
 					ID:        902,
@@ -1528,7 +1535,7 @@ func TestSync_UnmonitorZeroTagDoesNotMatchUntagged(t *testing.T) {
 	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			// Series has tag 0
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{
@@ -1882,7 +1889,7 @@ func TestSync_SyncedMedia_SonarrSuccess(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{
 					ID:        999,
@@ -1995,7 +2002,7 @@ func TestSync_SyncedMedia_SonarrUnmonitoredParentSeriesAndIgnoredPreservesMappin
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 			_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 1, Label: "anilist-sync"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 			_ = json.NewEncoder(w).Encode([]servarr.Series{
 				{
 					ID:        998,
@@ -2267,7 +2274,7 @@ func TestSync_DroppedAndCompleted_Cleanup_SonarrAndRadarr(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 				_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 10, Label: "anilist-sync"}})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 				_ = json.NewEncoder(w).Encode([]servarr.Series{
 					{
 						ID:        1,
@@ -2649,7 +2656,7 @@ func TestSync_WatchedEpisodeUnmonitoringAndPruning(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 				_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 15, Label: "anilist-sync"}})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 				_ = json.NewEncoder(w).Encode([]servarr.Series{
 					{
 						ID:        1,
@@ -2812,7 +2819,7 @@ func TestSync_WatchedEpisodeUnmonitoringAndPruning(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
 				_ = json.NewEncoder(w).Encode([]servarr.Tag{{ID: 15, Label: "anilist-sync"}})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series/lookup":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 				_ = json.NewEncoder(w).Encode([]servarr.Series{
 					{
 						ID:        2,

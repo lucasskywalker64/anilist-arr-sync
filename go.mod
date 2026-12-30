@@ -1,6 +1,6 @@
 module github.com/lucasskywalker64/anilist-arr-sync
 
-go 1.27.1
+go 1.27.5
 
 require (
 	aead.dev/minisign v0.3.0

@@ -9,6 +9,9 @@ on:
       sign_windows: {type: string, required: false, default: 'false'}
       publish_ghcr: {type: boolean, required: true}
       publish_dockerhub: {type: boolean, required: true}
+    secrets:
+      DOCKERHUB_USERNAME: {required: false}
+      DOCKERHUB_TOKEN: {required: false}
   release:
     types: [published]
 permissions:
@@ -31,7 +34,7 @@ jobs:
       RELEASE_PUBLISH_GHCR: ${{ vars.RELEASE_PUBLISH_GHCR }}
       RELEASE_PUBLISH_DOCKERHUB: ${{ vars.RELEASE_PUBLISH_DOCKERHUB }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: refs/tags/${{ github.event.release.tag_name }}
           fetch-depth: 0
@@ -90,7 +93,7 @@ jobs:
             needs.validate-published.outputs.publish_dockerhub == 'true')))
     runs-on: ubuntu-latest
     concurrency:
-      group: release-containers-${{ inputs.mode != '' && inputs.mode || 'production' }}
+      group: release-containers
       cancel-in-progress: false
       queue: max
     permissions:
@@ -105,15 +108,15 @@ jobs:
       PUBLISH_DOCKERHUB: ${{ (inputs.mode != '' && inputs.publish_dockerhub) || (github.event_name == 'release' && needs.validate-published.outputs.publish_dockerhub == 'true') }}
       MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: inputs.mode != ''
         with:
           name: ${{ inputs.artifact }}
@@ -139,19 +142,19 @@ jobs:
           cp Dockerfile .release/container/Dockerfile
           mkdir -p .release/container/packaging
           cp -r packaging/container-config .release/container/packaging/container-config
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Verify runtime health before registry login or publication
         env:
           RELEASE_CONTAINER_TEST: '1'
         run: go test ./cmd/release -run '^TestContainerArtifacts$' -count=1 -timeout=15m
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: env.PUBLISH_GHCR == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: env.PUBLISH_DOCKERHUB == 'true'
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -162,38 +165,28 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           set -euo pipefail
-          if [ "$RELEASE_MODE" = prerelease ]; then
-            channel_tag=develop
-          elif [ "$RELEASE_MODE" = production ]; then
-            channel_tag=latest
-          else
-            echo 'Container publication requires production or prerelease mode' >&2
-            exit 1
-          fi
-          move_channel=$(git ls-remote --tags --refs origin 'refs/tags/v*' | python3 packaging/release.py check-channel-tag)
-          if [ "$move_channel" != true ] && [ "$move_channel" != false ]; then
-            echo "Unexpected channel tag decision: $move_channel" >&2
-            exit 1
-          fi
-          tags=()
+          channels=$(git ls-remote --tags --refs origin 'refs/tags/v*' | python3 packaging/release.py channel-tags)
+          case "$RELEASE_MODE:$channels" in
+            production:|production:latest|production:"latest develop"|prerelease:|prerelease:develop) ;;
+            *) echo "Unexpected channel tags for $RELEASE_MODE: $channels" >&2; exit 1 ;;
+          esac
+          read -r -a image_tags <<< "$RELEASE_VERSION $channels"
+          repositories=()
           if [ "$PUBLISH_GHCR" = true ]; then
-            tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$RELEASE_VERSION")
-            if [ "$move_channel" = true ]; then
-              tags+=(--tag "ghcr.io/lucasskywalker64/anilist-arr-sync:$channel_tag")
-            fi
+            repositories+=(ghcr.io/lucasskywalker64/anilist-arr-sync)
           fi
           if [ "$PUBLISH_DOCKERHUB" = true ]; then
             test -n "$DOCKERHUB_USERNAME" || { echo 'DOCKERHUB_USERNAME is required' >&2; exit 1; }
-            tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$RELEASE_VERSION")
-            if [ "$move_channel" = true ]; then
-              tags+=(--tag "$DOCKERHUB_USERNAME/anilist-arr-sync:$channel_tag")
-            fi
+            repositories+=("$DOCKERHUB_USERNAME/anilist-arr-sync")
           fi
-          if [ "$move_channel" = false ]; then
-            echo "Skipping :$channel_tag update because a newer release tag exists; publishing :$RELEASE_VERSION only."
-          fi
-          if [ "${#tags[@]}" -eq 0 ]; then
+          if [ "${#repositories[@]}" -eq 0 ]; then
             echo 'At least one container registry must be enabled' >&2
             exit 1
           fi
+          tags=()
+          for repository in "${repositories[@]}"; do
+            for tag in "${image_tags[@]}"; do
+              tags+=(--tag "$repository:$tag")
+            done
+          done
           docker buildx build --platform linux/amd64,linux/arm64 --push "${tags[@]}" --label "org.opencontainers.image.revision=$RELEASE_COMMIT" --label "org.opencontainers.image.version=$RELEASE_VERSION" .release/container

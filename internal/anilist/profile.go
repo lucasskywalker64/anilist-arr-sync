@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 )
 
 // ErrProfileNotFound indicates that the requested AniList user does not exist.
-var ErrProfileNotFound = errors.New("AniList profile not found")
+var ErrProfileNotFound = apperror.New("AniList profile not found")
 
 // Profile contains public AniList account metadata.
 type Profile struct {
@@ -42,7 +44,7 @@ func (c *Client) FetchProfile(ctx context.Context, username string) (Profile, er
 				Err:        rlErr,
 			}
 		}
-		return Profile{}, errors.New("could not reach AniList")
+		return Profile{}, apperror.Wrap("could not reach AniList", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
@@ -64,7 +66,7 @@ func (c *Client) FetchProfile(ctx context.Context, username string) (Profile, er
 		Errors []struct{ Status int }
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return Profile{}, errors.New("invalid response from AniList")
+		return Profile{}, apperror.Wrap("invalid response from AniList", err)
 	}
 	for _, gqlErr := range result.Errors {
 		if gqlErr.Status == http.StatusNotFound {
@@ -72,7 +74,7 @@ func (c *Client) FetchProfile(ctx context.Context, username string) (Profile, er
 		}
 	}
 	if len(result.Errors) > 0 {
-		return Profile{}, errors.New("AniList could not verify the profile")
+		return Profile{}, apperror.New("AniList could not verify the profile")
 	}
 	user := result.Data.User
 	if user == nil || user.Name == "" {

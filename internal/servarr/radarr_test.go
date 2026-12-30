@@ -25,7 +25,7 @@ func TestRadarrClient_LookupMovieByTMDBID(t *testing.T) {
 				return
 			}
 
-			if r.URL.Path == "/api/v3/movie" && r.URL.Query().Get("tmdbId") == "508947" {
+			if r.URL.Path == "/api/v3/movie" && r.URL.Query().Get("tmdbId") == "508947" && r.URL.Query().Get("excludeLocalCovers") == "true" {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode([]servarr.Movie{{
 					ID:               42,
@@ -114,6 +114,40 @@ func TestRadarrClient_LookupMovieByTMDBID(t *testing.T) {
 			t.Fatalf("expected nil movie, got %+v", movie)
 		}
 	})
+}
+
+func TestRadarrClient_GetAllMovies(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v3/movie" {
+			t.Errorf("expected GET /api/v3/movie, got %s %s", r.Method, r.URL.Path)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("excludeLocalCovers") != "true" {
+			t.Errorf("expected excludeLocalCovers=true, got %q", r.URL.Query().Get("excludeLocalCovers"))
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]servarr.Movie{
+			{ID: 1, TMDBID: 149, Title: "Akira"},
+			{ID: 2, TMDBID: 508947, Title: "Turning Red"},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := servarr.NewRadarrClient(srv.URL, "radarr-key")
+	if err != nil {
+		t.Fatalf("NewRadarrClient failed: %v", err)
+	}
+
+	all, err := client.GetAllMovies(context.Background())
+	if err != nil {
+		t.Fatalf("GetAllMovies failed: %v", err)
+	}
+	if len(all) != 2 || all[0].TMDBID != 149 || all[1].TMDBID != 508947 {
+		t.Fatalf("unexpected movie list: %+v", all)
+	}
 }
 
 func TestRadarrClient_AddMovie(t *testing.T) {

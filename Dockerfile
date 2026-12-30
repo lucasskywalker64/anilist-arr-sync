@@ -7,4 +7,5 @@ COPY --chown=65532:65532 packaging/container-config/ /config/
 ENV IN_DOCKER=1
 VOLUME ["/config"]
 EXPOSE 7171
+USER 65532:65532
 ENTRYPOINT ["/usr/bin/anilist-arr-sync", "--no-browser", "--data-dir", "/config"]

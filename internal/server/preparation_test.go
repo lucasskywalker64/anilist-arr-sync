@@ -58,7 +58,16 @@ func TestReviewPreparationLifecycle(t *testing.T) {
 			series.Monitored = existing
 			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
+				case r.URL.Path == "/api/v3/series" && r.Method == http.MethodGet:
+					if added {
+						_ = json.NewEncoder(w).Encode([]servarr.Series{series})
+					} else {
+						_ = json.NewEncoder(w).Encode([]servarr.Series{})
+					}
 				case r.URL.Path == "/api/v3/series/lookup":
+					if existing {
+						t.Errorf("unexpected SkyHook lookup for existing series")
+					}
 					result := series
 					if !added {
 						result.ID = 0

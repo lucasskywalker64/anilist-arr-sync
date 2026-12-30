@@ -12,7 +12,7 @@ import (
 )
 
 func TestSonarrClient_LookupSeriesByTVDBID(t *testing.T) {
-	t.Run("successfully returns series by tvdb id", func(t *testing.T) {
+	t.Run("successfully returns local library series by tvdb id", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
 				t.Errorf("expected GET, got %s", r.Method)
@@ -25,15 +25,17 @@ func TestSonarrClient_LookupSeriesByTVDBID(t *testing.T) {
 				return
 			}
 
-			if r.URL.Path == "/api/v3/series/lookup" && r.URL.Query().Get("term") == "tvdb:81797" {
+			if r.URL.Path == "/api/v3/series" && r.URL.Query().Get("tvdbId") == "81797" {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode([]servarr.Series{
 					{
+						ID:               42,
 						TVDBID:           81797,
 						Title:            "One Punch Man",
 						SeriesType:       "anime",
 						QualityProfileID: 1,
 						Monitored:        true,
+						Tags:             []int{7},
 						Seasons: []servarr.Season{
 							{SeasonNumber: 1, Monitored: true},
 							{SeasonNumber: 2, Monitored: false},
@@ -58,8 +60,8 @@ func TestSonarrClient_LookupSeriesByTVDBID(t *testing.T) {
 		if series == nil {
 			t.Fatal("expected non-nil series")
 		}
-		if series.TVDBID != 81797 {
-			t.Fatalf("expected TVDBID 81797, got %d", series.TVDBID)
+		if series.ID != 42 || series.TVDBID != 81797 || len(series.Tags) != 1 || series.Tags[0] != 7 {
+			t.Fatalf("unexpected series: %+v", series)
 		}
 		if series.Title != "One Punch Man" {
 			t.Fatalf("expected title 'One Punch Man', got %q", series.Title)
@@ -69,9 +71,9 @@ func TestSonarrClient_LookupSeriesByTVDBID(t *testing.T) {
 		}
 	})
 
-	t.Run("returns ErrNotFound when series not found", func(t *testing.T) {
+	t.Run("returns ErrNotFound when series not in local library", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v3/series/lookup" {
+			if r.URL.Path == "/api/v3/series" && r.URL.Query().Get("tvdbId") == "999999" {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode([]servarr.Series{})
 				return
@@ -94,13 +96,12 @@ func TestSonarrClient_LookupSeriesByTVDBID(t *testing.T) {
 		}
 	})
 
-	t.Run("returns ErrNotFound when lookup results do not match tvdb id", func(t *testing.T) {
+	t.Run("returns ErrNotFound when library results do not match tvdb id", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v3/series/lookup" {
+			if r.URL.Path == "/api/v3/series" {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode([]servarr.Series{
-					{TVDBID: 11111, Title: "Some Other Show"},
-					{TVDBID: 22222, Title: "Another Show"},
+					{ID: 1, TVDBID: 11111, Title: "Some Other Show"},
 				})
 				return
 			}
@@ -121,6 +122,108 @@ func TestSonarrClient_LookupSeriesByTVDBID(t *testing.T) {
 			t.Fatalf("expected nil series, got %+v", series)
 		}
 	})
+}
+
+func TestSonarrClient_LookupSeriesMetadata(t *testing.T) {
+	t.Run("successfully returns SkyHook metadata by tvdb id", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				t.Errorf("expected GET, got %s", r.Method)
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if r.URL.Path == "/api/v3/series/lookup" && r.URL.Query().Get("term") == "tvdb:81797" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode([]servarr.Series{
+					{
+						TVDBID: 81797,
+						Title:  "One Punch Man",
+						Seasons: []servarr.Season{
+							{SeasonNumber: 1, Monitored: true},
+							{SeasonNumber: 2, Monitored: false},
+						},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		client, err := servarr.NewSonarrClient(srv.URL, "sonarr-key")
+		if err != nil {
+			t.Fatalf("NewSonarrClient failed: %v", err)
+		}
+
+		series, err := client.LookupSeriesMetadata(context.Background(), 81797)
+		if err != nil {
+			t.Fatalf("LookupSeriesMetadata failed: %v", err)
+		}
+		if series == nil || series.TVDBID != 81797 || len(series.Seasons) != 2 {
+			t.Fatalf("unexpected series metadata: %+v", series)
+		}
+	})
+
+	t.Run("returns ErrNotFound when lookup results do not match tvdb id", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v3/series/lookup" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode([]servarr.Series{
+					{TVDBID: 11111, Title: "Some Other Show"},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		client, err := servarr.NewSonarrClient(srv.URL, "sonarr-key")
+		if err != nil {
+			t.Fatalf("NewSonarrClient failed: %v", err)
+		}
+
+		series, err := client.LookupSeriesMetadata(context.Background(), 999999)
+		if !errors.Is(err, servarr.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+		if series != nil {
+			t.Fatalf("expected nil series, got %+v", series)
+		}
+	})
+}
+
+func TestSonarrClient_GetAllSeries(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v3/series" {
+			t.Errorf("expected GET /api/v3/series, got %s %s", r.Method, r.URL.Path)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("includeSeasonImages") != "false" {
+			t.Errorf("expected includeSeasonImages=false, got %q", r.URL.Query().Get("includeSeasonImages"))
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]servarr.Series{
+			{ID: 1, TVDBID: 81797, Title: "One Punch Man"},
+			{ID: 2, TVDBID: 267440, Title: "Attack on Titan"},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := servarr.NewSonarrClient(srv.URL, "sonarr-key")
+	if err != nil {
+		t.Fatalf("NewSonarrClient failed: %v", err)
+	}
+
+	all, err := client.GetAllSeries(context.Background())
+	if err != nil {
+		t.Fatalf("GetAllSeries failed: %v", err)
+	}
+	if len(all) != 2 || all[0].TVDBID != 81797 || all[1].TVDBID != 267440 {
+		t.Fatalf("unexpected series list: %+v", all)
+	}
 }
 
 func TestSonarrClient_AddSeries(t *testing.T) {

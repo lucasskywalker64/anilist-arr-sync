@@ -63,6 +63,7 @@ func resolvePaths(o options, platform string, container bool) (runtimePaths, err
 }
 
 func writableDirectory(path string) error {
+	// #nosec G703 -- path is the operator-configured data directory resolved via CLI flag or platform config dirs
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return err
 	}
@@ -71,6 +72,7 @@ func writableDirectory(path string) error {
 		return fmt.Errorf("data directory is not writable: %w", err)
 	}
 	closeErr := f.Close()
+	// #nosec G703 -- removes the temp file just created by os.CreateTemp in the validated data directory
 	removeErr := os.Remove(f.Name())
 	if closeErr != nil {
 		return closeErr

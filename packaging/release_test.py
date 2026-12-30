@@ -299,7 +299,7 @@ class ReleaseAutomation(unittest.TestCase):
         self.assertNotIn("github.event_name == 'workflow_call'", containers)
         self.assertIn("inputs.mode != ''", containers)
         self.assertNotIn('\nconcurrency:\n', containers)
-        self.assertIn('    concurrency:\n      group: release-containers-${{ inputs.mode != \'\' && inputs.mode || \'production\' }}\n      cancel-in-progress: false\n      queue: max', containers)
+        self.assertIn('    concurrency:\n      group: release-containers\n      cancel-in-progress: false\n      queue: max', containers)
 
     def test_ci_path_filter_routes_non_code_frontend_backend_licenses_and_unknown_paths(self):
         script = self.extract_step_script('ci.yml', 'filter')
@@ -471,7 +471,7 @@ class ReleaseAutomation(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             module.generate_prerelease_notes('v1.1.0-rc.1', commit, command=failing_runner)
 
-    def test_channel_tag_guard_blocks_moving_channel_tag_to_older_releases(self):
+    def test_channel_tags_follow_highest_stable_and_highest_overall(self):
         module = self.module()
         ls_remote = textwrap.dedent("""\
             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v1.0.1
@@ -481,22 +481,25 @@ class ReleaseAutomation(unittest.TestCase):
             eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\trefs/tags/v9.9.9-beta.1
         """)
         tags = module.parse_ls_remote_tags(ls_remote)
-        self.assertTrue(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.10', tags))
-        self.assertFalse(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.9', tags))
-        self.assertFalse(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.1', tags))
-        # Stable v1.1.0 supersedes v1.1.0-rc.10 on develop.
-        self.assertFalse(module.is_latest_channel_version('prerelease', 'v1.1.0-rc.10', [*tags, 'v1.1.0']))
-        # Production ignores prereleases when deciding :latest.
-        self.assertTrue(module.is_latest_channel_version('production', 'v1.0.1', tags))
-        self.assertFalse(module.is_latest_channel_version('production', 'v1.0.1', [*tags, 'v1.1.0']))
-        self.assertTrue(module.is_latest_channel_version('production', 'v1.1.0', [*tags, 'v1.1.0', 'v1.2.0-rc.1']))
+        self.assertEqual(module.channel_tags('prerelease', 'v1.1.0-rc.10', tags), ['develop'])
+        self.assertEqual(module.channel_tags('prerelease', 'v1.1.0-rc.9', tags), [])
+        self.assertEqual(module.channel_tags('production', 'v1.0.1', tags), ['latest'])
+
+        tags.append('v1.1.0')
+        self.assertEqual(module.channel_tags('production', 'v1.1.0', tags), ['latest', 'develop'])
+        self.assertEqual(module.channel_tags('prerelease', 'v1.1.0-rc.10', tags), [])
+        self.assertEqual(module.channel_tags('production', 'v1.0.1', tags), [])
+
+        tags.append('v1.2.0-rc.1')
+        self.assertEqual(module.channel_tags('production', 'v1.1.0', tags), ['latest'])
+        self.assertEqual(module.channel_tags('prerelease', 'v1.2.0-rc.1', tags), ['develop'])
 
         with self.assertRaises(ValueError):
-            module.is_latest_channel_version('prerelease', 'v1.1.0', tags)
+            module.channel_tags('prerelease', 'v1.1.0', tags)
         with self.assertRaises(ValueError):
-            module.is_latest_channel_version('production', 'v1.1.0-rc.1', tags)
+            module.channel_tags('production', 'v1.1.0-rc.1', tags)
         with self.assertRaises(ValueError):
-            module.is_latest_channel_version('nightly', 'v1.1.0-rc.1', tags)
+            module.channel_tags('nightly', 'v1.1.0-rc.1', tags)
 
 
 if __name__ == '__main__':

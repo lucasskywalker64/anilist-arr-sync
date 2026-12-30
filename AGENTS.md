@@ -14,7 +14,7 @@ Single-context layout. See `docs/agents/domain.md`.
 
 ### Build and test entrypoints
 
-Run Go builds, lint, and tests through `make` targets (`make build`, `make lint`, `make test`, `make go-test`) so `web/dist` is built before Go embeds it.
+Run Go builds, lint, and tests through `make` targets (`make build`, `make lint`, `make test`, `make go-test`, `make go-vulncheck`) so `web/dist` is built before Go embeds it. Run `./scripts/security-check.sh` to mirror the repository secret, SAST, dependency/Dockerfile, and Go vulnerability checks locally.
 
 ### Git worktrees
 
@@ -22,7 +22,7 @@ When working in a Git worktree, starting live dev servers, or running Windows in
 
 ### Live E2E verification
 
-For booting a disposable built instance with local auth and initial setup completed, see `docs/agents/e2e.md`.
+For booting a disposable built instance with local auth and driving the UI/API, see `.agents/skills/verify-anilist-arr-sync/SKILL.md`.
 
 ### Local scratch notes
 

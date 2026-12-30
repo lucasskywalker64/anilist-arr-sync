@@ -184,6 +184,8 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token,
 
 	ssl := s.isSslEnabled() || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 
+	// #nosec G124 -- Secure mirrors HTTPS/TLS state so self-hosted localhost HTTP remains usable
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
@@ -195,6 +197,8 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token,
 	})
 
 	if csrfToken != "" {
+		// #nosec G124 -- double-submit CSRF cookie must be JS-readable; Secure mirrors HTTPS/TLS state
+		// nosemgrep: go.lang.security.audit.net.cookie-missing-httponly.cookie-missing-httponly, go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 		http.SetCookie(w, &http.Cookie{
 			Name:     csrfCookieName,
 			Value:    csrfToken,
@@ -217,6 +221,8 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 
 	ssl := s.isSslEnabled() || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 
+	// #nosec G124 -- Secure mirrors HTTPS/TLS state so cookie deletion matches how it was issued
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -228,6 +234,8 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(0, 0),
 	})
 
+	// #nosec G124 -- clears the JS-readable double-submit CSRF cookie; Secure mirrors HTTPS/TLS state
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-httponly.cookie-missing-httponly, go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	http.SetCookie(w, &http.Cookie{
 		Name:     csrfCookieName,
 		Value:    "",

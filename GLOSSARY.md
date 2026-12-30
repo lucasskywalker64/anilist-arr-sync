@@ -29,3 +29,7 @@ _Avoid_: Ignore List
 
 **Mapping Override**:
 A user-defined mapping from an AniList title to a specific TVDB or TMDB target, season, or episode range.
+
+**Country Profile Override**:
+A user-defined rule mapping an AniList country of origin to a specific Sonarr or Radarr quality profile, applied when adding new entries.
+_Avoid_: Country Override, Quality Profile Override

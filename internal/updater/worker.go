@@ -44,7 +44,7 @@ type directProcess struct {
 func (p *directProcess) Prepare() error { return nil }
 func (p *directProcess) Restore() error { return nil }
 func (p *directProcess) Start() error {
-	c := exec.Command(p.plan.Executable, p.plan.Args...)
+	c := exec.CommandContext(context.Background(), p.plan.Executable, p.plan.Args...)
 	c.Dir = p.plan.Directory
 	detach(c)
 	if err := c.Start(); err != nil {

@@ -78,12 +78,13 @@ func NewRadarrClient(baseURL, apiKey string, opts ...Option) (*RadarrClient, err
 	if err != nil {
 		return nil, err
 	}
+	base.serviceName = "Radarr"
 	return &RadarrClient{Client: base}, nil
 }
 
 // LookupMovieByTMDBID retrieves a library movie, including its tags and file ID.
 func (c *RadarrClient) LookupMovieByTMDBID(ctx context.Context, tmdbID int) (*Movie, error) {
-	endpoint := fmt.Sprintf("/api/v3/movie?tmdbId=%d", tmdbID)
+	endpoint := fmt.Sprintf("/api/v3/movie?tmdbId=%d&excludeLocalCovers=true", tmdbID)
 	req, err := c.newRequest(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -103,6 +104,22 @@ func (c *RadarrClient) LookupMovieByTMDBID(ctx context.Context, tmdbID int) (*Mo
 	}
 
 	return nil, ErrNotFound
+}
+
+// GetAllMovies retrieves all movies currently in Radarr's local library.
+func (c *RadarrClient) GetAllMovies(ctx context.Context) ([]Movie, error) {
+	req, err := c.newRequest(ctx, http.MethodGet, "/api/v3/movie?excludeLocalCovers=true", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var movies []Movie
+	_, err = c.do(req, &movies)
+	if err != nil {
+		return nil, fmt.Errorf("list radarr movies: %w", err)
+	}
+
+	return movies, nil
 }
 
 // AddMovie adds a new movie to Radarr.
