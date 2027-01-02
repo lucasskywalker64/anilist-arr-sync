@@ -253,6 +253,7 @@ func (o *Orchestrator) Sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 	if err := o.acquireSync(ctx, trigger); err != nil {
 		return nil, err
 	}
+	diagnostics.OperationFromContext(ctx).RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
 	return o.runSync(ctx, trigger, false)
 }
 
@@ -277,6 +278,7 @@ func (o *Orchestrator) startSync(ctx context.Context, trigger TriggerType, dryRu
 	if err := o.acquireSync(ctx, trigger); err != nil {
 		return nil, err
 	}
+	diagnostics.OperationFromContext(ctx).RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
 	result := make(chan SyncResult, 1)
 	go func() {
 		defer close(result)
@@ -613,7 +615,11 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 			mutAfter := report.AddedRadarr + report.MonitoredSonarr + report.UnmonitoredSonarr + report.UnmonitoredRadarr
 			switch {
 			case outcome.skipped:
-				op.RecordDecision(diagnostics.ReasonTargetNotConfigured)
+				reason := outcome.skipReason
+				if reason == "" {
+					reason = diagnostics.ReasonTargetNotConfigured
+				}
+				op.RecordDecision(reason)
 			case outcome.failed || len(report.Errors) > errBefore:
 				op.RecordDecision(diagnostics.ReasonDispatchedFailed)
 			default:
@@ -773,11 +779,12 @@ type dispatchOutcome struct {
 	pendingSonarrFollowup bool
 	failed                bool
 	skipped               bool
+	skipReason            string
 }
 
 func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport) dispatchOutcome {
 	if o.radarr == nil {
-		return dispatchOutcome{shouldUpsert: false, skipped: true}
+		return dispatchOutcome{shouldUpsert: false, skipped: true, skipReason: diagnostics.ReasonTargetNotConfigured}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -1064,7 +1071,7 @@ func (o *Orchestrator) dispatchSonarr(ctx context.Context, entry anilist.MediaLi
 
 func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport, dryRun, searchAfterPruning bool) (outcome dispatchOutcome) {
 	if o.sonarr == nil {
-		return dispatchOutcome{shouldUpsert: false, skipped: true}
+		return dispatchOutcome{shouldUpsert: false, skipped: true, skipReason: diagnostics.ReasonTargetNotConfigured}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -1087,7 +1094,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		recordError(report, fmt.Sprintf("%s: check active review preparation failed", title), err, "anilistId", entry.Media.ID, "tvdbId", res.TargetID)
 		return dispatchOutcome{}
 	} else if blocked {
-		return dispatchOutcome{skipped: true}
+		return dispatchOutcome{skipped: true, skipReason: diagnostics.ReasonReviewBlocked}
 	}
 	series, alreadyReported, lookupErr := o.lookupLocalSeries(ctx, res.TargetID)
 	if lookupErr != nil && !errors.Is(lookupErr, servarr.ErrNotFound) {

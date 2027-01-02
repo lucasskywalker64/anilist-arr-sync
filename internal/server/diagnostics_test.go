@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +81,8 @@ func TestDiagnosticsAuthMatrixAcrossAllFourEndpoints(t *testing.T) {
 		"/api/v1/diagnostics/history",
 	}
 
+	encodedTraversal := "/api/v1/diagnostics/operations/%2e%2e%2f%2e%2e%2f%2e%2e"
+
 	type authMode struct {
 		name         string
 		authRequired string
@@ -127,6 +130,20 @@ func TestDiagnosticsAuthMatrixAcrossAllFourEndpoints(t *testing.T) {
 				}
 				if reqID := rec.Header().Get("X-Request-Id"); reqID == "" {
 					t.Fatalf("%s 401 missing X-Request-Id header", ep)
+				}
+
+				// 1b. Percent-encoded traversal inside wildcard MUST NOT bypass strict auth under Disabled or LAN bypass.
+				if ep == "/api/v1/diagnostics/operations" {
+					travReq := httptest.NewRequest(http.MethodGet, encodedTraversal, nil)
+					travReq.RemoteAddr = "127.0.0.1:12345"
+					travRec := httptest.NewRecorder()
+					handler.ServeHTTP(travRec, travReq)
+					if travRec.Code != http.StatusUnauthorized {
+						t.Fatalf("%s encoded traversal bypass: got %d, want 401", encodedTraversal, travRec.Code)
+					}
+					if cc := travRec.Header().Get("Cache-Control"); cc != "no-store" {
+						t.Fatalf("%s encoded traversal 401 missing Cache-Control: no-store, got %q", encodedTraversal, cc)
+					}
 				}
 
 				// 2. Valid X-Api-Key MUST always be accepted.
@@ -334,6 +351,8 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 	// 2. Disconnect after acceptance preserves Operation correlation + /api/v1/sync/status exposes active operationId.
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
 	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		close(entered)
 		<-release
@@ -341,6 +360,8 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
 	}))
 	defer alSrv.Close()
+	// Registered after alSrv.Close so LIFO unblocks the handler before alSrv.Close waits.
+	defer releaseServer()
 
 	srv.SetSyncPreparation(nil)
 	orch := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL), nil, nil)
@@ -377,7 +398,7 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 		t.Fatalf("expected running=true operationId=%s, got %+v", started.OperationID, stBody)
 	}
 
-	close(release)
+	releaseServer()
 	srv.work.Wait()
 	_ = logMgr.Diagnostics().Flush(context.Background())
 
@@ -415,6 +436,19 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 
 	// 4. DELETE /api/v1/logs/events clears persisted operations, rollups, and System Events while leaving live snapshot counters intact.
 	_ = logMgr.Diagnostics().FlushRollup(context.Background(), false)
+	preClearSnapReq := httptest.NewRequest(http.MethodGet, "/api/v1/diagnostics/snapshot", nil)
+	preClearSnapReq.Header.Set("X-Api-Key", cfg.APIKey)
+	preClearSnapRec := httptest.NewRecorder()
+	handler.ServeHTTP(preClearSnapRec, preClearSnapReq)
+	if preClearSnapRec.Code != http.StatusOK {
+		t.Fatalf("pre-clear snapshot: got %d %s", preClearSnapRec.Code, preClearSnapRec.Body.String())
+	}
+	var preClearSnap diagnostics.Snapshot
+	if err := json.Unmarshal(preClearSnapRec.Body.Bytes(), &preClearSnap); err != nil {
+		t.Fatalf("decode pre-clear snapshot: %v", err)
+	}
+	preClearAPIKey := preClearSnap.HTTP.AuthCounts.APIKey
+
 	clearReq := httptest.NewRequest(http.MethodDelete, "/api/v1/logs/events", nil)
 	clearReq.Header.Set("X-Api-Key", cfg.APIKey)
 	clearRec := httptest.NewRecorder()
@@ -427,8 +461,13 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 	opsAfterReq.Header.Set("X-Api-Key", cfg.APIKey)
 	opsAfterRec := httptest.NewRecorder()
 	handler.ServeHTTP(opsAfterRec, opsAfterReq)
+	if opsAfterRec.Code != http.StatusOK {
+		t.Fatalf("post-clear operations: got %d %s", opsAfterRec.Code, opsAfterRec.Body.String())
+	}
 	var opsAfter diagnostics.OperationsPage
-	_ = json.Unmarshal(opsAfterRec.Body.Bytes(), &opsAfter)
+	if err := json.Unmarshal(opsAfterRec.Body.Bytes(), &opsAfter); err != nil {
+		t.Fatalf("decode post-clear operations: %v", err)
+	}
 	if len(opsAfter.Items) != 0 {
 		t.Fatalf("expected 0 operations after clear, got %d", len(opsAfter.Items))
 	}
@@ -437,8 +476,13 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 	histAfterReq.Header.Set("X-Api-Key", cfg.APIKey)
 	histAfterRec := httptest.NewRecorder()
 	handler.ServeHTTP(histAfterRec, histAfterReq)
+	if histAfterRec.Code != http.StatusOK {
+		t.Fatalf("post-clear history: got %d %s", histAfterRec.Code, histAfterRec.Body.String())
+	}
 	var histAfter diagnostics.HistoryPage
-	_ = json.Unmarshal(histAfterRec.Body.Bytes(), &histAfter)
+	if err := json.Unmarshal(histAfterRec.Body.Bytes(), &histAfter); err != nil {
+		t.Fatalf("decode post-clear history: %v", err)
+	}
 	if len(histAfter.Items) != 0 {
 		t.Fatalf("expected 0 history rollups after clear, got %d", len(histAfter.Items))
 	}
@@ -447,10 +491,16 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 	snapAfterReq.Header.Set("X-Api-Key", cfg.APIKey)
 	snapAfterRec := httptest.NewRecorder()
 	handler.ServeHTTP(snapAfterRec, snapAfterReq)
+	if snapAfterRec.Code != http.StatusOK {
+		t.Fatalf("post-clear snapshot: got %d %s", snapAfterRec.Code, snapAfterRec.Body.String())
+	}
 	var snapAfter diagnostics.Snapshot
-	_ = json.Unmarshal(snapAfterRec.Body.Bytes(), &snapAfter)
-	if snapAfter.HTTP.AuthCounts.APIKey == 0 {
-		t.Fatalf("expected live in-memory authCounts to remain intact after clear, got %+v", snapAfter.HTTP.AuthCounts)
+	if err := json.Unmarshal(snapAfterRec.Body.Bytes(), &snapAfter); err != nil {
+		t.Fatalf("decode post-clear snapshot: %v", err)
+	}
+	// Four authenticated requests occurred after preClearSnap (DELETE + /operations + /history + /snapshot).
+	if snapAfter.HTTP.AuthCounts.APIKey < preClearAPIKey+4 {
+		t.Fatalf("expected live in-memory authCounts not to reset after clear: before=%d after=%d", preClearAPIKey, snapAfter.HTTP.AuthCounts.APIKey)
 	}
 
 	// 5. Store unavailable returns 503 on /operations, /operations/{id}, and /history while /snapshot stays 200.

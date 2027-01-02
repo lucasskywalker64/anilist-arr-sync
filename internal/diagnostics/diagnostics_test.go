@@ -407,6 +407,186 @@ func TestFixedWidthTimestampFilteringOnWholeSecondSince(t *testing.T) {
 	}
 }
 
+func TestShutdownFlushRetriesAfterFailureAndSuppressesDuplicates(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "logs.db"), StoreConfig{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rec := NewRecorder(store, WithRollupInterval(0))
+	rec.SetBuildIdentity("retry-inst", "v1.2.0", "abc")
+
+	rec.RecordHTTPRequest("GET /api/v1/health", 200, time.Millisecond, 32)
+	// Simulate transient unavailability during first FlushShutdown.
+	store.SetUnavailable(true)
+	if err := rec.FlushShutdown(context.Background()); err == nil {
+		t.Fatalf("expected error when store is unavailable during FlushShutdown")
+	}
+
+	// Recover store -> retry FlushShutdown should commit the partial bucket, and Close must not add a duplicate.
+	store.SetUnavailable(false)
+	if err := rec.FlushShutdown(context.Background()); err != nil {
+		t.Fatalf("retry FlushShutdown failed: %v", err)
+	}
+	if err := rec.Close(context.Background()); err != nil {
+		t.Fatalf("close after committed FlushShutdown: %v", err)
+	}
+
+	hist, err := store.ListHistory(context.Background(), HistoryQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("list history: %v", err)
+	}
+	if len(hist.Items) != 2 {
+		// Note: failed first FlushShutdown retained bucket 1 in pendingRollups; retry FlushShutdown built bucket 2
+		// and persisted both together without losing the interval, and Close wrote 0 additional buckets.
+		t.Fatalf("expected retained + retry buckets persisted with zero duplicates from Close, got %d: %+v", len(hist.Items), hist.Items)
+	}
+	if hist.Items[1].HTTP.TotalRequests != 1 {
+		t.Fatalf("expected original interval HTTP request preserved in retained bucket, got %+v", hist.Items[1].HTTP)
+	}
+}
+
+func TestPendingRollupsRetainedOnFailureAndClearedOnClear(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "logs.db"), StoreConfig{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rec := NewRecorder(store, WithRollupInterval(0))
+	rec.SetBuildIdentity("pending-inst", "v1.2.0", "abc")
+	defer func() { _ = rec.Close(context.Background()) }()
+
+	// Interval 1 fails write -> retained in pendingRollups.
+	rec.RecordHTTPRequest("GET /api/v1/sync/status", 200, time.Millisecond, 64)
+	store.SetUnavailable(true)
+	if err := rec.FlushRollup(context.Background(), false); err == nil {
+		t.Fatalf("expected FlushRollup error when store unavailable")
+	}
+
+	// Store recovers -> Interval 2 flush writes both Interval 1 and Interval 2.
+	store.SetUnavailable(false)
+	rec.RecordHTTPRequest("GET /api/v1/health", 200, time.Millisecond, 16)
+	if err := rec.FlushRollup(context.Background(), false); err != nil {
+		t.Fatalf("recovery FlushRollup failed: %v", err)
+	}
+	hist, err := rec.ListHistory(context.Background(), HistoryQuery{Limit: 10})
+	if err != nil || len(hist.Items) != 2 {
+		t.Fatalf("expected 2 persisted buckets after recovery, got %d err=%v", len(hist.Items), err)
+	}
+	// Newest-first: Items[1] is recovered interval 1 (64B), Items[0] is interval 2 (16B).
+	if hist.Items[1].HTTP.ResponseBytes != 64 || hist.Items[0].HTTP.ResponseBytes != 16 {
+		t.Fatalf("unexpected bucket bytes after recovery: %+v", hist.Items)
+	}
+
+	// Failed rollup followed by Clear drops pending buckets so they are not resurrected on later flush.
+	rec.RecordHTTPRequest("GET /api/v1/health", 200, time.Millisecond, 99)
+	store.SetUnavailable(true)
+	_ = rec.FlushRollup(context.Background(), false)
+	store.SetUnavailable(false)
+	if err := rec.Clear(context.Background()); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if err := rec.FlushRollup(context.Background(), false); err != nil {
+		t.Fatalf("post-clear flush: %v", err)
+	}
+	histAfter, err := rec.ListHistory(context.Background(), HistoryQuery{Limit: 10})
+	if err != nil || len(histAfter.Items) != 1 || histAfter.Items[0].HTTP.ResponseBytes == 99 {
+		t.Fatalf("expected pre-clear pending rollup to be discarded, got %+v err=%v", histAfter.Items, err)
+	}
+}
+
+func TestGetOperationReturnsLiveStatsWhenEventCountMatchesSQLite(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "logs.db"), StoreConfig{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rec := NewRecorder(store, WithRollupInterval(0))
+	rec.SetBuildIdentity("live-inst", "v1.2.0", "abc")
+	defer func() { _ = rec.Close(context.Background()) }()
+
+	_, op := rec.StartOperation(context.Background(), OperationStartParams{Kind: OperationKindSync, Trigger: "MANUAL_WEB"})
+	// Flush so SQLite has the exact same event count (1) as the live tracker.
+	if err := rec.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	// Mutate stats without adding a new timeline event.
+	op.SetItemsScanned(42)
+	op.RecordSyncCache("seriesByTVDB", "hit")
+	op.RecordDBRead()
+
+	detail, err := rec.GetOperation(context.Background(), op.ID())
+	if err != nil {
+		t.Fatalf("get active operation: %v", err)
+	}
+	if detail.State != OperationStateActive {
+		t.Fatalf("expected active state, got %s", detail.State)
+	}
+	if detail.Stats.ItemsScanned != 42 || detail.Stats.Cache.SeriesByTVDB.Hits != 1 || detail.Stats.DB.Reads != 1 {
+		t.Fatalf("expected live in-progress stats even when event counts match, got %+v", detail.Stats)
+	}
+	op.Finish(OutcomeSuccess, "")
+}
+
+func TestSyncRollupsAndIntervalCountsExcludeSkippedOperations(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "logs.db"), StoreConfig{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rec := NewRecorder(store, WithRollupInterval(0))
+	rec.SetBuildIdentity("skip-inst", "v1.2.0", "abc")
+	defer func() { _ = rec.Close(context.Background()) }()
+
+	// 1 real failed run, 1 real success run, and 3 skipped overlap runs.
+	_, opFail := rec.StartOperation(context.Background(), OperationStartParams{Kind: OperationKindSync, Trigger: "SCHEDULED"})
+	opFail.Finish(OutcomeFailed, ReasonUpstreamTimeout)
+
+	_, opOK := rec.StartOperation(context.Background(), OperationStartParams{Kind: OperationKindSync, Trigger: "SCHEDULED"})
+	opOK.Finish(OutcomeSuccess, "")
+
+	for range 3 {
+		_, opSkip := rec.StartOperation(context.Background(), OperationStartParams{Kind: OperationKindSync, Trigger: "SCHEDULED"})
+		opSkip.RecordPhase("admission", OutcomeSkipped, ReasonScheduledOverlap, 0, nil)
+		opSkip.Finish(OutcomeSkipped, ReasonScheduledOverlap)
+	}
+	if err := rec.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := rec.FlushRollup(context.Background(), false); err != nil {
+		t.Fatalf("flush rollup: %v", err)
+	}
+
+	// All 5 operations remain queryable in diagnostic_operations.
+	allOps, err := rec.ListOperations(context.Background(), OperationsQuery{Limit: 10})
+	if err != nil || len(allOps.Items) != 5 {
+		t.Fatalf("expected all 5 operations persisted, got %d err=%v", len(allOps.Items), err)
+	}
+
+	// SyncRollups with window=2 must still see both real runs (skipped excluded before LIMIT) and failureRate=0.5.
+	rollups, err := store.SyncRollups(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("sync rollups: %v", err)
+	}
+	sched := rollups["scheduled_live"]
+	if sched.Runs != 2 || sched.Failures != 1 || sched.FailureRate != 0.5 {
+		t.Fatalf("expected runs=2 failures=1 failureRate=0.5 (excluding skipped), got %+v", sched)
+	}
+
+	// Interval SyncRunsCompleted must count only the 2 non-skipped runs.
+	hist, err := rec.ListHistory(context.Background(), HistoryQuery{Limit: 5})
+	if err != nil || len(hist.Items) != 1 {
+		t.Fatalf("expected 1 rollup bucket, got %+v err=%v", hist, err)
+	}
+	if hist.Items[0].Subsystems.SyncRunsCompleted != 2 || hist.Items[0].Subsystems.SyncRunsFailed != 1 {
+		t.Fatalf("expected syncRunsCompleted=2 syncRunsFailed=1, got %+v", hist.Items[0].Subsystems)
+	}
+}
+
 func BenchmarkOperationCaptureEnabled(b *testing.B) {
 	store, err := OpenStore(":memory:", StoreConfig{})
 	if err != nil {

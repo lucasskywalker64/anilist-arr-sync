@@ -36,9 +36,20 @@ func setRoutePattern(ctx context.Context, pattern string) {
 	}
 }
 
+func hasDiagnosticsPrefix(p string) bool {
+	return p == "/api/v1/diagnostics" || strings.HasPrefix(p, "/api/v1/diagnostics/")
+}
+
 func isDiagnosticsPath(p string) bool {
+	if hasDiagnosticsPrefix(p) {
+		return true
+	}
 	cleaned := pathpkg.Clean("/" + p)
-	return cleaned == "/api/v1/diagnostics" || strings.HasPrefix(cleaned, "/api/v1/diagnostics/")
+	return hasDiagnosticsPrefix(cleaned)
+}
+
+func isDiagnosticsRequest(rawPath, escapedPath string) bool {
+	return isDiagnosticsPath(rawPath) || isDiagnosticsPath(escapedPath)
 }
 
 type statusResponseWriter struct {
@@ -145,14 +156,18 @@ func (s *Server) validateBasicCredentials(r *http.Request) (string, bool) {
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		escapedPath := r.URL.EscapedPath()
 		cleanBase := s.getCleanURLBase()
 		if cleanBase != "" {
 			path = strings.TrimPrefix(path, cleanBase)
+			escapedPath = strings.TrimPrefix(escapedPath, cleanBase)
 		}
 
+		isDiag := isDiagnosticsRequest(path, escapedPath)
+
 		// Public endpoints that do not require authentication (static assets, client-side SPA routes, health, and auth login/setup)
-		isProtected := strings.HasPrefix(path, "/api/") || path == "/logfile" || strings.HasPrefix(path, "/logfile/")
-		if !isProtected || path == "/api/v1/health" || path == "/api/v1/auth/login" || path == "/api/v1/auth/setup" {
+		isProtected := isDiag || strings.HasPrefix(path, "/api/") || path == "/logfile" || strings.HasPrefix(path, "/logfile/")
+		if !isProtected || (!isDiag && (path == "/api/v1/health" || path == "/api/v1/auth/login" || path == "/api/v1/auth/setup")) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -165,7 +180,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// Always accept valid X-Api-Key; when auth is enabled, also accept only the configured
 		// interactive method (Forms session cookie or Basic credentials). Never allow anonymous
 		// or trusted-LAN bypass access.
-		if isDiagnosticsPath(path) {
+		if isDiag {
 			w.Header().Set("Cache-Control", "no-store")
 			reqAPIKey := r.Header.Get("X-Api-Key")
 			apiKey := s.getAPIKey()

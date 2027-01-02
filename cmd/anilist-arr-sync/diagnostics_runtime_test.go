@@ -161,7 +161,7 @@ func TestRuntimeFribbMappingPrepFailureAndFallback(t *testing.T) {
 	if dRefreshed.Outcome != diagnostics.OutcomeSuccess || dRefreshed.Stats.Mapping.Outcome != diagnostics.MappingRefreshed || dRefreshed.Stats.Mapping.FribbRows != 2 || dRefreshed.Stats.Mapping.FribbBatches != 1 {
 		t.Fatalf("expected refreshed op with 2 rows / 1 batch, got %+v", dRefreshed.Stats.Mapping)
 	}
-	if dFallback.Outcome != diagnostics.OutcomeSuccess || dFallback.Stats.Mapping.Outcome != diagnostics.MappingFallback {
-		t.Fatalf("expected fallback op, got outcome=%s mapping=%+v", dFallback.Outcome, dFallback.Stats.Mapping)
+	if dFallback.Outcome != diagnostics.OutcomeSuccess || dFallback.Stats.Mapping.Outcome != diagnostics.MappingFallback || dFallback.Stats.Mapping.FribbRows != 0 || dFallback.Stats.Mapping.FribbRowsPerSec != 0 {
+		t.Fatalf("expected fallback op with 0 ingested rows, got outcome=%s mapping=%+v", dFallback.Outcome, dFallback.Stats.Mapping)
 	}
 }

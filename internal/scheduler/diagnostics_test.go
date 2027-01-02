@@ -124,3 +124,65 @@ func TestSchedulerDiagnosticsOverlapSkipsAndTaskMetrics(t *testing.T) {
 		}
 	})
 }
+
+func TestSchedulerDiagnosticsDelayedTickRecordsNonZeroDrift(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	store, err := diagnostics.OpenStore(filepath.Join(t.TempDir(), "logs.db"), diagnostics.StoreConfig{})
+	if err != nil {
+		t.Fatalf("open diag store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	rec := diagnostics.NewRecorder(store, diagnostics.WithRollupInterval(0))
+	defer func() { _ = rec.Close(context.Background()) }()
+
+	httpClient := &http.Client{
+		Transport: diagRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`)),
+			}, nil
+		}),
+	}
+
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "tester"
+	cfg.SonarrURL = "http://sonarr.example"
+	cfg.SonarrAPIKey = "key"
+	cfg.SyncIntervalHours = 1
+
+	orch := orchestrator.New(db, cfg, anilist.NewClient("", anilist.WithHTTPClient(httpClient)), nil, nil)
+	orch.SetDiagnostics(rec)
+	s := New(*cfg, orch, nil, nil)
+	s.SetDiagnostics(rec)
+	s.Start(t.Context())
+	defer s.Stop()
+
+	// Schedule the first sync tick 15ms out while holding s.mu for 75ms so tick handling is delayed by ~60ms.
+	s.mu.Lock()
+	s.tasks[0].status.Next = time.Now().Add(15 * time.Millisecond)
+	s.tasks[0].ticker.Reset(15 * time.Millisecond)
+	time.Sleep(75 * time.Millisecond)
+	s.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var syncMetrics diagnostics.SchedulerTaskMetrics
+	for time.Now().Before(deadline) {
+		syncMetrics = rec.Snapshot(context.Background()).Subsystems.Scheduler["sync"]
+		if syncMetrics.Runs >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if syncMetrics.Runs < 1 {
+		t.Fatalf("expected >= 1 completed sync run, got %+v", syncMetrics)
+	}
+	if syncMetrics.LastDriftMs < 35 {
+		t.Fatalf("expected delayed tick handling to record LastDriftMs >= 35, got %+v", syncMetrics)
+	}
+}

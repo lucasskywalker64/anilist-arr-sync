@@ -107,7 +107,6 @@ func New(cfg config.Config, orch *orchestrator.Orchestrator, backups *backup.Eng
 					}
 					return err
 				}
-				op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
 				s.mu.Lock()
 				s.tasks[0].status.Last = time.Now()
 				s.mu.Unlock()
@@ -288,10 +287,6 @@ func (s *Scheduler) loop(ctx context.Context) {
 			continue
 		}
 		scheduledNext := t.status.Next
-		var drift time.Duration
-		if !scheduledNext.IsZero() && tick.After(scheduledNext) {
-			drift = tick.Sub(scheduledNext)
-		}
 		t.status.Next = tick.Add(t.interval)
 		if t.initial {
 			t.status.Next = time.Now().Add(t.interval)
@@ -302,9 +297,15 @@ func (s *Scheduler) loop(ctx context.Context) {
 			dryRun := s.dryRun
 			taskName := t.name
 			s.mu.Unlock()
+			var skipDrift time.Duration
+			if !scheduledNext.IsZero() {
+				if now := time.Now(); now.After(scheduledNext) {
+					skipDrift = now.Sub(scheduledNext)
+				}
+			}
 			logging.Component("scheduler").Warn("skipping scheduled tick: task already in progress", "task", taskName)
 			rec := s.diagnosticsRecorder()
-			rec.RecordSchedulerTask(taskName, 0, drift, false, true)
+			rec.RecordSchedulerTask(taskName, 0, skipDrift, false, true)
 			if index == 0 && rec.Enabled() {
 				_, op := rec.StartOperation(ctx, diagnostics.OperationStartParams{
 					Kind:    diagnostics.OperationKindSync,
@@ -319,9 +320,13 @@ func (s *Scheduler) loop(ctx context.Context) {
 		t.running = true
 		workers.Add(1)
 		s.mu.Unlock()
-		go func(taskDrift time.Duration) {
+		go func(scheduled time.Time) {
 			defer workers.Done()
 			runStart := time.Now()
+			var taskDrift time.Duration
+			if !scheduled.IsZero() && runStart.After(scheduled) {
+				taskDrift = runStart.Sub(scheduled)
+			}
 			if index != 0 {
 				s.mu.Lock()
 				t.status.Last = runStart
@@ -341,6 +346,6 @@ func (s *Scheduler) loop(ctx context.Context) {
 			s.mu.Lock()
 			t.running = false
 			s.mu.Unlock()
-		}(drift)
+		}(scheduledNext)
 	}
 }

@@ -130,16 +130,17 @@ type Recorder struct {
 	activeMu  sync.RWMutex
 	activeOps map[string]*OperationTracker
 
-	queue           chan writeItem
-	cmdCh           chan controlCmd
-	stopCh          chan struct{}
-	doneCh          chan struct{}
-	closed          atomic.Bool
-	shutdownFlushed atomic.Bool
-	closeOnce       sync.Once
-	queueHighWater  atomic.Int64
-	droppedEvents   atomic.Int64
-	writeFailures   atomic.Int64
+	queue             chan writeItem
+	cmdCh             chan controlCmd
+	stopCh            chan struct{}
+	doneCh            chan struct{}
+	closed            atomic.Bool
+	shutdownMu        sync.Mutex
+	shutdownCommitted bool
+	closeOnce         sync.Once
+	queueHighWater    atomic.Int64
+	droppedEvents     atomic.Int64
+	writeFailures     atomic.Int64
 }
 
 // NewNoopRecorder returns an internal no-op recorder for overhead benchmarks and tests.
@@ -207,7 +208,9 @@ func (r *Recorder) SetBuildIdentity(instanceID, version, commit string) {
 	r.version = version
 	r.commit = commit
 	r.idMu.Unlock()
-	r.shutdownFlushed.Store(false)
+	r.shutdownMu.Lock()
+	r.shutdownCommitted = false
+	r.shutdownMu.Unlock()
 }
 
 func (r *Recorder) identity() (instanceID, version, commit string) {
@@ -319,7 +322,7 @@ func (r *Recorder) finishOperation(opID string, rec operationRecord) {
 	delete(r.activeOps, opID)
 	r.activeMu.Unlock()
 
-	if r.metrics != nil && rec.Kind == OperationKindSync {
+	if r.metrics != nil && rec.Kind == OperationKindSync && rec.Outcome != OutcomeSkipped {
 		r.metrics.recordSyncCompleted(rec.Outcome == OutcomeFailed)
 	}
 	r.enqueue(writeItem{
@@ -478,23 +481,29 @@ func (r *Recorder) sendCmd(ctx context.Context, cmd controlCmd) error {
 }
 
 // FlushShutdown persists the final partial system rollup bucket and drains queued
-// diagnostic events before storage pools close. Subsequent Close calls will not
-// emit a duplicate empty partial bucket for the same boot.
+// diagnostic events before storage pools close. If flushing fails or is canceled before
+// commit, a subsequent FlushShutdown or Close call will retry. Once committed, duplicate
+// shutdown partial buckets are suppressed for the same boot.
 func (r *Recorder) FlushShutdown(ctx context.Context) error {
 	if r == nil || r.noop || r.closed.Load() {
 		return nil
 	}
 	var err error
-	if r.shutdownFlushed.CompareAndSwap(false, true) {
+	r.shutdownMu.Lock()
+	if !r.shutdownCommitted {
 		err = r.FlushRollup(ctx, true)
+		if err == nil {
+			r.shutdownCommitted = true
+		}
 	}
+	r.shutdownMu.Unlock()
 	if flushErr := r.Flush(ctx); err == nil {
 		err = flushErr
 	}
 	return err
 }
 
-// Close flushes a final partial rollup bucket (if not already flushed by FlushShutdown),
+// Close flushes a final partial rollup bucket (if not already committed by FlushShutdown),
 // drains pending events within a bounded deadline, and terminates the background writer goroutine.
 func (r *Recorder) Close(ctx context.Context) error {
 	if r == nil || r.noop {
@@ -507,9 +516,13 @@ func (r *Recorder) Close(ctx context.Context) error {
 			ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 		}
-		if r.shutdownFlushed.CompareAndSwap(false, true) {
-			_ = r.FlushRollup(ctx, true)
+		r.shutdownMu.Lock()
+		if !r.shutdownCommitted {
+			if err := r.FlushRollup(ctx, true); err == nil {
+				r.shutdownCommitted = true
+			}
 		}
+		r.shutdownMu.Unlock()
 		_ = r.Flush(ctx)
 		r.closed.Store(true)
 		close(r.stopCh)
@@ -522,6 +535,8 @@ func (r *Recorder) Close(ctx context.Context) error {
 	return closeErr
 }
 
+const maxPendingRollups = 8
+
 func (r *Recorder) writerLoop() {
 	defer close(r.doneCh)
 
@@ -531,6 +546,47 @@ func (r *Recorder) writerLoop() {
 		ticker = time.NewTicker(r.rollupInterval)
 		tickCh = ticker.C
 		defer ticker.Stop()
+	}
+
+	var pendingRollups []SystemRollupBucket
+
+	flushPendingRollups := func(newBucket *SystemRollupBucket) error {
+		if newBucket != nil {
+			pendingRollups = append(pendingRollups, *newBucket)
+			if len(pendingRollups) > maxPendingRollups {
+				pendingRollups = pendingRollups[len(pendingRollups)-maxPendingRollups:]
+			}
+		}
+		if len(pendingRollups) == 0 || r.store == nil {
+			return nil
+		}
+		if !r.store.Available() {
+			r.writeFailures.Add(1)
+			if r.metrics != nil {
+				r.metrics.recordWriteFailure()
+			}
+			return ErrStoreUnavailable
+		}
+		items := make([]writeItem, len(pendingRollups))
+		for i, b := range pendingRollups {
+			items[i] = writeItem{kind: writeItemRollup, rollup: b}
+		}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := r.store.writeBatch(ctx, items)
+		cancel()
+		if r.metrics != nil {
+			r.metrics.recordFlushLatency(time.Since(start))
+		}
+		if err != nil {
+			r.writeFailures.Add(1)
+			if r.metrics != nil {
+				r.metrics.recordWriteFailure()
+			}
+			return err
+		}
+		pendingRollups = pendingRollups[:0]
+		return nil
 	}
 
 	flushBatch := func(batch []writeItem) {
@@ -594,7 +650,8 @@ func (r *Recorder) writerLoop() {
 				drainAll()
 				cmd.done <- nil
 			case cmdClear:
-				// Discard all previously queued diagnostic events before clearing persisted tables.
+				// Discard all previously queued diagnostic events and pending rollups before clearing persisted tables.
+				pendingRollups = nil
 				for {
 					select {
 					case <-r.queue:
@@ -611,12 +668,19 @@ func (r *Recorder) writerLoop() {
 				}
 				cmd.done <- err
 			case cmdRollup:
-				err := r.persistRollup(cmd.partial)
-				cmd.done <- err
+				var bucket *SystemRollupBucket
+				if r.store != nil {
+					b := r.buildRollupBucket(cmd.partial)
+					bucket = &b
+				}
+				cmd.done <- flushPendingRollups(bucket)
 			}
 
 		case <-tickCh:
-			_ = r.persistRollup(false)
+			if r.store != nil {
+				b := r.buildRollupBucket(false)
+				_ = flushPendingRollups(&b)
+			}
 
 		case <-r.stopCh:
 			drainAll()
@@ -625,10 +689,7 @@ func (r *Recorder) writerLoop() {
 	}
 }
 
-func (r *Recorder) persistRollup(partial bool) error {
-	if r == nil || r.noop || r.store == nil || !r.store.Available() {
-		return nil
-	}
+func (r *Recorder) buildRollupBucket(partial bool) SystemRollupBucket {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -646,7 +707,10 @@ func (r *Recorder) persistRollup(partial bool) error {
 		appSize = res.AppDB.SizeBytes
 		appWal = res.AppDB.WalBytes
 	}
-	logsStats, _, _, _, _ := r.store.ProbeLogsDB(ctx)
+	var logsStats DBFileStats
+	if r.store != nil && r.store.Available() {
+		logsStats, _, _, _, _ = r.store.ProbeLogsDB(ctx)
+	}
 
 	activeSessions := 0
 	if serverProbe != nil {
@@ -656,7 +720,7 @@ func (r *Recorder) persistRollup(partial bool) error {
 	instID, ver, commit := r.identity()
 	uptimeSec := max(int64(r.nowFn().Sub(r.bootTime).Seconds()), 0)
 
-	bucket := SystemRollupBucket{
+	return SystemRollupBucket{
 		BucketStart: formatTimestamp(iv.bucketStart),
 		BucketEnd:   formatTimestamp(iv.bucketEnd),
 		InstanceID:  instID,
@@ -684,20 +748,6 @@ func (r *Recorder) persistRollup(partial bool) error {
 		HTTP:       iv.http,
 		Subsystems: iv.subsystems,
 	}
-
-	start := time.Now()
-	err := r.store.writeBatch(ctx, []writeItem{{kind: writeItemRollup, rollup: bucket}})
-	if r.metrics != nil {
-		r.metrics.recordFlushLatency(time.Since(start))
-	}
-	if err != nil {
-		r.writeFailures.Add(1)
-		if r.metrics != nil {
-			r.metrics.recordWriteFailure()
-		}
-		return err
-	}
-	return nil
 }
 
 // ListOperations queries recent persisted operations.

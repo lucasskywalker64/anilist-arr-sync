@@ -754,9 +754,10 @@ func (s *Store) GetOperation(ctx context.Context, operationID, currentInstanceID
 
 	if active != nil && rec.FinishedAt == "" {
 		live := active.liveDetail()
-		if len(live.Events) > len(events) {
-			return live, nil
+		if len(events) > len(live.Events) {
+			live.Events = events
 		}
+		return live, nil
 	}
 
 	state, outcome, coverage := deriveDetailState(rec, events, currentInstanceID, active != nil)
@@ -947,10 +948,10 @@ func (s *Store) SyncRollups(ctx context.Context, window int) (map[string]SyncRol
 	rows, err := db.QueryContext(ctx, `
 		SELECT trigger_type, dry_run, duration_ms, outcome, stats_json
 		FROM diagnostic_operations
-		WHERE kind = ? AND finished_at != ''
+		WHERE kind = ? AND finished_at != '' AND outcome != ?
 		ORDER BY seq_id DESC
 		LIMIT ?;
-	`, OperationKindSync, window)
+	`, OperationKindSync, OutcomeSkipped, window)
 	if err != nil {
 		return nil, fmt.Errorf("diagnostics: query sync rollups: %w", err)
 	}

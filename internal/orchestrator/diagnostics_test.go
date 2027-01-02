@@ -446,3 +446,112 @@ func TestDiagnostics_ABComparisonEnabledVsNoopMatchesOutboundRequests(t *testing
 		t.Fatalf("diagnostics capture must not alter outbound HTTP requests: enabled=%d noop=%d", enabledCalls, noopCalls)
 	}
 }
+
+func TestDiagnostics_AdmissionPrecedesFinishOnFastStartSync(t *testing.T) {
+	db := setupDiagTestDB(t)
+	_, rec := setupDiagnosticsRecorder(t)
+	db.SetDiagnostics(rec)
+
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
+	}))
+	defer alSrv.Close()
+
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "fast-user"
+	orch := New(db, cfg, anilist.NewClient(alSrv.URL), nil, nil)
+	orch.SetDiagnostics(rec)
+
+	for range 5 {
+		opCtx, op := rec.StartOperation(context.Background(), diagnostics.OperationStartParams{
+			Kind:    diagnostics.OperationKindSync,
+			Trigger: string(TriggerManualWeb),
+		})
+		resCh, err := orch.StartSync(opCtx, TriggerManualWeb)
+		if err != nil {
+			t.Fatalf("StartSync: %v", err)
+		}
+		res := <-resCh
+		if res.Err != nil {
+			t.Fatalf("sync err: %v", res.Err)
+		}
+		_ = rec.Flush(context.Background())
+
+		detail, err := rec.GetOperation(context.Background(), op.ID())
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		if detail.Coverage != diagnostics.CoverageComplete {
+			t.Fatalf("expected complete coverage, got %s (events=%+v)", detail.Coverage, detail.Events)
+		}
+		admIdx, finIdx := -1, -1
+		for i, ev := range detail.Events {
+			if ev.Event == diagnostics.EventPhaseFinished && ev.Phase == "admission" {
+				admIdx = i
+			}
+			if ev.Event == diagnostics.EventOperationFinished {
+				finIdx = i
+			}
+		}
+		if admIdx == -1 || finIdx == -1 || admIdx >= finIdx {
+			t.Fatalf("expected admission event before operation.finished: admIdx=%d finIdx=%d events=%+v", admIdx, finIdx, detail.Events)
+		}
+	}
+}
+
+func TestDiagnostics_ReviewBlockedSonarrItemRecordsReviewBlocked(t *testing.T) {
+	db := setupDiagTestDB(t)
+	_, rec := setupDiagnosticsRecorder(t)
+	db.SetDiagnostics(rec)
+
+	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer sonarrSrv.Close()
+
+	// Seed Fribb mapping and an active review_preparations row blocking TVDB 7777 at sonarrSrv.URL.
+	if err := db.Write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO fribb_entries (anilist_id, tvdb_id, media_type, tvdb_season) VALUES (707, 7777, 'TV', 1);`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO review_queue (id, anilist_id, media_type, title_romaji, candidates_json, reason, status) VALUES (1, 707, 'SERIES', 'Blocked Show', '[]', 'UNMAPPED', 'PENDING');`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO review_preparations (review_id, endpoint, tvdb_id, token) VALUES (1, ?, 7777, 'tok');`, sonarrSrv.URL)
+		return err
+	}); err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[{"name":"Watching","status":"CURRENT","entries":[{"id":1,"status":"CURRENT","media":{"id":707,"format":"TV","status":"RELEASING","title":{"romaji":"Blocked Show"}}}]}]}}}`))
+	}))
+	defer alSrv.Close()
+
+	sonarrClient, err := servarr.NewSonarrClient(sonarrSrv.URL, "sonarr-key")
+	if err != nil {
+		t.Fatalf("new sonarr client: %v", err)
+	}
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "tester"
+	orch := New(db, cfg, anilist.NewClient(alSrv.URL), sonarrClient, nil)
+	orch.SetDiagnostics(rec)
+
+	report, err := orch.Sync(context.Background(), TriggerManualWeb)
+	if err != nil || report.Status != SyncStatusSuccess {
+		t.Fatalf("sync failed: report=%+v err=%v", report, err)
+	}
+	_ = rec.Flush(context.Background())
+
+	page, _ := rec.ListOperations(context.Background(), diagnostics.OperationsQuery{Limit: 5})
+	detail, err := rec.GetOperation(context.Background(), page.Items[0].OperationID)
+	if err != nil {
+		t.Fatalf("get detail: %v", err)
+	}
+	if detail.Stats.Decisions.SkippedReviewBlocked != 1 || detail.Stats.Decisions.SkippedTargetUnconfigured != 0 {
+		t.Fatalf("expected skippedReviewBlocked=1 skippedTargetUnconfigured=0, got %+v", detail.Stats.Decisions)
+	}
+}

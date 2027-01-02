@@ -79,11 +79,11 @@ When reporting findings, cite `operationId`, `instanceId`/`version`/`commit`, `c
 | `sync_in_progress` / `scheduled_overlap` | Attempt skipped because another sync/staged apply or scheduled task tick already owned execution. |
 | `format_discarded` / `status_filtered` / `blocklisted` | Item intentionally skipped by media format router, configured AniList status filter, or **Blocklist**. |
 | `unmapped` / `special_without_mapping` | Item diverted to **Review Queue** (missing mapping or TV special requiring manual episode mapping). |
-| `target_not_configured` / `no_change` | Resolved item had no configured target client or required no Servarr mutation. |
+| `target_not_configured` / `review_blocked` / `no_change` | Resolved item had no configured target client, was blocked by an active review preparation, or required no Servarr mutation. |
 | `staged_inserted` / `staged_deduplicated` | Dry-run **Staged Action** inserted vs. skipped as identical to an existing pending action. |
 | `shared_library_load_failed` | One failed Sonarr/Radarr full-library read (`list_series`/`list_movies`) was latched and affected subsequent items in the run. |
 | `rate_limited` / `upstream_timeout` / `upstream_transport` | Upstream HTTP `429`, request deadline exceeded, or network/DNS error. |
 | `upstream_unauthorized` / `upstream_not_found` / `upstream_conflict` / `upstream_http_4xx` / `upstream_http_5xx` | Upstream HTTP error classification without raw URLs or response bodies. |
 | `invalid_response` / `graphql_error` | Upstream JSON decode error or GraphQL error payload. |
-| `db_error` / `db_drained` / `db_closed` / `history_write_failed` | Local SQLite error, drained/closed pool state, or rolled-back `sync_history` transaction. |
+| `db_error` / `db_busy` / `db_drained` / `db_closed` / `history_write_failed` | Local SQLite error, lock contention timeout during probe, drained/closed pool state, or rolled-back `sync_history` transaction. |
 | `context_canceled` / `internal_error` | Operation canceled or unexpected internal failure. |

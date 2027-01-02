@@ -1011,7 +1011,6 @@ func (s *Server) handleStartSync(w http.ResponseWriter, r *http.Request) {
 		s.writeSyncStartError(w, r, http.StatusConflict, err.Error())
 		return
 	}
-	op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
 
 	s.work.Add(1)
 	go func() {

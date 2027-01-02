@@ -324,7 +324,13 @@ func (c *Client) doNamed(req *http.Request, opSuffix string, target any) (int, e
 					TotalDurationMs:   netDur.Milliseconds(),
 					Failed:            true,
 				})
-				op.RecordFailure("dispatch", svc, opName, diagnostics.ReasonUpstreamTransport, resp.StatusCode)
+				reason := diagnostics.ReasonUpstreamTransport
+				if errors.Is(readErr, context.Canceled) {
+					reason = diagnostics.ReasonContextCanceled
+				} else if apperror.IsTimeout(readErr) {
+					reason = diagnostics.ReasonUpstreamTimeout
+				}
+				op.RecordFailure("dispatch", svc, opName, reason, resp.StatusCode)
 				return resp.StatusCode, fmt.Errorf("read response body: %w", readErr)
 			}
 			decStart := time.Now()

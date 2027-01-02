@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"strings"
 	"time"
@@ -69,8 +70,29 @@ func (db *DB) ProbeDiagnostics(ctx context.Context) diagnostics.StorageProbeResu
 		}
 	}
 
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
 	if db.isMemory {
-		db.txMu.RLock()
+		if !acquireMemoryReadLock(probeCtx, db) {
+			reason := diagnostics.ReasonDBBusy
+			if errors.Is(ctx.Err(), context.Canceled) {
+				reason = diagnostics.ReasonContextCanceled
+			}
+			return diagnostics.StorageProbeResult{
+				AppDB: diagnostics.DBFileStats{
+					Status:     "degraded",
+					ReasonCode: reason,
+					InMemory:   true,
+					ReadPool:   poolStats(db.readPool),
+					WritePool:  poolStats(db.writePool),
+				},
+				Tables: diagnostics.TableRowCounts{
+					Status:     "degraded",
+					ReasonCode: reason,
+				},
+			}
+		}
 		defer db.txMu.RUnlock()
 	}
 
@@ -91,9 +113,6 @@ func (db *DB) ProbeDiagnostics(ctx context.Context) diagnostics.StorageProbeResu
 		res.AppDB.WalBytes = statFileSize(db.path + "-wal")
 		res.AppDB.ShmBytes = statFileSize(db.path + "-shm")
 	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 
 	var pageCount, pageSize, freelist int64
 	if err := db.readPool.QueryRowContext(probeCtx, "PRAGMA page_count;").Scan(&pageCount); err != nil {
@@ -161,4 +180,23 @@ func (db *DB) ProbeDiagnostics(ctx context.Context) diagnostics.StorageProbeResu
 		res.Tables.ReasonCode = diagnostics.ReasonDBError
 	}
 	return res
+}
+
+func acquireMemoryReadLock(ctx context.Context, db *DB) bool {
+	if db.txMu.TryRLock() {
+		return true
+	}
+	timer := time.NewTimer(2 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			if db.txMu.TryRLock() {
+				return true
+			}
+			timer.Reset(5 * time.Millisecond)
+		}
+	}
 }

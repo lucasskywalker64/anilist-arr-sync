@@ -237,7 +237,7 @@ func (r *appRuntime) refreshMappings(ctx context.Context) error {
 		if !meta.LastCheckedAt.IsZero() {
 			cacheAge = time.Since(meta.LastCheckedAt)
 		}
-		op.RecordMappingOutcome(diagnostics.MappingFallback, cacheAge, 0, meta.EntryCount, dur)
+		op.RecordMappingOutcome(diagnostics.MappingFallback, cacheAge, 0, 0, dur)
 		op.RecordPhase("prepare_mappings", diagnostics.OutcomeSuccess, diagnostics.ReasonMappingFallback, dur, map[string]int64{
 			"cachedEntries":   int64(meta.EntryCount),
 			"cacheAgeSeconds": max(int64(cacheAge.Seconds()), 0),
@@ -273,7 +273,7 @@ func (r *appRuntime) ensureSyncMappings(ctx context.Context) error {
 			if !meta.LastCheckedAt.IsZero() {
 				cacheAge = time.Since(meta.LastCheckedAt)
 			}
-			op.RecordMappingOutcome(diagnostics.MappingReused, cacheAge, 0, meta.EntryCount, dur)
+			op.RecordMappingOutcome(diagnostics.MappingReused, cacheAge, 0, 0, dur)
 			op.RecordPhase("prepare_mappings", diagnostics.OutcomeSuccess, diagnostics.ReasonMappingReused, dur, map[string]int64{
 				"cachedEntries":   int64(meta.EntryCount),
 				"cacheAgeSeconds": max(int64(cacheAge.Seconds()), 0),
@@ -317,7 +317,6 @@ func (r *appRuntime) syncOnce(ctx context.Context, out io.Writer) error {
 		_, writeErr := fmt.Fprintf(out, "FAILED: could not prepare mappings (operationId=%s): %v\n", op.ID(), err)
 		return errors.Join(fmt.Errorf("fribb mappings: %w", err), writeErr)
 	}
-	op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
 	report, err := r.orch.Sync(opCtx, orchestrator.TriggerCLI)
 	if report != nil {
 		_, writeErr := fmt.Fprintf(out, "%s: scanned=%d addedRadarr=%d monitoredSonarr=%d queuedReview=%d errors=%d operationId=%s\n",

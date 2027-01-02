@@ -1086,7 +1086,13 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 				TotalDurationMs:   netDur.Milliseconds(),
 				Failed:            true,
 			})
-			op.RecordFailure("fetch_anilist", "anilist", "anilist.fetch_watchlist", diagnostics.ReasonUpstreamTransport, resp.StatusCode)
+			reason := diagnostics.ReasonUpstreamTransport
+			if errors.Is(readErr, context.Canceled) {
+				reason = diagnostics.ReasonContextCanceled
+			} else if apperror.IsTimeout(readErr) {
+				reason = diagnostics.ReasonUpstreamTimeout
+			}
+			op.RecordFailure("fetch_anilist", "anilist", "anilist.fetch_watchlist", reason, resp.StatusCode)
 			return nil, fmt.Errorf("read graphql response: %w", readErr)
 		}
 

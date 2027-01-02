@@ -365,6 +365,8 @@ func (o *OperationTracker) RecordDecision(decision string) {
 		d.DispatchedFailed++
 	case ReasonTargetNotConfigured:
 		d.SkippedTargetUnconfigured++
+	case ReasonReviewBlocked:
+		d.SkippedReviewBlocked++
 	case ReasonSharedLibraryFailed:
 		d.SharedLibraryFailureAffected++
 	}

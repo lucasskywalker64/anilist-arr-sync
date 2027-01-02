@@ -110,6 +110,7 @@ const (
 	ReasonResolvedOverride      = "resolved_override"
 	ReasonResolvedFribb         = "resolved_fribb"
 	ReasonTargetNotConfigured   = "target_not_configured"
+	ReasonReviewBlocked         = "review_blocked"
 	ReasonNoChange              = "no_change"
 	ReasonStagedInserted        = "staged_inserted"
 	ReasonStagedDeduplicated    = "staged_deduplicated"
@@ -127,6 +128,7 @@ const (
 	ReasonGraphQLError          = "graphql_error"
 	ReasonSharedLibraryFailed   = "shared_library_load_failed"
 	ReasonDBError               = "db_error"
+	ReasonDBBusy                = "db_busy"
 	ReasonDBDrained             = "db_drained"
 	ReasonDBClosed              = "db_closed"
 	ReasonHistoryWriteFailed    = "history_write_failed"
@@ -198,6 +200,7 @@ type DecisionStats struct {
 	DispatchedSuccess            int `json:"dispatchedSuccess"`
 	DispatchedFailed             int `json:"dispatchedFailed"`
 	SkippedTargetUnconfigured    int `json:"skippedTargetUnconfigured"`
+	SkippedReviewBlocked         int `json:"skippedReviewBlocked"`
 	SharedLibraryFailureAffected int `json:"sharedLibraryFailureAffected"`
 }
 
