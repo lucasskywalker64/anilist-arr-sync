@@ -82,3 +82,86 @@ func TestRuntimeCLISyncPersistsOperationAndPrintsOperationID(t *testing.T) {
 		t.Fatalf("expected shutdown rollup persisted in logs.db, got %+v err=%v", hist, err)
 	}
 }
+
+func TestRuntimeFribbMappingPrepFailureAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.NewDefault()
+	cfg.APIKey = "fribb-diag-key"
+	cfg.AniListUsername = "cli-user"
+	cfg.SonarrURL = "http://sonarr.example"
+	cfg.SonarrAPIKey = "sonarr-key"
+	cfgPath := filepath.Join(dir, "config.xml")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := bootstrap(t.Context(), options{}, runtimePaths{data: dir, config: cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.close() }()
+
+	failFribb := true
+	r.client.Transport = runtimeTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			if failFribb {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("unavailable")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"ETag": []string{`"etag-2"`}},
+				Body:       io.NopCloser(strings.NewReader(`[{"anilist_id":10,"tvdb_id":100,"type":"TV"},{"anilist_id":11,"tvdb_id":101,"type":"TV"}]`)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`)),
+		}, nil
+	})
+
+	// 1. No cached mappings + Fribb 503 -> failed mapping preparation (unavailable).
+	var out bytes.Buffer
+	if err := r.syncOnce(t.Context(), &out); err == nil {
+		t.Fatalf("expected syncOnce to fail when Fribb unavailable without cache")
+	}
+
+	// 2. Fribb succeeds -> refreshed mapping outcome with batch count and rows.
+	failFribb = false
+	out.Reset()
+	if err := r.syncOnce(t.Context(), &out); err != nil {
+		t.Fatalf("expected syncOnce to succeed on Fribb refresh: %v", err)
+	}
+
+	// 3. Fribb fails again while cache is populated -> fallback mapping outcome.
+	failFribb = true
+	out.Reset()
+	if err := r.syncOnce(t.Context(), &out); err != nil {
+		t.Fatalf("expected syncOnce to fall back to cached mappings: %v", err)
+	}
+
+	diagRec := r.logMgr.Diagnostics()
+	_ = diagRec.Flush(t.Context())
+	page, err := diagRec.ListOperations(t.Context(), diagnostics.OperationsQuery{Limit: 10})
+	if err != nil || len(page.Items) != 3 {
+		t.Fatalf("expected 3 CLI operations, got %+v err=%v", page, err)
+	}
+	// Newest-first: [0]=fallback, [1]=refreshed, [2]=unavailable.
+	dFallback, _ := diagRec.GetOperation(t.Context(), page.Items[0].OperationID)
+	dRefreshed, _ := diagRec.GetOperation(t.Context(), page.Items[1].OperationID)
+	dUnavail, _ := diagRec.GetOperation(t.Context(), page.Items[2].OperationID)
+
+	if dUnavail.Outcome != diagnostics.OutcomeFailed || dUnavail.Stats.Mapping.Outcome != diagnostics.MappingUnavailable {
+		t.Fatalf("expected unavailable failed op, got outcome=%s mapping=%+v", dUnavail.Outcome, dUnavail.Stats.Mapping)
+	}
+	if dRefreshed.Outcome != diagnostics.OutcomeSuccess || dRefreshed.Stats.Mapping.Outcome != diagnostics.MappingRefreshed || dRefreshed.Stats.Mapping.FribbRows != 2 || dRefreshed.Stats.Mapping.FribbBatches != 1 {
+		t.Fatalf("expected refreshed op with 2 rows / 1 batch, got %+v", dRefreshed.Stats.Mapping)
+	}
+	if dFallback.Outcome != diagnostics.OutcomeSuccess || dFallback.Stats.Mapping.Outcome != diagnostics.MappingFallback {
+		t.Fatalf("expected fallback op, got outcome=%s mapping=%+v", dFallback.Outcome, dFallback.Stats.Mapping)
+	}
+}

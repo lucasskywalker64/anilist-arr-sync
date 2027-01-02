@@ -107,14 +107,14 @@ const (
 	ReasonBlocklisted           = "blocklisted"
 	ReasonSpecialWithoutMapping = "special_without_mapping"
 	ReasonUnmapped              = "unmapped"
-	ReasonReviewDiverted        = "review_diverted"
 	ReasonResolvedOverride      = "resolved_override"
 	ReasonResolvedFribb         = "resolved_fribb"
 	ReasonTargetNotConfigured   = "target_not_configured"
 	ReasonNoChange              = "no_change"
 	ReasonStagedInserted        = "staged_inserted"
 	ReasonStagedDeduplicated    = "staged_deduplicated"
-	ReasonDeletionDeferredGrace = "deletion_deferred_grace"
+	ReasonDispatchedSuccess     = "dispatched_success"
+	ReasonDispatchedFailed      = "dispatched_failed"
 	ReasonRateLimited           = "rate_limited"
 	ReasonUpstreamTimeout       = "upstream_timeout"
 	ReasonUpstreamTransport     = "upstream_transport"
@@ -268,7 +268,7 @@ type RuntimeDeltaStats struct {
 	GCCycles   uint32 `json:"gcCycles"`
 }
 
-// OperationStats bundles per-run quantitative efficiency telemetry.
+// OperationStats bundles per-run quantitative efficiency metrics.
 type OperationStats struct {
 	ItemsScanned         int                        `json:"itemsScanned"`
 	ItemsPerSec          float64                    `json:"itemsPerSec"`
@@ -497,7 +497,7 @@ type BackupMetrics struct {
 	TotalBackupDirBytes  int64  `json:"totalBackupDirBytes"`
 }
 
-// SubsystemsSnapshot groups scheduler, notification, and backup telemetry.
+// SubsystemsSnapshot groups scheduler, notification, and backup diagnostics.
 type SubsystemsSnapshot struct {
 	Scheduler     map[string]SchedulerTaskMetrics        `json:"scheduler"`
 	Notifications map[string]NotificationProviderMetrics `json:"notifications"`
@@ -631,6 +631,15 @@ type HistoryPage struct {
 	Items                 []SystemRollupBucket `json:"items"`
 	NextCursor            string               `json:"nextCursor,omitempty"`
 	HasMore               bool                 `json:"hasMore"`
+}
+
+// timestampFormat is fixed-width UTC RFC3339 with nanosecond precision so SQLite
+// lexicographical text comparisons (<, >=, <=) match chronological order across
+// mixed whole-second and sub-second timestamps.
+const timestampFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatTimestamp(t time.Time) string {
+	return t.UTC().Format(timestampFormat)
 }
 
 // NewID generates an opaque cryptographically random UUIDv4 identifier.

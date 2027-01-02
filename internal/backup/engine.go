@@ -33,7 +33,7 @@ type Engine struct {
 	diag       *diagnostics.Recorder
 }
 
-// SetDiagnostics attaches a diagnostics recorder for backup telemetry.
+// SetDiagnostics attaches a diagnostics recorder for backup metrics.
 func (e *Engine) SetDiagnostics(rec *diagnostics.Recorder) {
 	if e == nil {
 		return

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	pathpkg "path"
 	"strings"
 	"time"
 
@@ -35,8 +36,9 @@ func setRoutePattern(ctx context.Context, pattern string) {
 	}
 }
 
-func isDiagnosticsPath(path string) bool {
-	return path == "/api/v1/diagnostics" || strings.HasPrefix(path, "/api/v1/diagnostics/")
+func isDiagnosticsPath(p string) bool {
+	cleaned := pathpkg.Clean("/" + p)
+	return cleaned == "/api/v1/diagnostics" || strings.HasPrefix(cleaned, "/api/v1/diagnostics/")
 }
 
 type statusResponseWriter struct {

@@ -41,7 +41,7 @@ type DB struct {
 	diag      *diagnostics.Recorder
 }
 
-// SetDiagnostics attaches a diagnostics recorder for SQLite telemetry.
+// SetDiagnostics attaches a diagnostics recorder for SQLite metrics.
 func (db *DB) SetDiagnostics(rec *diagnostics.Recorder) {
 	if db == nil {
 		return

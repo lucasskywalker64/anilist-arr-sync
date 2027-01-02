@@ -480,3 +480,85 @@ func TestDiagnosticsSyncPreAcceptanceErrorDisconnectAndClear(t *testing.T) {
 	// Wait briefly to ensure no background goroutine race on cleanup.
 	time.Sleep(10 * time.Millisecond)
 }
+
+func TestDiagnosticsABComparisonViaEndpoints(t *testing.T) {
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[{"name":"Watching","status":"CURRENT","entries":[{"id":1,"status":"CURRENT","media":{"id":901,"format":"MANGA","status":"FINISHED","title":{"romaji":"Skipped Manga"}}}]}]}}}`))
+	}))
+	defer alSrv.Close()
+
+	cfg := config.NewDefault()
+	cfg.APIKey = "ab-test-key"
+	cfg.AniListUsername = "ab-user"
+	srv, db, logMgr := newDiagnosticsTestServer(t, cfg)
+	orch := orchestrator.New(db, cfg, anilist.NewClient(alSrv.URL), nil, nil)
+	orch.SetDiagnostics(logMgr.Diagnostics())
+	srv.orch = orch
+	handler := srv.Handler()
+
+	// Non-canonical path under LAN bypass must be rejected immediately with 401.
+	dotReq := httptest.NewRequest(http.MethodGet, "/api/v1/./diagnostics/snapshot", nil)
+	dotReq.RemoteAddr = "127.0.0.1:4444"
+	dotRec := httptest.NewRecorder()
+	handler.ServeHTTP(dotRec, dotReq)
+	if dotRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on non-canonical /api/v1/./diagnostics/snapshot, got %d", dotRec.Code)
+	}
+
+	getJSON := func(path string, dst any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Api-Key", cfg.APIKey)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d %s", path, rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), dst); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+	}
+
+	// 1. Capture baseline /snapshot.
+	var beforeSnap diagnostics.Snapshot
+	getJSON("/api/v1/diagnostics/snapshot", &beforeSnap)
+
+	// 2. Run one sync workload via POST /api/v1/sync/start.
+	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/sync/start", nil)
+	startReq.Header.Set("X-Api-Key", cfg.APIKey)
+	startRec := httptest.NewRecorder()
+	handler.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusAccepted {
+		t.Fatalf("start sync: got %d %s", startRec.Code, startRec.Body.String())
+	}
+	var started struct {
+		OperationID string `json:"operationId"`
+	}
+	_ = json.Unmarshal(startRec.Body.Bytes(), &started)
+	srv.work.Wait()
+	_ = logMgr.Diagnostics().Flush(context.Background())
+	_ = logMgr.Diagnostics().FlushRollup(context.Background(), false)
+
+	// 3. Capture post-run /operations/{operationId}, /snapshot, and /history for A/B comparison.
+	var opDetail diagnostics.OperationDetail
+	getJSON("/api/v1/diagnostics/operations/"+started.OperationID, &opDetail)
+	if opDetail.Outcome != diagnostics.OutcomeSuccess || opDetail.Stats.ItemsScanned != 1 || opDetail.Stats.Decisions.FormatDiscarded != 1 {
+		t.Fatalf("unexpected operation detail: %+v", opDetail)
+	}
+
+	var afterSnap diagnostics.Snapshot
+	getJSON("/api/v1/diagnostics/snapshot", &afterSnap)
+	if afterSnap.Storage.AppDB.WriteCount <= beforeSnap.Storage.AppDB.WriteCount {
+		t.Fatalf("expected appDb writeCount delta > 0: before=%d after=%d", beforeSnap.Storage.AppDB.WriteCount, afterSnap.Storage.AppDB.WriteCount)
+	}
+	if afterSnap.SyncRollups["manual_web_live"].Runs != 1 {
+		t.Fatalf("expected manual_web_live rollup runs=1, got %+v", afterSnap.SyncRollups)
+	}
+
+	var hist diagnostics.HistoryPage
+	getJSON("/api/v1/diagnostics/history", &hist)
+	if len(hist.Items) != 1 || hist.Items[0].Subsystems.SyncRunsCompleted != 1 || hist.Items[0].HTTP.TotalRequests == 0 {
+		t.Fatalf("unexpected history rollup for A/B comparison: %+v", hist.Items)
+	}
+}

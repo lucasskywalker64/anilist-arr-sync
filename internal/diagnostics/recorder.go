@@ -533,17 +533,7 @@ func (r *Recorder) writerLoop() {
 		defer ticker.Stop()
 	}
 
-	drainQueue := func(maxBatch int) {
-		batch := make([]writeItem, 0, maxBatch)
-		for len(batch) < maxBatch {
-			select {
-			case it := <-r.queue:
-				batch = append(batch, it)
-			default:
-				goto flush
-			}
-		}
-	flush:
+	flushBatch := func(batch []writeItem) {
 		if len(batch) == 0 || r.store == nil {
 			return
 		}
@@ -560,6 +550,20 @@ func (r *Recorder) writerLoop() {
 				r.metrics.recordWriteFailure()
 			}
 		}
+	}
+
+	drainQueue := func(maxBatch int) {
+		batch := make([]writeItem, 0, maxBatch)
+		for len(batch) < maxBatch {
+			select {
+			case it := <-r.queue:
+				batch = append(batch, it)
+			default:
+				flushBatch(batch)
+				return
+			}
+		}
+		flushBatch(batch)
 	}
 
 	drainAll := func() {
@@ -582,21 +586,7 @@ func (r *Recorder) writerLoop() {
 				}
 			}
 		write:
-			if r.store != nil {
-				start := time.Now()
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				err := r.store.writeBatch(ctx, batch)
-				cancel()
-				if r.metrics != nil {
-					r.metrics.recordFlushLatency(time.Since(start))
-				}
-				if err != nil {
-					r.writeFailures.Add(1)
-					if r.metrics != nil {
-						r.metrics.recordWriteFailure()
-					}
-				}
-			}
+			flushBatch(batch)
 
 		case cmd := <-r.cmdCh:
 			switch cmd.kind {
@@ -667,8 +657,8 @@ func (r *Recorder) persistRollup(partial bool) error {
 	uptimeSec := max(int64(r.nowFn().Sub(r.bootTime).Seconds()), 0)
 
 	bucket := SystemRollupBucket{
-		BucketStart: iv.bucketStart.UTC().Format(time.RFC3339Nano),
-		BucketEnd:   iv.bucketEnd.UTC().Format(time.RFC3339Nano),
+		BucketStart: formatTimestamp(iv.bucketStart),
+		BucketEnd:   formatTimestamp(iv.bucketEnd),
 		InstanceID:  instID,
 		Version:     ver,
 		Commit:      commit,
@@ -756,7 +746,7 @@ func (r *Recorder) Snapshot(ctx context.Context) Snapshot {
 	if r == nil || r.noop {
 		return Snapshot{
 			SchemaVersion: SchemaVersion,
-			GeneratedAt:   now.UTC().Format(time.RFC3339Nano),
+			GeneratedAt:   formatTimestamp(now),
 			Runtime:       rtSnap,
 			HTTP:          HTTPSnapshot{Routes: map[string]RouteMetrics{}},
 			Subsystems: SubsystemsSnapshot{
@@ -844,7 +834,7 @@ func (r *Recorder) Snapshot(ctx context.Context) Snapshot {
 
 	return Snapshot{
 		SchemaVersion: SchemaVersion,
-		GeneratedAt:   now.UTC().Format(time.RFC3339Nano),
+		GeneratedAt:   formatTimestamp(now),
 		InstanceID:    instID,
 		Version:       ver,
 		Commit:        commit,

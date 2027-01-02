@@ -67,6 +67,7 @@ type OperationTracker struct {
 	droppedEvents      int
 	failureDetails     int
 	omittedDetails     int
+	itemLoopDuration   time.Duration
 	itemReservoir      Reservoir
 	stats              OperationStats
 	events             []OperationEvent
@@ -112,7 +113,7 @@ func (o *OperationTracker) SetDryRun(dryRun bool) {
 func (o *OperationTracker) appendEvent(ev OperationEvent) {
 	ev.Sequence = o.nextSeq.Add(1)
 	if ev.Timestamp == "" {
-		ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+		ev.Timestamp = formatTimestamp(time.Now())
 	}
 	o.mu.Lock()
 	if len(o.events) < 256 {
@@ -315,6 +316,19 @@ func (o *OperationTracker) SetItemsScanned(n int) {
 	o.mu.Unlock()
 }
 
+// SetItemLoopDuration records the elapsed duration of the item processing loop
+// used to compute item loop throughput (itemsPerSec).
+func (o *OperationTracker) SetItemLoopDuration(d time.Duration) {
+	if o == nil || o.noop {
+		return
+	}
+	o.mu.Lock()
+	if d > 0 {
+		o.itemLoopDuration = d
+	}
+	o.mu.Unlock()
+}
+
 // RecordDecision increments a typed item-decision counter.
 func (o *OperationTracker) RecordDecision(decision string) {
 	if o == nil || o.noop {
@@ -339,17 +353,15 @@ func (o *OperationTracker) RecordDecision(decision string) {
 	case ReasonSpecialWithoutMapping:
 		d.ReviewDiverted++
 		d.ReviewDivertedSpecial++
-	case ReasonReviewDiverted:
-		d.ReviewDiverted++
 	case ReasonNoChange:
 		d.NoChange++
 	case ReasonStagedInserted:
 		d.StagedInserted++
 	case ReasonStagedDeduplicated:
 		d.StagedDeduplicated++
-	case "dispatched_success":
+	case ReasonDispatchedSuccess:
 		d.DispatchedSuccess++
-	case "dispatched_failed":
+	case ReasonDispatchedFailed:
 		d.DispatchedFailed++
 	case ReasonTargetNotConfigured:
 		d.SkippedTargetUnconfigured++
@@ -508,8 +520,11 @@ func (o *OperationTracker) Finish(outcome, reasonCode string) {
 	// Compute derived stats.
 	o.stats.ItemDurationMs = o.itemReservoir.Summary()
 	if o.stats.ItemsScanned > 0 {
-		sec := now.Sub(o.startMono).Seconds()
-		if sec > 0 {
+		loopDur := o.itemLoopDuration
+		if loopDur <= 0 {
+			loopDur = now.Sub(o.startMono)
+		}
+		if sec := loopDur.Seconds(); sec > 0 {
 			o.stats.ItemsPerSec = round2(float64(o.stats.ItemsScanned) / sec)
 		}
 		o.stats.OutboundCallsPerItem = round2(float64(o.stats.OutboundCalls) / float64(o.stats.ItemsScanned))
@@ -597,7 +612,7 @@ func (o *OperationTracker) toRecord() operationRecord {
 	defer o.mu.Unlock()
 	finishedAtStr := ""
 	if !o.finishedAt.IsZero() {
-		finishedAtStr = o.finishedAt.UTC().Format(time.RFC3339Nano)
+		finishedAtStr = formatTimestamp(o.finishedAt)
 	}
 	var runID *int64
 	if o.syncRunID != nil {
@@ -618,7 +633,7 @@ func (o *OperationTracker) toRecord() operationRecord {
 		InstanceID:         o.instanceID,
 		Version:            o.version,
 		Commit:             o.commit,
-		StartedAt:          o.startedAt.UTC().Format(time.RFC3339Nano),
+		StartedAt:          formatTimestamp(o.startedAt),
 		FinishedAt:         finishedAtStr,
 		DurationMs:         o.durationMs,
 		Outcome:            o.outcome,
@@ -643,7 +658,7 @@ func (o *OperationTracker) liveDetail() OperationDetail {
 		InstanceID:         o.instanceID,
 		Version:            o.version,
 		Commit:             o.commit,
-		StartedAt:          o.startedAt.UTC().Format(time.RFC3339Nano),
+		StartedAt:          formatTimestamp(o.startedAt),
 		DurationMs:         max(time.Since(o.startMono).Milliseconds(), 0),
 		Outcome:            o.outcome,
 		ReasonCode:         o.reasonCode,
@@ -665,7 +680,7 @@ func (o *OperationTracker) liveDetail() OperationDetail {
 	state := OperationStateActive
 	if o.finished {
 		state = OperationStateFinished
-		rec.FinishedAt = o.finishedAt.UTC().Format(time.RFC3339Nano)
+		rec.FinishedAt = formatTimestamp(o.finishedAt)
 		rec.DurationMs = o.durationMs
 	}
 	coverage := CoverageIncomplete

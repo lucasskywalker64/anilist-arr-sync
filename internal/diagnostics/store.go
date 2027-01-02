@@ -429,7 +429,7 @@ func (s *Store) Prune(ctx context.Context) error {
 }
 
 func (s *Store) pruneTx(ctx context.Context, tx *sql.Tx) error {
-	cutoff := s.nowFn().UTC().Add(-s.retentionWindow).Format(time.RFC3339Nano)
+	cutoff := formatTimestamp(s.nowFn().Add(-s.retentionWindow))
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM diagnostic_operations WHERE started_at < ?;`, cutoff); err != nil {
 		return fmt.Errorf("diagnostics: prune old operations: %w", err)
@@ -562,11 +562,11 @@ func (s *Store) ListOperations(ctx context.Context, q OperationsQuery, currentIn
 	}
 	if q.Since != nil {
 		where = append(where, "o.started_at >= ?")
-		args = append(args, q.Since.UTC().Format(time.RFC3339Nano))
+		args = append(args, formatTimestamp(*q.Since))
 	}
 	if q.Until != nil {
 		where = append(where, "o.started_at <= ?")
-		args = append(args, q.Until.UTC().Format(time.RFC3339Nano))
+		args = append(args, formatTimestamp(*q.Until))
 	}
 	if q.RequestID != "" {
 		where = append(where, "o.request_id = ?")
@@ -864,11 +864,11 @@ func (s *Store) ListHistory(ctx context.Context, q HistoryQuery) (HistoryPage, e
 	}
 	if q.Since != nil {
 		where = append(where, "bucket_end >= ?")
-		args = append(args, q.Since.UTC().Format(time.RFC3339Nano))
+		args = append(args, formatTimestamp(*q.Since))
 	}
 	if q.Until != nil {
 		where = append(where, "bucket_start <= ?")
-		args = append(args, q.Until.UTC().Format(time.RFC3339Nano))
+		args = append(args, formatTimestamp(*q.Until))
 	}
 	args = append(args, limit+1)
 

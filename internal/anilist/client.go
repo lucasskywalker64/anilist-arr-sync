@@ -491,24 +491,25 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 }
 
 func (c *Client) query(ctx context.Context, request any) (*http.Response, error) {
-	return c.queryNamed(ctx, "anilist.query", request)
+	resp, _, err := c.queryNamed(ctx, "anilist.query", request)
+	return resp, err
 }
 
-func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*http.Response, error) {
+func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*http.Response, time.Duration, error) {
 	body, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("marshal graphql request: %w", err)
+		return nil, 0, fmt.Errorf("marshal graphql request: %w", err)
 	}
 	op := diagnostics.OperationFromContext(ctx)
 	rateLimitAttempts := 0
 	serverErrAttempts := 0
 	for {
 		if err := c.rateLimiter.wait(ctx); err != nil {
-			return nil, fmt.Errorf("rate limiter wait: %w", err)
+			return nil, 0, fmt.Errorf("rate limiter wait: %w", err)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 		if err != nil {
-			return nil, fmt.Errorf("create http request: %w", err)
+			return nil, 0, fmt.Errorf("create http request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", c.userAgent)
@@ -530,7 +531,7 @@ func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*h
 				reason = diagnostics.ReasonUpstreamTimeout
 			}
 			op.RecordFailure("fetch_anilist", "anilist", opName, reason, 0)
-			return nil, fmt.Errorf("execute http request: %w", err)
+			return nil, 0, fmt.Errorf("execute http request: %w", err)
 		}
 		c.observeRateLimitHeaders(ctx, resp.Header, resp.StatusCode)
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -548,7 +549,7 @@ func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*h
 					Failed:            true,
 				})
 				op.RecordFailure("fetch_anilist", "anilist", opName, diagnostics.ReasonRateLimited, resp.StatusCode)
-				return nil, &RateLimitError{
+				return nil, 0, &RateLimitError{
 					RetryAfter: wait,
 					Message:    fmt.Sprintf("rate limit exceeded (HTTP 429): max retries (%d) reached", c.maxRetries),
 				}
@@ -563,7 +564,7 @@ func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*h
 					Failed:            true,
 				})
 				op.RecordFailure("fetch_anilist", "anilist", opName, diagnostics.ReasonRateLimited, resp.StatusCode)
-				return nil, &RateLimitError{RetryAfter: wait}
+				return nil, 0, &RateLimitError{RetryAfter: wait}
 			}
 			waitStart := time.Now()
 			sleepErr := sleepWithContext(ctx, wait)
@@ -581,9 +582,9 @@ func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*h
 			})
 			if sleepErr != nil {
 				if errors.Is(sleepErr, context.DeadlineExceeded) {
-					return nil, &RateLimitError{RetryAfter: wait, Err: sleepErr}
+					return nil, 0, &RateLimitError{RetryAfter: wait, Err: sleepErr}
 				}
-				return nil, sleepErr
+				return nil, 0, sleepErr
 			}
 			rateLimitAttempts++
 			continue
@@ -591,12 +592,12 @@ func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*h
 		if isRetryableServerError(resp.StatusCode) {
 			max5xx := min(defaultMaxServerErrorRetries, c.maxRetries)
 			if serverErrAttempts >= max5xx {
-				return resp, nil
+				return resp, netDur, nil
 			}
 			wait := c.serverErrorDelay(serverErrAttempts)
 			logging.Component("anilist").Warn("AniList transient server error, retrying", "status", resp.StatusCode, "attempt", serverErrAttempts+1, "retryAfter", wait.String())
 			if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
-				return resp, nil
+				return resp, netDur, nil
 			}
 			_ = resp.Body.Close()
 			waitStart := time.Now()
@@ -613,12 +614,12 @@ func (c *Client) queryNamed(ctx context.Context, opName string, request any) (*h
 				Failed:            sleepErr != nil,
 			})
 			if sleepErr != nil {
-				return nil, sleepErr
+				return nil, 0, sleepErr
 			}
 			serverErrAttempts++
 			continue
 		}
-		return resp, nil
+		return resp, netDur, nil
 	}
 }
 
@@ -916,8 +917,7 @@ func (c *Client) FetchUserMediaListOverview(ctx context.Context, username string
 		logging.Component("anilist").Log(ctx, logging.LevelTrace, "fetching AniList overview chunk", "username", username, "chunk", chunk, "perChunk", defaultPerChunk)
 
 		op := diagnostics.OperationFromContext(ctx)
-		chunkStart := time.Now()
-		resp, err := c.queryNamed(ctx, "anilist.fetch_overview", reqBody)
+		resp, headersDur, err := c.queryNamed(ctx, "anilist.fetch_overview", reqBody)
 		if err != nil {
 			return nil, err
 		}
@@ -925,21 +925,21 @@ func (c *Client) FetchUserMediaListOverview(ctx context.Context, username string
 		if resp.StatusCode != http.StatusOK {
 			apiErr := parseHTTPError(resp)
 			_ = resp.Body.Close()
-			netDur := time.Since(chunkStart)
 			op.RecordDependencyCall(diagnostics.DependencyCall{
 				Target:            "anilist",
 				Operation:         "anilist.fetch_overview",
 				StatusCode:        resp.StatusCode,
-				NetworkDurationMs: netDur.Milliseconds(),
-				TotalDurationMs:   netDur.Milliseconds(),
+				NetworkDurationMs: headersDur.Milliseconds(),
+				TotalDurationMs:   headersDur.Milliseconds(),
 				Failed:            true,
 			})
 			return nil, apiErr
 		}
 
+		bodyStart := time.Now()
 		bodyBytes, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		netDur := time.Since(chunkStart)
+		netDur := headersDur + time.Since(bodyStart)
 		if readErr != nil {
 			op.RecordDependencyCall(diagnostics.DependencyCall{
 				Target:            "anilist",
@@ -1048,8 +1048,7 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 		)
 
 		op := diagnostics.OperationFromContext(ctx)
-		chunkStart := time.Now()
-		resp, err := c.queryNamed(ctx, "anilist.fetch_watchlist", reqBody)
+		resp, headersDur, err := c.queryNamed(ctx, "anilist.fetch_watchlist", reqBody)
 		if err != nil {
 			return nil, err
 		}
@@ -1057,13 +1056,12 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 		if resp.StatusCode != http.StatusOK {
 			apiErr := parseHTTPError(resp)
 			_ = resp.Body.Close()
-			netDur := time.Since(chunkStart)
 			op.RecordDependencyCall(diagnostics.DependencyCall{
 				Target:            "anilist",
 				Operation:         "anilist.fetch_watchlist",
 				StatusCode:        resp.StatusCode,
-				NetworkDurationMs: netDur.Milliseconds(),
-				TotalDurationMs:   netDur.Milliseconds(),
+				NetworkDurationMs: headersDur.Milliseconds(),
+				TotalDurationMs:   headersDur.Milliseconds(),
 				Failed:            true,
 			})
 			reason := diagnostics.ReasonUpstreamHTTP5xx
@@ -1074,9 +1072,10 @@ func (c *Client) FetchWatchlist(ctx context.Context, filter WatchlistFilter) ([]
 			return nil, apiErr
 		}
 
+		bodyStart := time.Now()
 		bodyBytes, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		netDur := time.Since(chunkStart)
+		netDur := headersDur + time.Since(bodyStart)
 		if readErr != nil {
 			op.RecordDependencyCall(diagnostics.DependencyCall{
 				Target:            "anilist",

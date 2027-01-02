@@ -585,33 +585,19 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		)
 		actBefore := len(report.activityIDs)
 		mutBefore := report.AddedRadarr + report.MonitoredSonarr + report.UnmonitoredSonarr + report.UnmonitoredRadarr
+		errBefore := len(report.Errors)
+		var outcome dispatchOutcome
 		switch res.TargetService {
 		case "RADARR":
-			errBefore := len(report.Errors)
-			outcome := o.dispatchRadarr(ctx, entry, res, report)
+			outcome = o.dispatchRadarr(ctx, entry, res, report)
 			if outcome.shouldUpsert {
 				if err := o.upsertSyncedMedia(ctx, entry, "MOVIE", "RADARR", nil, &res.TargetID, res.TitleOverride, outcome.monitoredStatus, "", false); err != nil {
 					op.RecordFailure("process_items", "storage", "storage.upsert_synced_media", diagnostics.ReasonDBError, 0)
 					recordError(report, fmt.Sprintf("%s: save synced media failed", entryDisplayTitle(entry, res.TitleOverride)), err, "anilistId", entry.Media.ID, "tmdbId", res.TargetID)
 				}
 			}
-			mutAfter := report.AddedRadarr + report.MonitoredSonarr + report.UnmonitoredSonarr + report.UnmonitoredRadarr
-			switch {
-			case outcome.skipped:
-				op.RecordDecision(diagnostics.ReasonTargetNotConfigured)
-			case outcome.failed || len(report.Errors) > errBefore:
-				op.RecordDecision("dispatched_failed")
-			default:
-				succeededDispatches++
-				if mutAfter == mutBefore && len(report.activityIDs) == actBefore && !o.itemStaged {
-					op.RecordDecision(diagnostics.ReasonNoChange)
-				} else {
-					op.RecordDecision("dispatched_success")
-				}
-			}
 		case "SONARR":
-			errBefore := len(report.Errors)
-			outcome := o.dispatchSonarr(ctx, entry, res, report)
+			outcome = o.dispatchSonarr(ctx, entry, res, report)
 			if outcome.shouldUpsert {
 				seasonsStr := ""
 				if outcome.season >= 0 {
@@ -622,24 +608,28 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 					recordError(report, fmt.Sprintf("%s: save synced media failed", entryDisplayTitle(entry, res.TitleOverride)), err, "anilistId", entry.Media.ID, "tvdbId", res.TargetID)
 				}
 			}
+		}
+		if res.TargetService == "RADARR" || res.TargetService == "SONARR" {
 			mutAfter := report.AddedRadarr + report.MonitoredSonarr + report.UnmonitoredSonarr + report.UnmonitoredRadarr
 			switch {
 			case outcome.skipped:
 				op.RecordDecision(diagnostics.ReasonTargetNotConfigured)
 			case outcome.failed || len(report.Errors) > errBefore:
-				op.RecordDecision("dispatched_failed")
+				op.RecordDecision(diagnostics.ReasonDispatchedFailed)
 			default:
 				succeededDispatches++
 				if mutAfter == mutBefore && len(report.activityIDs) == actBefore && !o.itemStaged {
 					op.RecordDecision(diagnostics.ReasonNoChange)
 				} else {
-					op.RecordDecision("dispatched_success")
+					op.RecordDecision(diagnostics.ReasonDispatchedSuccess)
 				}
 			}
 		}
 		op.RecordItemDuration(time.Since(itemStart))
 	}
 
+	processDur := time.Since(processStart)
+	op.SetItemLoopDuration(processDur)
 	processOutcome := diagnostics.OutcomeSuccess
 	if len(report.Errors) > 0 {
 		if report.ItemsScanned > 0 && (succeededDispatches > 0 || report.QueuedReview > 0) && len(report.Errors) < report.ItemsScanned {
@@ -650,7 +640,7 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 			processOutcome = diagnostics.OutcomeFailed
 		}
 	}
-	op.RecordPhase("process_items", processOutcome, "", time.Since(processStart), map[string]int64{
+	op.RecordPhase("process_items", processOutcome, "", processDur, map[string]int64{
 		"itemsScanned":      int64(report.ItemsScanned),
 		"addedRadarr":       int64(report.AddedRadarr),
 		"monitoredSonarr":   int64(report.MonitoredSonarr),

@@ -377,6 +377,36 @@ func TestQueueSaturationMarksIncompleteAndDoesNotBlock(t *testing.T) {
 	}
 }
 
+func TestFixedWidthTimestampFilteringOnWholeSecondSince(t *testing.T) {
+	subSec := time.Date(2027, 1, 1, 0, 0, 0, 250_000_000, time.UTC)
+	clock := func() time.Time { return subSec }
+
+	store, err := OpenStore(filepath.Join(t.TempDir(), "logs.db"), StoreConfig{NowFunc: clock})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rec := NewRecorder(store, WithRollupInterval(0), WithNowFunc(clock))
+	rec.SetBuildIdentity("ts-inst", "v1.2.0", "abc")
+	defer func() { _ = rec.Close(context.Background()) }()
+
+	_, op := rec.StartOperation(context.Background(), OperationStartParams{Kind: OperationKindSync, Trigger: "CLI"})
+	op.Finish(OutcomeSuccess, "")
+	_ = rec.Flush(context.Background())
+	_ = rec.FlushRollup(context.Background(), false)
+
+	since := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	ops, err := rec.ListOperations(context.Background(), OperationsQuery{Since: &since})
+	if err != nil || len(ops.Items) != 1 {
+		t.Fatalf("whole-second since must match sub-second stored timestamp, got %+v err=%v", ops, err)
+	}
+	hist, err := rec.ListHistory(context.Background(), HistoryQuery{Since: &since})
+	if err != nil || len(hist.Items) != 1 {
+		t.Fatalf("whole-second since must match sub-second stored rollup, got %+v err=%v", hist, err)
+	}
+}
+
 func BenchmarkOperationCaptureEnabled(b *testing.B) {
 	store, err := OpenStore(":memory:", StoreConfig{})
 	if err != nil {
