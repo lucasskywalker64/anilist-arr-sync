@@ -64,6 +64,7 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 		now.Sub(slot.cached.fetchedAt) < updateStatusCacheTTL {
 		status := cloneUpdateStatus(slot.cached.status)
 		s.updateStatusMu.Unlock()
+		s.diagnosticsRecorder().RecordServerCache("updateStatus", "hit")
 		s.updater.CheckLocalRestrictions(ctx, &status)
 		s.applyRestartRestriction(&status)
 		decorateReleaseFlags(&status)
@@ -72,6 +73,11 @@ func (s *Server) resolveUpdateStatus(ctx context.Context, refresh bool) updater.
 	slot.nextSeq++
 	reqSeq := slot.nextSeq
 	s.updateStatusMu.Unlock()
+	if refresh {
+		s.diagnosticsRecorder().RecordServerCache("updateStatus", "refresh")
+	} else {
+		s.diagnosticsRecorder().RecordServerCache("updateStatus", "miss")
+	}
 
 	status, statusErr := s.updater.Status(ctx)
 	statusBranch := normalizeUpdateBranch(status.Branch)

@@ -69,7 +69,7 @@ func (c *SonarrClient) RemoveSeriesTag(ctx context.Context, seriesID, tagID int)
 	if err != nil {
 		return err
 	}
-	_, err = c.do(req, nil)
+	_, err = c.doNamed(req, "remove_series_tag", nil)
 	return err
 }
 
@@ -80,7 +80,7 @@ func (c *SonarrClient) GetCommands(ctx context.Context) ([]Command, error) {
 		return nil, err
 	}
 	var result []Command
-	_, err = c.do(req, &result)
+	_, err = c.doNamed(req, "get_commands", &result)
 	return result, err
 }
 
@@ -91,7 +91,7 @@ func (c *SonarrClient) GetCommand(ctx context.Context, id int) (Command, error) 
 	if err != nil {
 		return result, err
 	}
-	_, err = c.do(req, &result)
+	_, err = c.doNamed(req, "get_command", &result)
 	return result, err
 }
 
@@ -101,7 +101,7 @@ func (c *SonarrClient) DeleteSeries(ctx context.Context, id int) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.do(req, nil)
+	_, err = c.doNamed(req, "delete_series", nil)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -114,7 +114,7 @@ func (c *SonarrClient) DeleteTag(ctx context.Context, id int) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.do(req, nil)
+	_, err = c.doNamed(req, "delete_tag", nil)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -139,24 +139,24 @@ func NewSonarrClient(baseURL, apiKey string, opts ...Option) (*SonarrClient, err
 // LookupSeriesByTVDBID retrieves a local library series from Sonarr by its TVDB ID.
 func (c *SonarrClient) LookupSeriesByTVDBID(ctx context.Context, tvdbID int) (*Series, error) {
 	endpoint := fmt.Sprintf("/api/v3/series?tvdbId=%d", tvdbID)
-	return c.lookupSeries(ctx, endpoint, "lookup library series", tvdbID)
+	return c.lookupSeries(ctx, endpoint, "lookup_series", "lookup library series", tvdbID)
 }
 
 // LookupSeriesMetadata looks up external series metadata (SkyHook) from Sonarr by its TVDB ID.
 func (c *SonarrClient) LookupSeriesMetadata(ctx context.Context, tvdbID int) (*Series, error) {
 	term := fmt.Sprintf("tvdb:%d", tvdbID)
 	endpoint := fmt.Sprintf("/api/v3/series/lookup?term=%s", url.QueryEscape(term))
-	return c.lookupSeries(ctx, endpoint, "lookup series metadata", tvdbID)
+	return c.lookupSeries(ctx, endpoint, "lookup_metadata", "lookup series metadata", tvdbID)
 }
 
-func (c *SonarrClient) lookupSeries(ctx context.Context, endpoint, errPrefix string, tvdbID int) (*Series, error) {
+func (c *SonarrClient) lookupSeries(ctx context.Context, endpoint, opSuffix, errPrefix string, tvdbID int) (*Series, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	var results []Series
-	_, err = c.do(req, &results)
+	_, err = c.doNamed(req, opSuffix, &results)
 	if err != nil {
 		return nil, fmt.Errorf("%s tvdb id %d: %w", errPrefix, tvdbID, err)
 	}
@@ -179,7 +179,7 @@ func (c *SonarrClient) GetAllSeries(ctx context.Context) ([]Series, error) {
 	}
 
 	var results []Series
-	_, err = c.do(req, &results)
+	_, err = c.doNamed(req, "list_series", &results)
 	if err != nil {
 		return nil, fmt.Errorf("list sonarr series: %w", err)
 	}
@@ -195,7 +195,7 @@ func (c *SonarrClient) AddSeries(ctx context.Context, req AddSeriesRequest) (*Se
 	}
 
 	var created Series
-	_, err = c.do(httpReq, &created)
+	_, err = c.doNamed(httpReq, "add_series", &created)
 	if err != nil {
 		return nil, fmt.Errorf("add series %q (tvdb %d): %w", req.Title, req.TVDBID, err)
 	}
@@ -242,7 +242,7 @@ func (c *SonarrClient) GetEpisodes(ctx context.Context, seriesID int) ([]Episode
 	}
 
 	var episodes []Episode
-	_, err = c.do(req, &episodes)
+	_, err = c.doNamed(req, "get_episodes", &episodes)
 	if err != nil {
 		return nil, fmt.Errorf("get episodes for series %d: %w", seriesID, err)
 	}
@@ -259,7 +259,7 @@ func (c *SonarrClient) GetSeriesByID(ctx context.Context, id int) (*Series, erro
 	}
 
 	var series Series
-	_, err = c.do(req, &series)
+	_, err = c.doNamed(req, "get_series", &series)
 	if err != nil {
 		return nil, fmt.Errorf("get series %d: %w", id, err)
 	}
@@ -285,7 +285,7 @@ func (c *SonarrClient) UpdateSeries(ctx context.Context, series *Series) (*Serie
 		}
 
 		var updated Series
-		_, err = c.do(req, &updated)
+		_, err = c.doNamed(req, "update_series", &updated)
 		if err == nil {
 			return &updated, nil
 		}
@@ -344,7 +344,7 @@ func (c *SonarrClient) SearchSeason(ctx context.Context, seriesID int, seasonNum
 		"seasonNumber": seasonNumber,
 	}
 
-	return c.ExecuteCommand(ctx, payload)
+	return c.executeCommandNamed(ctx, "search_season", payload)
 }
 
 // MonitorEpisodes updates the monitored state for a specific list of episode IDs.
@@ -363,7 +363,7 @@ func (c *SonarrClient) MonitorEpisodes(ctx context.Context, episodeIDs []int, mo
 		return err
 	}
 
-	_, err = c.do(req, nil)
+	_, err = c.doNamed(req, "monitor_episodes", nil)
 	if err != nil {
 		return fmt.Errorf("monitor episodes: %w", err)
 	}
@@ -380,7 +380,7 @@ func (c *SonarrClient) DeleteEpisodeFile(ctx context.Context, episodeFileID int)
 		return false, err
 	}
 
-	_, err = c.do(req, nil)
+	_, err = c.doNamed(req, "delete_episode_file", nil)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return false, nil

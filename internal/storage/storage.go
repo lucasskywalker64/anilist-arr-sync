@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	_ "modernc.org/sqlite" // Register pure-Go SQLite database driver.
 )
 
@@ -35,6 +37,28 @@ type DB struct {
 	isClosed  bool
 	isMemory  bool
 	path      string
+	diagMu    sync.RWMutex
+	diag      *diagnostics.Recorder
+}
+
+// SetDiagnostics attaches a diagnostics recorder for SQLite metrics.
+func (db *DB) SetDiagnostics(rec *diagnostics.Recorder) {
+	if db == nil {
+		return
+	}
+	db.diagMu.Lock()
+	db.diag = rec
+	db.diagMu.Unlock()
+}
+
+func (db *DB) diagnosticsRecorder() *diagnostics.Recorder {
+	if db == nil {
+		return nil
+	}
+	db.diagMu.RLock()
+	rec := db.diag
+	db.diagMu.RUnlock()
+	return rec
 }
 
 // openPools initializes SQLite connection pools with PRAGMA settings.
@@ -361,6 +385,7 @@ func (db *DB) Read(ctx context.Context, fn func(ctx context.Context, q Querier) 
 		defer db.txMu.RUnlock()
 	}
 
+	db.diagnosticsRecorder().RecordDBRead(ctx)
 	return fn(ctx, db.readPool)
 }
 
@@ -382,6 +407,7 @@ func (db *DB) ReadTx(ctx context.Context, fn func(ctx context.Context, q Querier
 		defer db.txMu.RUnlock()
 	}
 
+	db.diagnosticsRecorder().RecordDBRead(ctx)
 	tx, err := db.readPool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("storage: failed to begin read transaction: %w", err)
@@ -394,7 +420,7 @@ func (db *DB) ReadTx(ctx context.Context, fn func(ctx context.Context, q Querier
 }
 
 // Write executes a write callback serialized through the write connection pool and mutex.
-func (db *DB) Write(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx) error) error {
+func (db *DB) Write(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx) error) (retErr error) {
 	db.closeMu.RLock()
 	defer db.closeMu.RUnlock()
 
@@ -405,8 +431,15 @@ func (db *DB) Write(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx
 		return fmt.Errorf("storage: database is drained")
 	}
 
+	lockStart := time.Now()
 	db.txMu.Lock()
+	lockWait := time.Since(lockStart)
 	defer db.txMu.Unlock()
+
+	writeStart := time.Now()
+	defer func() {
+		db.diagnosticsRecorder().RecordDBWrite(ctx, time.Since(writeStart), lockWait, isSQLiteBusy(retErr))
+	}()
 
 	tx, err := db.writePool.BeginTx(ctx, nil)
 	if err != nil {

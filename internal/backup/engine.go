@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
@@ -28,6 +29,47 @@ type Engine struct {
 	nowFn      func() time.Time
 	settingsMu sync.RWMutex
 	settings   backupSettings
+	diagMu     sync.RWMutex
+	diag       *diagnostics.Recorder
+}
+
+// SetDiagnostics attaches a diagnostics recorder for backup metrics.
+func (e *Engine) SetDiagnostics(rec *diagnostics.Recorder) {
+	if e == nil {
+		return
+	}
+	e.diagMu.Lock()
+	e.diag = rec
+	e.diagMu.Unlock()
+}
+
+func (e *Engine) diagnosticsRecorder() *diagnostics.Recorder {
+	if e == nil {
+		return nil
+	}
+	e.diagMu.RLock()
+	rec := e.diag
+	e.diagMu.RUnlock()
+	return rec
+}
+
+// ProbeDiagnostics computes the total backup archive directory size without exposing filesystem paths.
+func (e *Engine) ProbeDiagnostics() diagnostics.BackupProbeResult {
+	if e == nil {
+		return diagnostics.BackupProbeResult{Status: "degraded", ReasonCode: diagnostics.ReasonNotConfigured}
+	}
+	backups, err := e.List()
+	if err != nil {
+		return diagnostics.BackupProbeResult{Status: "degraded", ReasonCode: diagnostics.ReasonInternalError}
+	}
+	var total int64
+	for _, b := range backups {
+		total += b.SizeBytes
+	}
+	return diagnostics.BackupProbeResult{
+		Status:     "ok",
+		TotalBytes: total,
+	}
 }
 
 type backupSettings struct {
@@ -101,7 +143,17 @@ func (e *Engine) currentSettings() backupSettings {
 
 // Create generates a timestamped zip archive containing an online SQLite snapshot
 // and config.xml, then automatically prunes older backups according to the retention window.
-func (e *Engine) Create(ctx context.Context, backupType Type) (*Info, error) {
+func (e *Engine) Create(ctx context.Context, backupType Type) (info *Info, retErr error) {
+	createStart := time.Now()
+	prunedCount := 0
+	defer func() {
+		var archiveSize int64
+		if info != nil {
+			archiveSize = info.SizeBytes
+		}
+		e.diagnosticsRecorder().RecordBackup(time.Since(createStart), archiveSize, prunedCount, retErr != nil)
+	}()
+
 	settings := e.currentSettings()
 	if backupType == "" {
 		backupType = TypeManual
@@ -224,6 +276,7 @@ func (e *Engine) Create(ctx context.Context, backupType Type) (*Info, error) {
 
 	// Automatically prune old archives according to rolling retention window
 	pruned, _ := settings.prune(now)
+	prunedCount = len(pruned)
 	logging.Component("backup").Info("backup created",
 		"filename", archiveName,
 		"type", string(backupType),

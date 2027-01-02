@@ -2,11 +2,14 @@ package notification
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
@@ -20,6 +23,28 @@ type Dispatcher struct {
 	closed  bool
 	ctx     context.Context
 	cancel  context.CancelFunc
+	diagMu  sync.RWMutex
+	diag    *diagnostics.Recorder
+}
+
+// SetDiagnostics attaches a diagnostics recorder for notification delivery metrics.
+func (d *Dispatcher) SetDiagnostics(rec *diagnostics.Recorder) {
+	if d == nil {
+		return
+	}
+	d.diagMu.Lock()
+	d.diag = rec
+	d.diagMu.Unlock()
+}
+
+func (d *Dispatcher) diagnosticsRecorder() *diagnostics.Recorder {
+	if d == nil {
+		return nil
+	}
+	d.diagMu.RLock()
+	rec := d.diag
+	d.diagMu.RUnlock()
+	return rec
 }
 
 // NewDispatcher creates a new notification dispatcher.
@@ -76,8 +101,10 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 			go func() {
 				defer sendWg.Done()
 
+				sendStart := time.Now()
 				provider, provErr := NewProviderFromConnection(c, d.client)
 				if provErr != nil {
+					d.diagnosticsRecorder().RecordNotification(c.Provider, time.Since(sendStart), true, false)
 					logging.Component("notification").Error("failed to create notification provider",
 						"connectionName", c.Name,
 						"connectionId", c.ID,
@@ -90,7 +117,11 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 				sendCtx, sendCancel := context.WithTimeout(d.ctx, defaultRequestTimeout)
 				defer sendCancel()
 
-				if sendErr := provider.Send(sendCtx, event); sendErr != nil {
+				sendErr := provider.Send(sendCtx, event)
+				sendDur := time.Since(sendStart)
+				if sendErr != nil {
+					timedOut := errors.Is(sendErr, context.DeadlineExceeded) || apperror.IsTimeout(sendErr)
+					d.diagnosticsRecorder().RecordNotification(c.Provider, sendDur, true, timedOut)
 					logging.Component("notification").Error("failed to send notification",
 						"eventType", string(event.Type),
 						"connectionName", c.Name,
@@ -99,6 +130,7 @@ func (d *Dispatcher) Dispatch(event SyncEvent) {
 						"err", logging.RedactError(sendErr, true),
 					)
 				} else {
+					d.diagnosticsRecorder().RecordNotification(c.Provider, sendDur, false, false)
 					logging.Component("notification").Info("notification sent",
 						"eventType", string(event.Type),
 						"connectionName", c.Name,

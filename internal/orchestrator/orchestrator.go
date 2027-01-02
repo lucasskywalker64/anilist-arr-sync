@@ -21,6 +21,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/domain/router"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/domain/season"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
@@ -93,20 +94,39 @@ const (
 
 // Orchestrator coordinates the end-to-end synchronization workflow.
 type Orchestrator struct {
-	stateMu   sync.RWMutex
-	workMu    sync.Mutex
-	workOwner workKind
-	workDone  chan struct{}
-	running   atomic.Bool
-	db        *storage.DB
-	cfg       *config.Config
-	al        *anilist.Client
-	sonarr    *servarr.SonarrClient
-	radarr    *servarr.RadarrClient
-	resolver  *resolver.Resolver
-	notifier  Notifier
-	now       func() time.Time
-	cache     *syncCache
+	stateMu    sync.RWMutex
+	workMu     sync.Mutex
+	workOwner  workKind
+	workDone   chan struct{}
+	running    atomic.Bool
+	activeOpID atomic.Value
+	db         *storage.DB
+	cfg        *config.Config
+	al         *anilist.Client
+	sonarr     *servarr.SonarrClient
+	radarr     *servarr.RadarrClient
+	resolver   *resolver.Resolver
+	notifier   Notifier
+	diag       *diagnostics.Recorder
+	now        func() time.Time
+	cache      *syncCache
+	itemStaged bool
+}
+
+// SetDiagnostics attaches a diagnostics recorder for Sync Run Operation tracking.
+func (o *Orchestrator) SetDiagnostics(rec *diagnostics.Recorder) {
+	o.stateMu.Lock()
+	defer o.stateMu.Unlock()
+	o.diag = rec
+}
+
+// ActiveOperationID returns the operationId of the currently running Sync Run, or empty if idle.
+func (o *Orchestrator) ActiveOperationID() string {
+	if !o.running.Load() {
+		return ""
+	}
+	v, _ := o.activeOpID.Load().(string)
+	return v
 }
 
 // ErrSyncInProgress indicates that a sync or staged apply already owns Servarr work.
@@ -138,7 +158,7 @@ func (o *Orchestrator) snapshot() *Orchestrator {
 	defer o.stateMu.RUnlock()
 	return &Orchestrator{
 		db: o.db, cfg: o.cfg, al: o.al, sonarr: o.sonarr, radarr: o.radarr,
-		resolver: o.resolver, notifier: o.notifier, now: o.now,
+		resolver: o.resolver, notifier: o.notifier, diag: o.diag, now: o.now,
 	}
 }
 
@@ -233,6 +253,10 @@ func (o *Orchestrator) Sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 	if err := o.acquireSync(ctx, trigger); err != nil {
 		return nil, err
 	}
+	if op := diagnostics.OperationFromContext(ctx); op != nil {
+		o.activeOpID.Store(op.ID())
+		op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
+	}
 	return o.runSync(ctx, trigger, false)
 }
 
@@ -257,6 +281,10 @@ func (o *Orchestrator) startSync(ctx context.Context, trigger TriggerType, dryRu
 	if err := o.acquireSync(ctx, trigger); err != nil {
 		return nil, err
 	}
+	if op := diagnostics.OperationFromContext(ctx); op != nil {
+		o.activeOpID.Store(op.ID())
+		op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
+	}
 	result := make(chan SyncResult, 1)
 	go func() {
 		defer close(result)
@@ -272,29 +300,92 @@ func (o *Orchestrator) IsSyncing() bool {
 }
 
 func (o *Orchestrator) runSync(ctx context.Context, trigger TriggerType, dryRun bool) (*SyncReport, error) {
-	defer o.releaseWork()
+	defer func() {
+		o.activeOpID.Store("")
+		o.releaseWork()
+	}()
 	run := o.snapshot()
 	if dryRun {
 		cfg := run.cfg.Clone()
 		cfg.DryRunMode = true
 		run.cfg = cfg
 	}
+	op := diagnostics.OperationFromContext(ctx)
+	if op != nil {
+		op.SetDryRun(run.cfg.DryRunMode)
+	} else if run.diag != nil {
+		ctx, op = run.diag.StartOperation(ctx, diagnostics.OperationStartParams{
+			Kind:    diagnostics.OperationKindSync,
+			Trigger: string(trigger),
+			DryRun:  run.cfg.DryRunMode,
+		})
+	}
+	if op != nil {
+		o.activeOpID.Store(op.ID())
+	}
 	return run.sync(ctx, trigger)
+}
+
+func classifyOrchestratorErrorReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return diagnostics.ReasonContextCanceled
+	}
+	if errors.Is(err, anilist.ErrRateLimited) {
+		return diagnostics.ReasonRateLimited
+	}
+	if apperror.IsTimeout(err) {
+		return diagnostics.ReasonUpstreamTimeout
+	}
+	var alErr *anilist.APIError
+	if errors.As(err, &alErr) {
+		if alErr.StatusCode >= 500 {
+			return diagnostics.ReasonUpstreamHTTP5xx
+		}
+		return diagnostics.ReasonUpstreamHTTP4xx
+	}
+	var svErr *servarr.APIError
+	if errors.As(err, &svErr) {
+		if svErr.StatusCode == 401 {
+			return diagnostics.ReasonUpstreamUnauthorized
+		}
+		if svErr.StatusCode == 409 {
+			return diagnostics.ReasonUpstreamConflict
+		}
+		if svErr.StatusCode == 429 {
+			return diagnostics.ReasonRateLimited
+		}
+		if svErr.StatusCode >= 500 {
+			return diagnostics.ReasonUpstreamHTTP5xx
+		}
+		return diagnostics.ReasonUpstreamHTTP4xx
+	}
+	if apperror.IsTransport(err) {
+		return diagnostics.ReasonUpstreamTransport
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "graphql") {
+		return diagnostics.ReasonGraphQLError
+	}
+	return diagnostics.ReasonInternalError
 }
 
 func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncReport, error) {
 	startTime := time.Now()
-	logging.Component("orchestrator").Info("sync started", "trigger", string(trigger), "dryRun", o.cfg.DryRunMode)
+	op := diagnostics.OperationFromContext(ctx)
+	opID := op.ID()
+	logging.Component("orchestrator").Info("sync started", "operationId", opID, "trigger", string(trigger), "dryRun", o.cfg.DryRunMode)
 	report := &SyncReport{
 		Trigger: trigger,
 		Status:  SyncStatusSuccess,
 		Errors:  make([]string, 0),
 	}
 
-	// Purge staged actions older than 7 days
+	// Step 1: Load local sync state (purge expired staged actions, ignored titles, synced_media presence)
+	loadStateStart := time.Now()
 	_, _ = o.PurgeExpiredStagedActions(ctx, 7*24*time.Hour)
 
-	// Step 1: Load ignored AniList IDs into set
 	ignoredSet := make(map[int]bool)
 	err := o.db.Read(ctx, func(ctx context.Context, q storage.Querier) error {
 		rows, qErr := q.QueryContext(ctx, "SELECT anilist_id FROM ignored_titles;")
@@ -313,19 +404,28 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		return rows.Err()
 	})
 	if err != nil {
+		op.RecordPhase("load_state", diagnostics.OutcomeFailed, diagnostics.ReasonDBError, time.Since(loadStateStart), nil)
+		op.RecordFailure("load_state", "storage", "storage.load_ignored", diagnostics.ReasonDBError, 0)
 		report.Status = SyncStatusFailed
-		recordError(report, "Load ignored titles failed", err)
+		recordError(report, "Load ignored titles failed", err, "operationId", opID)
 		o.finishSync(ctx, report, startTime)
+		op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonDBError)
 		return report, fmt.Errorf("load ignored titles: %w", err)
 	}
 
 	hasSyncedMedia, err := o.hasSyncedMediaRows(ctx)
 	if err != nil {
+		op.RecordPhase("load_state", diagnostics.OutcomeFailed, diagnostics.ReasonDBError, time.Since(loadStateStart), nil)
+		op.RecordFailure("load_state", "storage", "storage.check_synced_media", diagnostics.ReasonDBError, 0)
 		report.Status = SyncStatusFailed
-		recordError(report, "Inspect synced media failed", err)
+		recordError(report, "Inspect synced media failed", err, "operationId", opID)
 		o.finishSync(ctx, report, startTime)
+		op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonDBError)
 		return report, fmt.Errorf("inspect synced media: %w", err)
 	}
+	op.RecordPhase("load_state", diagnostics.OutcomeSuccess, "", time.Since(loadStateStart), map[string]int64{
+		"ignoredTitles": int64(len(ignoredSet)),
+	})
 
 	// Fetch AniList watchlist in a single traversal. When synced_media already has rows,
 	// fetch the unfiltered collection once so reconciliation and status filtering share one pass.
@@ -342,31 +442,50 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		filter.IncludeUnreleased = true
 	}
 
+	fetchStart := time.Now()
 	entries, err := o.al.FetchWatchlist(ctx, filter)
 	if err != nil {
+		reason := classifyOrchestratorErrorReason(err)
+		op.RecordPhase("fetch_anilist", diagnostics.OutcomeFailed, reason, time.Since(fetchStart), nil)
 		report.Status = SyncStatusFailed
-		recordError(report, "Fetch AniList watchlist failed", err)
+		recordError(report, "Fetch AniList watchlist failed", err, "operationId", opID)
 		o.finishSync(ctx, report, startTime)
+		op.Finish(diagnostics.OutcomeFailed, reason)
 		return report, fmt.Errorf("fetch anilist watchlist: %w", err)
 	}
+	op.RecordPhase("fetch_anilist", diagnostics.OutcomeSuccess, "", time.Since(fetchStart), map[string]int64{
+		"entriesFetched": int64(len(entries)),
+	})
 
 	if hasSyncedMedia {
+		recStart := time.Now()
 		if recErr := o.reconcileWatchlistStatusFromEntries(ctx, entries); recErr != nil {
-			recordError(report, "Reconcile watchlist failed", recErr)
+			op.RecordPhase("reconcile_watchlist", diagnostics.OutcomeFailed, diagnostics.ReasonDBError, time.Since(recStart), nil)
+			op.RecordFailure("reconcile_watchlist", "storage", "storage.reconcile_watchlist", diagnostics.ReasonDBError, 0)
+			recordError(report, "Reconcile watchlist failed", recErr, "operationId", opID)
+		} else {
+			op.RecordPhase("reconcile_watchlist", diagnostics.OutcomeSuccess, "", time.Since(recStart), nil)
 		}
 		entries = filterWatchlistEntries(entries, configuredStatuses, o.cfg.AniListIncludeUnreleased)
 	}
 
 	report.ItemsScanned = len(entries)
+	op.SetItemsScanned(len(entries))
 	o.cache = newSyncCache()
 	defer func() { o.cache = nil }()
 	succeededDispatches := 0
+	processStart := time.Now()
 
 	for _, entry := range entries {
+		itemStart := time.Now()
+		o.itemStaged = false
+
 		// Step 1: Discard non-video entries immediately using router.Route without querying database
 		normalizedFormat := router.MediaFormat(strings.ToUpper(strings.TrimSpace(entry.Media.Format)))
 		decision := router.Route(normalizedFormat)
 		if decision == router.RouteDiscard {
+			op.RecordDecision(diagnostics.ReasonFormatDiscarded)
+			op.RecordItemDuration(time.Since(itemStart))
 			continue
 		}
 
@@ -382,15 +501,20 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 		}
 		selected := slices.Contains(allowedStatuses, status)
 		if !selected && !o.isCleanupStatus(status, decision) {
+			op.RecordDecision(diagnostics.ReasonStatusFiltered)
+			op.RecordItemDuration(time.Since(itemStart))
 			continue
 		}
 
 		// Step 2: Skip titles present in ignored_titles table before resolution
 		if ignoredSet[entry.Media.ID] {
+			op.RecordDecision(diagnostics.ReasonBlocklisted)
 			logging.Component("orchestrator").Debug("skipping ignored title", "anilistId", entry.Media.ID, "mediaType", mediaType)
 			if err := o.upsertSyncedMedia(ctx, entry, mediaType, "NONE", nil, nil, "", "IGNORED", "", false); err != nil {
+				op.RecordFailure("process_items", "storage", "storage.upsert_synced_media", diagnostics.ReasonDBError, 0)
 				recordError(report, fmt.Sprintf("%s: save synced media failed", entryDisplayTitle(entry, "")), err, "anilistId", entry.Media.ID)
 			}
+			op.RecordItemDuration(time.Since(itemStart))
 			continue
 		}
 
@@ -404,16 +528,24 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 			res, resErr = o.resolver.ResolveWithTrigger(ctx, entry.Media, activityTriggerFor(report.Trigger))
 		}
 		if resErr != nil {
+			op.RecordFailure("process_items", "resolver", "resolver.resolve", diagnostics.ReasonDBError, 0)
 			recordError(report, fmt.Sprintf("%s: resolve media failed", entryDisplayTitle(entry, "")), resErr, "anilistId", entry.Media.ID)
+			op.RecordItemDuration(time.Since(itemStart))
 			continue
 		}
 
 		if res.Diverted {
+			if res.DivertReason == "SPECIAL_WITHOUT_MAPPING" {
+				op.RecordDecision(diagnostics.ReasonSpecialWithoutMapping)
+			} else {
+				op.RecordDecision(diagnostics.ReasonUnmapped)
+			}
 			report.QueuedReview++
 			if res.ActivityID > 0 {
 				report.activityIDs = append(report.activityIDs, res.ActivityID)
 			}
 			if err := o.upsertSyncedMedia(ctx, entry, mediaType, "NONE", nil, nil, "", "PENDING_REVIEW", "", false); err != nil {
+				op.RecordFailure("process_items", "storage", "storage.upsert_synced_media", diagnostics.ReasonDBError, 0)
 				recordError(report, fmt.Sprintf("%s: save synced media failed", entryDisplayTitle(entry, "")), err, "anilistId", entry.Media.ID)
 			}
 			if o.notifier != nil {
@@ -434,11 +566,21 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 					PosterURL: entry.Media.CoverImageURL(),
 				})
 			}
+			op.RecordItemDuration(time.Since(itemStart))
 			continue
 		}
 
 		if !res.Resolved {
+			op.RecordDecision(diagnostics.ReasonNoChange)
+			op.RecordItemDuration(time.Since(itemStart))
 			continue
+		}
+
+		switch res.Tier {
+		case resolver.TierOverride:
+			op.RecordDecision(diagnostics.ReasonResolvedOverride)
+		case resolver.TierFribb:
+			op.RecordDecision(diagnostics.ReasonResolvedFribb)
 		}
 
 		// Dispatch to Servarr service and record to synced_media
@@ -449,45 +591,86 @@ func (o *Orchestrator) sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 			"targetId", res.TargetID,
 			"dryRun", o.cfg.DryRunMode,
 		)
+		actBefore := len(report.activityIDs)
+		mutBefore := report.AddedRadarr + report.MonitoredSonarr + report.UnmonitoredSonarr + report.UnmonitoredRadarr
+		errBefore := len(report.Errors)
+		var outcome dispatchOutcome
 		switch res.TargetService {
 		case "RADARR":
-			errBefore := len(report.Errors)
-			outcome := o.dispatchRadarr(ctx, entry, res, report)
+			outcome = o.dispatchRadarr(ctx, entry, res, report)
 			if outcome.shouldUpsert {
 				if err := o.upsertSyncedMedia(ctx, entry, "MOVIE", "RADARR", nil, &res.TargetID, res.TitleOverride, outcome.monitoredStatus, "", false); err != nil {
+					op.RecordFailure("process_items", "storage", "storage.upsert_synced_media", diagnostics.ReasonDBError, 0)
 					recordError(report, fmt.Sprintf("%s: save synced media failed", entryDisplayTitle(entry, res.TitleOverride)), err, "anilistId", entry.Media.ID, "tmdbId", res.TargetID)
 				}
 			}
-			if !outcome.failed && !outcome.skipped && len(report.Errors) == errBefore {
-				succeededDispatches++
-			}
 		case "SONARR":
-			errBefore := len(report.Errors)
-			outcome := o.dispatchSonarr(ctx, entry, res, report)
+			outcome = o.dispatchSonarr(ctx, entry, res, report)
 			if outcome.shouldUpsert {
 				seasonsStr := ""
 				if outcome.season >= 0 {
 					seasonsStr = strconv.Itoa(outcome.season)
 				}
 				if err := o.upsertSyncedMedia(ctx, entry, "SERIES", "SONARR", &res.TargetID, nil, res.TitleOverride, outcome.monitoredStatus, seasonsStr, outcome.pendingSonarrFollowup); err != nil {
+					op.RecordFailure("process_items", "storage", "storage.upsert_synced_media", diagnostics.ReasonDBError, 0)
 					recordError(report, fmt.Sprintf("%s: save synced media failed", entryDisplayTitle(entry, res.TitleOverride)), err, "anilistId", entry.Media.ID, "tvdbId", res.TargetID)
 				}
 			}
-			if !outcome.failed && !outcome.skipped && len(report.Errors) == errBefore {
+		}
+		if res.TargetService == "RADARR" || res.TargetService == "SONARR" {
+			mutAfter := report.AddedRadarr + report.MonitoredSonarr + report.UnmonitoredSonarr + report.UnmonitoredRadarr
+			switch {
+			case outcome.skipped:
+				reason := outcome.skipReason
+				if reason == "" {
+					reason = diagnostics.ReasonTargetNotConfigured
+				}
+				op.RecordDecision(reason)
+			case outcome.failed || len(report.Errors) > errBefore:
+				op.RecordDecision(diagnostics.ReasonDispatchedFailed)
+			default:
 				succeededDispatches++
+				if mutAfter == mutBefore && len(report.activityIDs) == actBefore && !o.itemStaged {
+					op.RecordDecision(diagnostics.ReasonNoChange)
+				} else {
+					op.RecordDecision(diagnostics.ReasonDispatchedSuccess)
+				}
 			}
 		}
+		op.RecordItemDuration(time.Since(itemStart))
 	}
 
+	processDur := time.Since(processStart)
+	op.SetItemLoopDuration(processDur)
+	processOutcome := diagnostics.OutcomeSuccess
 	if len(report.Errors) > 0 {
 		if report.ItemsScanned > 0 && (succeededDispatches > 0 || report.QueuedReview > 0) && len(report.Errors) < report.ItemsScanned {
 			report.Status = SyncStatusPartial
+			processOutcome = diagnostics.OutcomePartial
 		} else {
 			report.Status = SyncStatusFailed
+			processOutcome = diagnostics.OutcomeFailed
 		}
 	}
+	op.RecordPhase("process_items", processOutcome, "", processDur, map[string]int64{
+		"itemsScanned":      int64(report.ItemsScanned),
+		"addedRadarr":       int64(report.AddedRadarr),
+		"monitoredSonarr":   int64(report.MonitoredSonarr),
+		"unmonitoredSonarr": int64(report.UnmonitoredSonarr),
+		"unmonitoredRadarr": int64(report.UnmonitoredRadarr),
+		"queuedReview":      int64(report.QueuedReview),
+		"errors":            int64(len(report.Errors)),
+	})
 
 	o.finishSync(ctx, report, startTime)
+	opOutcome := diagnostics.OutcomeSuccess
+	switch report.Status {
+	case SyncStatusPartial:
+		opOutcome = diagnostics.OutcomePartial
+	case SyncStatusFailed:
+		opOutcome = diagnostics.OutcomeFailed
+	}
+	op.Finish(opOutcome, "")
 	return report, nil
 }
 
@@ -545,8 +728,10 @@ func formatSyncErrorNotification(errs []string) string {
 func (o *Orchestrator) finishSync(ctx context.Context, report *SyncReport, startTime time.Time) {
 	o.recordHistory(ctx, report, startTime)
 
+	opID := diagnostics.OperationIDFromContext(ctx)
 	logger := logging.Component("orchestrator")
 	attrs := []any{
+		"operationId", opID,
 		"syncId", report.RunID,
 		"trigger", string(report.Trigger),
 		"status", string(report.Status),
@@ -600,11 +785,12 @@ type dispatchOutcome struct {
 	pendingSonarrFollowup bool
 	failed                bool
 	skipped               bool
+	skipReason            string
 }
 
 func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport) dispatchOutcome {
 	if o.radarr == nil {
-		return dispatchOutcome{shouldUpsert: false, skipped: true}
+		return dispatchOutcome{shouldUpsert: false, skipped: true, skipReason: diagnostics.ReasonTargetNotConfigured}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -728,7 +914,7 @@ func (o *Orchestrator) dispatchRadarr(ctx context.Context, entry anilist.MediaLi
 						if deleted, delErr := o.radarr.DeleteMovieFile(ctx, movie.MovieFileID); delErr != nil {
 							recordError(report, fmt.Sprintf("%s: delete movie file failed", title), delErr, "anilistId", entry.Media.ID, "tmdbId", movie.TMDBID, "movieId", movie.ID, "fileId", movie.MovieFileID)
 						} else if deleted {
-							o.cache.clearMovieFile(movie.TMDBID)
+							o.cache.clearMovieFile(ctx, movie.TMDBID)
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventDeleted,
 								AniListID:     intPtrIfPositive(entry.Media.ID),
@@ -891,7 +1077,7 @@ func (o *Orchestrator) dispatchSonarr(ctx context.Context, entry anilist.MediaLi
 
 func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anilist.MediaListEntry, res *resolver.Result, report *SyncReport, dryRun, searchAfterPruning bool) (outcome dispatchOutcome) {
 	if o.sonarr == nil {
-		return dispatchOutcome{shouldUpsert: false, skipped: true}
+		return dispatchOutcome{shouldUpsert: false, skipped: true, skipReason: diagnostics.ReasonTargetNotConfigured}
 	}
 
 	title := entry.Media.Title.Romaji
@@ -914,7 +1100,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		recordError(report, fmt.Sprintf("%s: check active review preparation failed", title), err, "anilistId", entry.Media.ID, "tvdbId", res.TargetID)
 		return dispatchOutcome{}
 	} else if blocked {
-		return dispatchOutcome{skipped: true}
+		return dispatchOutcome{skipped: true, skipReason: diagnostics.ReasonReviewBlocked}
 	}
 	series, alreadyReported, lookupErr := o.lookupLocalSeries(ctx, res.TargetID)
 	if lookupErr != nil && !errors.Is(lookupErr, servarr.ErrNotFound) {
@@ -1031,7 +1217,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 		}
 		o.cache.putSeries(series)
 		if series != nil {
-			o.cache.invalidateEpisodes(series.ID)
+			o.cache.invalidateEpisodes(ctx, series.ID)
 		}
 
 		monitoredStatus := "UNMONITORED"
@@ -1244,7 +1430,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 								recordError(report, fmt.Sprintf("%s: unmonitor episodes failed", title), monErr, "anilistId", entry.Media.ID, "tvdbId", series.TVDBID, "seriesId", series.ID)
 								return dispatchOutcome{shouldUpsert: false}
 							}
-							o.cache.invalidateEpisodes(series.ID)
+							o.cache.invalidateEpisodes(ctx, series.ID)
 							report.UnmonitoredSonarr++
 							o.recordActivity(ctx, report, storage.ActivityEntry{
 								EventType:     storage.ActivityEventUnmonitored,
@@ -1555,7 +1741,7 @@ func (o *Orchestrator) dispatchSonarrWithDryRun(ctx context.Context, entry anili
 				recordError(report, fmt.Sprintf("%s: monitor episodes failed", title), monErr, "anilistId", entry.Media.ID, "tvdbId", series.TVDBID, "seriesId", series.ID)
 				return dispatchOutcome{shouldUpsert: false}
 			}
-			o.cache.invalidateEpisodes(series.ID)
+			o.cache.invalidateEpisodes(ctx, series.ID)
 			report.MonitoredSonarr++
 			o.recordActivity(ctx, report, storage.ActivityEntry{
 				EventType:     storage.ActivityEventMonitored,
@@ -2048,7 +2234,7 @@ func (o *Orchestrator) unmonitorWatchedEpisodes(ctx context.Context, s watchedCl
 		recordError(s.report, fmt.Sprintf("%s: unmonitor watched episodes failed", s.title), monErr, "anilistId", s.entry.Media.ID, "tvdbId", s.series.TVDBID, "seriesId", s.series.ID)
 		return false
 	}
-	o.cache.invalidateEpisodes(s.series.ID)
+	o.cache.invalidateEpisodes(ctx, s.series.ID)
 	s.report.UnmonitoredSonarr++
 	o.recordActivity(ctx, s.report, storage.ActivityEntry{
 		EventType:     storage.ActivityEventUnmonitored,
@@ -2153,7 +2339,7 @@ func (o *Orchestrator) deleteSonarrEpisodeFilesAndRecord(ctx context.Context, sp
 	if len(deletedFileIDs) == 0 {
 		return
 	}
-	o.cache.invalidateEpisodes(spec.series.ID)
+	o.cache.invalidateEpisodes(ctx, spec.series.ID)
 	romaji, english := entryTitles(spec.entry)
 	details := map[string]any{
 		"anilistStatus": string(spec.entry.Status),
@@ -2251,7 +2437,9 @@ func (o *Orchestrator) recordHistory(ctx context.Context, report *SyncReport, st
 		}
 	}
 
-	_ = o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	histStart := time.Now()
+	var committedID int64
+	writeErr := o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO sync_history (
 				run_timestamp, duration_ms, status, items_scanned, added_radarr,
@@ -2265,14 +2453,29 @@ func (o *Orchestrator) recordHistory(ctx context.Context, report *SyncReport, st
 		if err != nil {
 			return err
 		}
-		if id, idErr := res.LastInsertId(); idErr == nil {
-			report.RunID = id
-			if attachErr := storage.AttachActivitySyncRunTx(ctx, tx, id, report.activityIDs); attachErr != nil {
-				return attachErr
-			}
+		id, idErr := res.LastInsertId()
+		if idErr != nil {
+			return idErr
 		}
+		if attachErr := storage.AttachActivitySyncRunTx(ctx, tx, id, report.activityIDs); attachErr != nil {
+			return attachErr
+		}
+		committedID = id
 		return nil
 	})
+	histDur := time.Since(histStart)
+	op := diagnostics.OperationFromContext(ctx)
+	if writeErr != nil {
+		logging.Component("orchestrator").Warn("failed to persist sync history",
+			"operationId", op.ID(),
+			"err", logging.RedactError(writeErr, false),
+		)
+		op.RecordHistoryPersistence(diagnostics.HistoryPersistenceFailed, 0, histDur)
+		op.RecordFailure("persist_history", "storage", "storage.insert_sync_history", diagnostics.ReasonHistoryWriteFailed, 0)
+		return
+	}
+	report.RunID = committedID
+	op.RecordHistoryPersistence(diagnostics.HistoryPersistenceCommitted, committedID, histDur)
 }
 
 func (o *Orchestrator) upsertSyncedMedia(
@@ -2290,7 +2493,7 @@ func (o *Orchestrator) upsertSyncedMedia(
 	if o.db == nil {
 		return nil
 	}
-	return o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		poster := entry.Media.CoverImageURL()
 		var eng *string
 		if entry.Media.Title.English != "" {
@@ -2347,6 +2550,10 @@ func (o *Orchestrator) upsertSyncedMedia(
 		)
 		return err
 	})
+	if err == nil {
+		diagnostics.OperationFromContext(ctx).RecordSyncedMediaUpsert()
+	}
+	return err
 }
 
 // PurgeExpiredStagedActions removes pending staged actions older than maxAge.

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/resolver"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
@@ -238,7 +239,8 @@ func (o *Orchestrator) stageAction(
 		endpoint = stagedEndpointKey(o.servarrEndpoint(targetService))
 	}
 
-	return o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	deduplicated := false
+	err = o.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT target_endpoint, payload_json FROM staged_sync_actions
 			WHERE action_type = ? AND target_service = ? AND status = 'PENDING';
@@ -253,6 +255,7 @@ func (o *Orchestrator) stageAction(
 				return err
 			}
 			if stagedEndpointKey(storedEndpoint) == endpoint && stagedMutationEqual(actionType, storedPayload, string(payloadBytes)) {
+				deduplicated = true
 				return nil
 			}
 		}
@@ -268,6 +271,15 @@ func (o *Orchestrator) stageAction(
 		`, string(actionType), mediaType, title, targetService, endpoint, string(payloadBytes))
 		return execErr
 	})
+	if err == nil {
+		o.itemStaged = true
+		if deduplicated {
+			diagnostics.OperationFromContext(ctx).RecordDecision(diagnostics.ReasonStagedDeduplicated)
+		} else {
+			diagnostics.OperationFromContext(ctx).RecordDecision(diagnostics.ReasonStagedInserted)
+		}
+	}
+	return err
 }
 
 var stagedAuditOnlyKeys = []string{

@@ -11,9 +11,31 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
+
+var errStagingDB = errors.New("fribb staging db error")
+
+type countingReader struct {
+	r       io.Reader
+	n       int64
+	readDur time.Duration
+	readErr error
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	start := time.Now()
+	n, err := c.r.Read(p)
+	c.readDur += time.Since(start)
+	c.n += int64(n)
+	if err != nil && !errors.Is(err, io.EOF) && c.readErr == nil {
+		c.readErr = err
+	}
+	return n, err
+}
 
 const (
 	// DefaultURL is the upstream GitHub Raw URL for the community Fribb mapping dataset.
@@ -111,23 +133,63 @@ func (l *Loader) Sync(ctx context.Context) (*Result, error) {
 		req.Header.Set("If-None-Match", existingMeta.ETag)
 	}
 
+	reqStart := time.Now()
 	resp, err := l.httpClient.Do(req)
+	netDur := time.Since(reqStart)
+	op := diagnostics.OperationFromContext(ctx)
 	if err != nil {
+		reason := diagnostics.ReasonUpstreamTransport
+		if errors.Is(err, context.Canceled) {
+			reason = diagnostics.ReasonContextCanceled
+		} else if apperror.IsTimeout(err) {
+			reason = diagnostics.ReasonUpstreamTimeout
+		}
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            "fribb",
+			Operation:         "fribb.fetch_dataset",
+			NetworkDurationMs: netDur.Milliseconds(),
+			TotalDurationMs:   netDur.Milliseconds(),
+			Failed:            true,
+		})
+		op.RecordFailure("prepare_mappings", "fribb", "fribb.fetch_dataset", reason, 0)
 		return nil, fmt.Errorf("fribb: request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotModified {
 		if existingMeta == nil || existingMeta.EntryCount == 0 {
+			op.RecordDependencyCall(diagnostics.DependencyCall{
+				Target:            "fribb",
+				Operation:         "fribb.fetch_dataset",
+				StatusCode:        resp.StatusCode,
+				NetworkDurationMs: netDur.Milliseconds(),
+				TotalDurationMs:   netDur.Milliseconds(),
+				Failed:            true,
+			})
+			op.RecordFailure("prepare_mappings", "fribb", "fribb.fetch_dataset", diagnostics.ReasonInvalidResponse, resp.StatusCode)
 			return nil, errors.New("fribb: received HTTP 304 without cached mappings")
 		}
 		err = l.db.Write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `UPDATE fribb_meta SET last_checked_at = CURRENT_TIMESTAMP WHERE key = ?;`, l.metaKey)
 			return err
 		})
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            "fribb",
+			Operation:         "fribb.fetch_dataset",
+			StatusCode:        resp.StatusCode,
+			NetworkDurationMs: netDur.Milliseconds(),
+			TotalDurationMs:   netDur.Milliseconds(),
+		})
 		if err != nil {
+			op.RecordFailure("prepare_mappings", "storage", "fribb.update_meta", diagnostics.ReasonDBError, resp.StatusCode)
 			return nil, fmt.Errorf("fribb: failed to update last_checked_at on 304: %w", err)
 		}
+		totalDur := time.Since(reqStart)
+		var cacheAge time.Duration
+		if !existingMeta.LastCheckedAt.IsZero() {
+			cacheAge = time.Since(existingMeta.LastCheckedAt)
+		}
+		op.RecordMappingOutcome(diagnostics.MappingNotModified, cacheAge, 0, 0, totalDur)
 		logging.Component("fribb").Info("Fribb mappings up to date", "entryCount", existingMeta.EntryCount, "notModified", true)
 
 		return &Result{
@@ -138,6 +200,21 @@ func (l *Loader) Sync(ctx context.Context) (*Result, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		reason := diagnostics.ReasonUpstreamHTTP5xx
+		if resp.StatusCode == http.StatusTooManyRequests {
+			reason = diagnostics.ReasonRateLimited
+		} else if resp.StatusCode < 500 {
+			reason = diagnostics.ReasonUpstreamHTTP4xx
+		}
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            "fribb",
+			Operation:         "fribb.fetch_dataset",
+			StatusCode:        resp.StatusCode,
+			NetworkDurationMs: netDur.Milliseconds(),
+			TotalDurationMs:   netDur.Milliseconds(),
+			Failed:            true,
+		})
+		op.RecordFailure("prepare_mappings", "fribb", "fribb.fetch_dataset", reason, resp.StatusCode)
 		return nil, &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 
@@ -145,22 +222,86 @@ func (l *Loader) Sync(ctx context.Context) (*Result, error) {
 	lastModified := resp.Header.Get("Last-Modified")
 
 	if err := l.initStagingTable(ctx); err != nil {
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            "fribb",
+			Operation:         "fribb.fetch_dataset",
+			StatusCode:        resp.StatusCode,
+			NetworkDurationMs: netDur.Milliseconds(),
+			TotalDurationMs:   netDur.Milliseconds(),
+		})
+		op.RecordFailure("prepare_mappings", "storage", "fribb.init_staging", diagnostics.ReasonDBError, resp.StatusCode)
 		return nil, err
 	}
 
-	count, err := l.loadStream(ctx, resp.Body)
+	cr := &countingReader{r: resp.Body}
+	streamStart := time.Now()
+	count, batches, dbWriteDur, err := l.loadStream(ctx, cr)
+	streamWallDur := time.Since(streamStart)
+	totalNetDur := netDur + cr.readDur
+	pureDecodeDur := max(streamWallDur-cr.readDur-dbWriteDur, 0)
+	httpTotalDur := totalNetDur + pureDecodeDur
 	if err != nil {
 		_ = l.clearStaging(ctx)
+		isDBErr := errors.Is(err, errStagingDB)
+		reason := diagnostics.ReasonInvalidResponse
+		target := "fribb"
+		failOp := "fribb.fetch_dataset"
+		switch {
+		case isDBErr:
+			reason = diagnostics.ReasonDBError
+			target = "storage"
+			failOp = "fribb.stage_batch"
+		case errors.Is(err, context.Canceled) || errors.Is(cr.readErr, context.Canceled):
+			reason = diagnostics.ReasonContextCanceled
+		case apperror.IsTimeout(err) || apperror.IsTimeout(cr.readErr):
+			reason = diagnostics.ReasonUpstreamTimeout
+		case cr.readErr != nil || apperror.IsTransport(err):
+			reason = diagnostics.ReasonUpstreamTransport
+		}
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            "fribb",
+			Operation:         "fribb.fetch_dataset",
+			StatusCode:        resp.StatusCode,
+			BytesRead:         cr.n,
+			NetworkDurationMs: totalNetDur.Milliseconds(),
+			DecodeDurationMs:  pureDecodeDur.Milliseconds(),
+			TotalDurationMs:   httpTotalDur.Milliseconds(),
+			Failed:            !isDBErr,
+		})
+		op.RecordFailure("prepare_mappings", target, failOp, reason, resp.StatusCode)
 		return nil, err
 	}
 	if count == 0 {
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            "fribb",
+			Operation:         "fribb.fetch_dataset",
+			StatusCode:        resp.StatusCode,
+			BytesRead:         cr.n,
+			NetworkDurationMs: totalNetDur.Milliseconds(),
+			DecodeDurationMs:  pureDecodeDur.Milliseconds(),
+			TotalDurationMs:   httpTotalDur.Milliseconds(),
+			Failed:            true,
+		})
+		op.RecordFailure("prepare_mappings", "fribb", "fribb.fetch_dataset", diagnostics.ReasonMappingEmptyDataset, resp.StatusCode)
 		return nil, ErrEmptyDataset
 	}
 
+	op.RecordDependencyCall(diagnostics.DependencyCall{
+		Target:            "fribb",
+		Operation:         "fribb.fetch_dataset",
+		StatusCode:        resp.StatusCode,
+		BytesRead:         cr.n,
+		NetworkDurationMs: totalNetDur.Milliseconds(),
+		DecodeDurationMs:  pureDecodeDur.Milliseconds(),
+		TotalDurationMs:   httpTotalDur.Milliseconds(),
+	})
 	if err := l.commitStagedDataset(ctx, etag, lastModified, count); err != nil {
 		_ = l.clearStaging(ctx)
+		op.RecordFailure("prepare_mappings", "storage", "fribb.commit_dataset", diagnostics.ReasonDBError, resp.StatusCode)
 		return nil, err
 	}
+	totalDur := time.Since(reqStart)
+	op.RecordMappingOutcome(diagnostics.MappingRefreshed, 0, batches, count, totalDur)
 	logging.Component("fribb").Log(ctx, logging.LevelTrace, "committed Fribb dataset", "entryCount", count, "etag", etag, "lastModified", lastModified)
 	logging.Component("fribb").Info("Fribb mappings refreshed", "entryCount", count, "notModified", false)
 
@@ -234,25 +375,27 @@ func (l *Loader) commitStagedDataset(ctx context.Context, etag, lastModified str
 }
 
 // loadStream deserializes the incoming JSON array stream and batch inserts rows into staging.
-func (l *Loader) loadStream(ctx context.Context, r io.Reader) (int, error) {
+func (l *Loader) loadStream(ctx context.Context, r io.Reader) (int, int, time.Duration, error) {
 	dec := json.NewDecoder(r)
 
 	t, err := dec.Token()
 	if err != nil {
-		return 0, fmt.Errorf("fribb: failed to read JSON opening token: %w", err)
+		return 0, 0, 0, fmt.Errorf("fribb: failed to read JSON opening token: %w", err)
 	}
 	delim, ok := t.(json.Delim)
 	if !ok || delim != '[' {
-		return 0, fmt.Errorf("fribb: expected JSON array delimiter '['")
+		return 0, 0, 0, fmt.Errorf("fribb: expected JSON array delimiter '['")
 	}
 
 	batch := make([]Entry, 0, l.batchSize)
 	totalInserted := 0
+	batches := 0
+	var dbWriteDur time.Duration
 
 	for dec.More() {
 		var raw rawEntry
 		if err := dec.Decode(&raw); err != nil {
-			return 0, fmt.Errorf("fribb: failed to decode JSON entry: %w", err)
+			return 0, batches, dbWriteDur, fmt.Errorf("fribb: failed to decode JSON entry: %w", err)
 		}
 
 		if raw.AnilistID == nil || *raw.AnilistID <= 0 {
@@ -275,39 +418,47 @@ func (l *Loader) loadStream(ctx context.Context, r io.Reader) (int, error) {
 
 		batch = append(batch, entry)
 		if len(batch) >= l.batchSize {
-			if err := l.insertStagingBatch(ctx, batch); err != nil {
-				return 0, err
+			writeStart := time.Now()
+			err := l.insertStagingBatch(ctx, batch)
+			dbWriteDur += time.Since(writeStart)
+			if err != nil {
+				return 0, batches, dbWriteDur, fmt.Errorf("%w: %w", errStagingDB, err)
 			}
+			batches++
 			totalInserted += len(batch)
 			batch = batch[:0]
 		}
 	}
 
 	if len(batch) > 0 {
-		if err := l.insertStagingBatch(ctx, batch); err != nil {
-			return 0, err
+		writeStart := time.Now()
+		err := l.insertStagingBatch(ctx, batch)
+		dbWriteDur += time.Since(writeStart)
+		if err != nil {
+			return 0, batches, dbWriteDur, fmt.Errorf("%w: %w", errStagingDB, err)
 		}
+		batches++
 		totalInserted += len(batch)
 	}
 
 	t, err = dec.Token()
 	if err != nil {
-		return 0, fmt.Errorf("fribb: failed to read JSON closing token: %w", err)
+		return 0, batches, dbWriteDur, fmt.Errorf("fribb: failed to read JSON closing token: %w", err)
 	}
 	delim, ok = t.(json.Delim)
 	if !ok || delim != ']' {
-		return 0, fmt.Errorf("fribb: expected JSON array closing delimiter ']'")
+		return 0, batches, dbWriteDur, fmt.Errorf("fribb: expected JSON array closing delimiter ']'")
 	}
 
 	t, err = dec.Token()
 	if err == nil {
-		return 0, fmt.Errorf("fribb: unexpected token %v after JSON array", t)
+		return 0, batches, dbWriteDur, fmt.Errorf("fribb: unexpected token %v after JSON array", t)
 	}
 	if err != io.EOF {
-		return 0, fmt.Errorf("fribb: unexpected data after JSON array: %w", err)
+		return 0, batches, dbWriteDur, fmt.Errorf("fribb: unexpected data after JSON array: %w", err)
 	}
 
-	return totalInserted, nil
+	return totalInserted, batches, dbWriteDur, nil
 }
 
 // insertStagingBatch commits a slice of entries inside a single database transaction into staging.

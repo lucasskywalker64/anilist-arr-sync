@@ -24,6 +24,10 @@ When working in a Git worktree, starting live dev servers, or running Windows in
 
 For booting a disposable built instance with local auth and driving the UI/API, see `.agents/skills/verify-anilist-arr-sync/SKILL.md`.
 
+### Diagnostics
+
+For tracing Sync Run Operations, inspecting live system statistics, reading durable 15-minute rollups, and running before/after A/B comparisons, see `docs/agents/diagnostics.md`.
+
 ### Local scratch notes
 
 Place any temporary local notes, plans, or scratch research in `docs/scratch/` (gitignored).

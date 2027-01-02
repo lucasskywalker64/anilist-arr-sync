@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/apperror"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 )
 
@@ -262,10 +264,45 @@ func (c *Client) newRequest(ctx context.Context, method, endpoint string, body a
 	return req, nil
 }
 
+func (c *Client) targetName() string {
+	switch strings.ToLower(strings.TrimSpace(c.serviceName)) {
+	case "sonarr":
+		return "sonarr"
+	case "radarr":
+		return "radarr"
+	default:
+		return "servarr"
+	}
+}
+
 func (c *Client) do(req *http.Request, target any) (int, error) {
+	return c.doNamed(req, "request", target)
+}
+
+func (c *Client) doNamed(req *http.Request, opSuffix string, target any) (int, error) {
+	svc := c.targetName()
+	opName := svc + "." + opSuffix
+	op := diagnostics.OperationFromContext(req.Context())
+	reqStart := time.Now()
+
 	// #nosec G704 -- requests target the administrator-configured Servarr base URL
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		netDur := time.Since(reqStart)
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            svc,
+			Operation:         opName,
+			NetworkDurationMs: netDur.Milliseconds(),
+			TotalDurationMs:   netDur.Milliseconds(),
+			Failed:            true,
+		})
+		reason := diagnostics.ReasonUpstreamTransport
+		if errors.Is(err, context.Canceled) {
+			reason = diagnostics.ReasonContextCanceled
+		} else if apperror.IsTimeout(err) {
+			reason = diagnostics.ReasonUpstreamTimeout
+		}
+		op.RecordFailure("dispatch", svc, opName, reason, 0)
 		return 0, fmt.Errorf("execute request: %w", err)
 	}
 	defer func() {
@@ -275,14 +312,61 @@ func (c *Client) do(req *http.Request, target any) (int, error) {
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if target != nil && resp.StatusCode != http.StatusNoContent {
-			if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
-				return resp.StatusCode, fmt.Errorf("decode response json: %w", err)
+			bodyBytes, readErr := io.ReadAll(resp.Body)
+			netDur := time.Since(reqStart)
+			if readErr != nil {
+				op.RecordDependencyCall(diagnostics.DependencyCall{
+					Target:            svc,
+					Operation:         opName,
+					StatusCode:        resp.StatusCode,
+					BytesRead:         int64(len(bodyBytes)),
+					NetworkDurationMs: netDur.Milliseconds(),
+					TotalDurationMs:   netDur.Milliseconds(),
+					Failed:            true,
+				})
+				reason := diagnostics.ReasonUpstreamTransport
+				if errors.Is(readErr, context.Canceled) {
+					reason = diagnostics.ReasonContextCanceled
+				} else if apperror.IsTimeout(readErr) {
+					reason = diagnostics.ReasonUpstreamTimeout
+				}
+				op.RecordFailure("dispatch", svc, opName, reason, resp.StatusCode)
+				return resp.StatusCode, fmt.Errorf("read response body: %w", readErr)
 			}
+			decStart := time.Now()
+			decErr := json.Unmarshal(bodyBytes, target)
+			decDur := time.Since(decStart)
+			op.RecordDependencyCall(diagnostics.DependencyCall{
+				Target:            svc,
+				Operation:         opName,
+				StatusCode:        resp.StatusCode,
+				BytesRead:         int64(len(bodyBytes)),
+				NetworkDurationMs: netDur.Milliseconds(),
+				DecodeDurationMs:  decDur.Milliseconds(),
+				TotalDurationMs:   (netDur + decDur).Milliseconds(),
+				Failed:            decErr != nil,
+			})
+			if decErr != nil {
+				op.RecordFailure("dispatch", svc, opName, diagnostics.ReasonInvalidResponse, resp.StatusCode)
+				return resp.StatusCode, fmt.Errorf("decode response json: %w", decErr)
+			}
+			return resp.StatusCode, nil
 		}
+		n, _ := io.Copy(io.Discard, resp.Body)
+		netDur := time.Since(reqStart)
+		op.RecordDependencyCall(diagnostics.DependencyCall{
+			Target:            svc,
+			Operation:         opName,
+			StatusCode:        resp.StatusCode,
+			BytesRead:         n,
+			NetworkDurationMs: netDur.Milliseconds(),
+			TotalDurationMs:   netDur.Milliseconds(),
+		})
 		return resp.StatusCode, nil
 	}
 
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	netDur := time.Since(reqStart)
 	bodyStr := strings.TrimSpace(string(bodyBytes))
 
 	apiErr := &APIError{
@@ -290,17 +374,38 @@ func (c *Client) do(req *http.Request, target any) (int, error) {
 		StatusCode: resp.StatusCode,
 		Message:    bodyStr,
 	}
+	reason := diagnostics.ReasonUpstreamHTTP5xx
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		apiErr.Cause = ErrNotFound
+		reason = diagnostics.ReasonUpstreamNotFound
 	case http.StatusConflict:
 		apiErr.Cause = ErrConflict
+		reason = diagnostics.ReasonUpstreamConflict
 	case http.StatusUnauthorized:
 		apiErr.Cause = ErrUnauthorized
+		reason = diagnostics.ReasonUpstreamUnauthorized
+	case http.StatusTooManyRequests:
+		reason = diagnostics.ReasonRateLimited
+		logging.Component("servarr").Warn("servarr API error", "method", req.Method, "endpoint", req.URL.Path, "status", resp.StatusCode)
 	default:
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		if resp.StatusCode < 500 {
+			reason = diagnostics.ReasonUpstreamHTTP4xx
+		} else {
 			logging.Component("servarr").Warn("servarr API error", "method", req.Method, "endpoint", req.URL.Path, "status", resp.StatusCode)
 		}
+	}
+	op.RecordDependencyCall(diagnostics.DependencyCall{
+		Target:            svc,
+		Operation:         opName,
+		StatusCode:        resp.StatusCode,
+		BytesRead:         int64(len(bodyBytes)),
+		NetworkDurationMs: netDur.Milliseconds(),
+		TotalDurationMs:   netDur.Milliseconds(),
+		Failed:            true,
+	})
+	if resp.StatusCode != http.StatusNotFound {
+		op.RecordFailure("dispatch", svc, opName, reason, resp.StatusCode)
 	}
 	return resp.StatusCode, apiErr
 }
@@ -313,7 +418,7 @@ func (c *Client) GetTags(ctx context.Context) ([]Tag, error) {
 	}
 
 	var tags []Tag
-	_, err = c.do(req, &tags)
+	_, err = c.doNamed(req, "get_tags", &tags)
 	if err != nil {
 		return nil, fmt.Errorf("get tags: %w", err)
 	}
@@ -329,7 +434,7 @@ func (c *Client) CreateTag(ctx context.Context, label string) (*Tag, error) {
 	}
 
 	var tag Tag
-	_, err = c.do(req, &tag)
+	_, err = c.doNamed(req, "create_tag", &tag)
 	if err != nil {
 		return nil, fmt.Errorf("create tag: %w", err)
 	}
@@ -359,13 +464,17 @@ func (c *Client) EnsureTag(ctx context.Context, label string) (int, error) {
 
 // ExecuteCommand dispatches an administrative or search command via POST /api/v3/command.
 func (c *Client) ExecuteCommand(ctx context.Context, body any) (*Command, error) {
+	return c.executeCommandNamed(ctx, "execute_command", body)
+}
+
+func (c *Client) executeCommandNamed(ctx context.Context, opSuffix string, body any) (*Command, error) {
 	req, err := c.newRequest(ctx, http.MethodPost, "/api/v3/command", body)
 	if err != nil {
 		return nil, err
 	}
 
 	var cmd Command
-	_, err = c.do(req, &cmd)
+	_, err = c.doNamed(req, opSuffix, &cmd)
 	if err != nil {
 		return nil, fmt.Errorf("execute command: %w", err)
 	}

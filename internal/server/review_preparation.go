@@ -104,8 +104,13 @@ func (s *Server) reviewWork(timeout time.Duration) (context.Context, context.Can
 		return nil, nil, false
 	}
 	s.work.Add(1)
+	s.inFlightReviewPreps.Add(1)
 	ctx, cancel := context.WithTimeout(s.workCtx, timeout)
-	return ctx, func() { cancel(); s.work.Done() }, true
+	return ctx, func() {
+		cancel()
+		s.inFlightReviewPreps.Add(-1)
+		s.work.Done()
+	}, true
 }
 
 func (s *Server) handleReviewMovieLookup(w http.ResponseWriter, r *http.Request) {

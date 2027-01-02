@@ -74,9 +74,16 @@ func (s *Server) handleListLogEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClearLogEvents(w http.ResponseWriter, r *http.Request) {
-	if s.logManager != nil && s.logManager.Events() != nil {
-		if err := s.logManager.Events().Clear(r.Context()); err != nil {
+	if s.logManager != nil {
+		if err := s.logManager.ClearAll(r.Context()); err != nil {
 			logging.Component("server").Error("clear operational events failed", "err", err)
+			s.writeJSONError(w, http.StatusInternalServerError, "failed to clear events")
+			return
+		}
+	}
+	if s.diag != nil && (s.logManager == nil || s.diag != s.logManager.Diagnostics()) {
+		if err := s.diag.Clear(r.Context()); err != nil {
+			logging.Component("server").Error("clear diagnostics failed", "err", err)
 			s.writeJSONError(w, http.StatusInternalServerError, "failed to clear events")
 			return
 		}
