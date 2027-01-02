@@ -26,7 +26,11 @@ func TestProbeDiagnosticsInMemoryBusyAndCanceled(t *testing.T) {
 			return nil
 		})
 	}()
-	<-writeHeld
+	select {
+	case <-writeHeld:
+	case err := <-writeDone:
+		t.Fatalf("background write failed before holding lock: %v", err)
+	}
 
 	t.Run("deadline_exceeded_degrades_as_db_busy", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)

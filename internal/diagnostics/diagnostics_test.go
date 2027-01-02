@@ -587,6 +587,136 @@ func TestSyncRollupsAndIntervalCountsExcludeSkippedOperations(t *testing.T) {
 	}
 }
 
+func TestFinishFollowedImmediatelyByReadWithoutManualFlush(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "logs.db"), StoreConfig{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rec := NewRecorder(store, WithRollupInterval(0))
+	rec.SetBuildIdentity("raw-inst", "v1.2.0", "abc")
+	defer func() { _ = rec.Close(context.Background()) }()
+
+	for range 10 {
+		_, op := rec.StartOperation(context.Background(), OperationStartParams{
+			Kind:    OperationKindSync,
+			Trigger: "MANUAL_WEB",
+		})
+		op.RecordPhase("admission", OutcomeSuccess, "", time.Millisecond, nil)
+		op.Finish(OutcomeSuccess, "")
+
+		// Immediately read with NO manual rec.Flush call.
+		detail, err := rec.GetOperation(context.Background(), op.ID())
+		if err != nil {
+			t.Fatalf("GetOperation immediately after Finish failed: %v", err)
+		}
+		if detail.State != OperationStateFinished || detail.Outcome != OutcomeSuccess || detail.Coverage != CoverageComplete {
+			t.Fatalf("expected finished/success/complete immediately after Finish, got state=%s outcome=%s coverage=%s events=%d",
+				detail.State, detail.Outcome, detail.Coverage, len(detail.Events))
+		}
+
+		page, err := rec.ListOperations(context.Background(), OperationsQuery{Limit: 1})
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("ListOperations immediately after Finish failed: %+v err=%v", page, err)
+		}
+		got := page.Items[0]
+		if got.OperationID != op.ID() || got.State != OperationStateFinished || got.Outcome != OutcomeSuccess || got.Coverage != CoverageComplete {
+			t.Fatalf("unexpected ListOperations summary immediately after Finish: %+v", got)
+		}
+	}
+}
+
+func TestInjectedClockUsedAcrossBootRollupsOperationsAndEvents(t *testing.T) {
+	var clockMu sync.Mutex
+	current := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return current
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		current = current.Add(d)
+		clockMu.Unlock()
+	}
+
+	store, err := OpenStore(filepath.Join(t.TempDir(), "logs.db"), StoreConfig{NowFunc: nowFn})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rec := NewRecorder(store, WithRollupInterval(0), WithNowFunc(nowFn))
+	rec.SetBuildIdentity("clock-inst", "v1.2.0", "abc")
+	defer func() { _ = rec.Close(context.Background()) }()
+
+	t0 := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if !rec.bootTime.Equal(t0) {
+		t.Fatalf("expected bootTime=%s, got %s", t0, rec.bootTime)
+	}
+
+	_, op := rec.StartOperation(context.Background(), OperationStartParams{
+		Kind:    OperationKindSync,
+		Trigger: "CLI",
+	})
+	advance(2 * time.Second)
+	op.RecordPhase("fetch_anilist", OutcomeSuccess, "", 2*time.Second, nil)
+
+	// Verify liveDetail uses the injected clock for in-flight duration.
+	live, err := rec.GetOperation(context.Background(), op.ID())
+	if err != nil {
+		t.Fatalf("GetOperation live: %v", err)
+	}
+	if live.DurationMs != 2000 {
+		t.Fatalf("expected live DurationMs=2000 from injected clock, got %d", live.DurationMs)
+	}
+
+	advance(3 * time.Second)
+	op.Finish(OutcomeSuccess, "")
+
+	detail, err := rec.GetOperation(context.Background(), op.ID())
+	if err != nil {
+		t.Fatalf("GetOperation finished: %v", err)
+	}
+	wantStart := formatTimestamp(t0)
+	wantPhase := formatTimestamp(t0.Add(2 * time.Second))
+	wantEnd := formatTimestamp(t0.Add(5 * time.Second))
+
+	if detail.StartedAt != wantStart || detail.FinishedAt != wantEnd || detail.DurationMs != 5000 {
+		t.Fatalf("expected startedAt=%s finishedAt=%s durationMs=5000, got startedAt=%s finishedAt=%s durationMs=%d",
+			wantStart, wantEnd, detail.StartedAt, detail.FinishedAt, detail.DurationMs)
+	}
+	if len(detail.Events) != 3 {
+		t.Fatalf("expected 3 events, got %d: %+v", len(detail.Events), detail.Events)
+	}
+	if detail.Events[0].Timestamp != wantStart || detail.Events[1].Timestamp != wantPhase || detail.Events[2].Timestamp != wantEnd {
+		t.Fatalf("event timestamps did not follow injected clock: %+v", detail.Events)
+	}
+
+	if err := rec.FlushRollup(context.Background(), false); err != nil {
+		t.Fatalf("FlushRollup: %v", err)
+	}
+	hist, err := rec.ListHistory(context.Background(), HistoryQuery{Limit: 5})
+	if err != nil || len(hist.Items) != 1 {
+		t.Fatalf("ListHistory: %+v err=%v", hist, err)
+	}
+	bucket := hist.Items[0]
+	if bucket.BucketStart != wantStart || bucket.BucketEnd != wantEnd {
+		t.Fatalf("expected rollup bucketStart=%s bucketEnd=%s, got start=%s end=%s",
+			wantStart, wantEnd, bucket.BucketStart, bucket.BucketEnd)
+	}
+	if bucket.Gauges.UptimeSeconds != 5 {
+		t.Fatalf("expected rollup uptimeSeconds=5, got %d", bucket.Gauges.UptimeSeconds)
+	}
+
+	snap := rec.Snapshot(context.Background())
+	if snap.GeneratedAt != wantEnd || snap.UptimeSeconds != 5 {
+		t.Fatalf("expected snapshot generatedAt=%s uptimeSeconds=5, got generatedAt=%s uptimeSeconds=%d",
+			wantEnd, snap.GeneratedAt, snap.UptimeSeconds)
+	}
+}
+
 func BenchmarkOperationCaptureEnabled(b *testing.B) {
 	store, err := OpenStore(":memory:", StoreConfig{})
 	if err != nil {

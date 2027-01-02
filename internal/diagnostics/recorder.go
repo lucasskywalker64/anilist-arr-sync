@@ -161,13 +161,13 @@ func NewRecorder(store *Store, opts ...RecorderOption) *Recorder {
 		maxFailureDetails: DefaultMaxFailureDetails,
 		maxTrackedRoutes:  DefaultMaxTrackedRoutes,
 		nowFn:             time.Now,
-		bootTime:          time.Now(),
 		activeOps:         make(map[string]*OperationTracker),
 	}
 	for _, opt := range opts {
 		opt(r)
 	}
-	r.metrics = newSystemMetrics(r.maxTrackedRoutes)
+	r.bootTime = r.nowFn()
+	r.metrics = newSystemMetrics(r.maxTrackedRoutes, r.nowFn().UTC())
 	r.queue = make(chan writeItem, r.queueCap)
 	r.cmdCh = make(chan controlCmd, 8)
 	r.stopCh = make(chan struct{})
@@ -318,18 +318,21 @@ func (r *Recorder) enqueueEvent(opID string, ev OperationEvent) bool {
 }
 
 func (r *Recorder) finishOperation(opID string, rec operationRecord) {
-	r.activeMu.Lock()
-	delete(r.activeOps, opID)
-	r.activeMu.Unlock()
-
 	if r.metrics != nil && rec.Kind == OperationKindSync && rec.Outcome != OutcomeSkipped {
 		r.metrics.recordSyncCompleted(rec.Outcome == OutcomeFailed)
 	}
+	// Enqueue the terminal upsert BEFORE removing opID from activeOps so any reader
+	// observing opID absent from activeOps is guaranteed to see the terminal upsert
+	// once Flush drains the queue.
 	r.enqueue(writeItem{
 		kind: writeItemOpUpsert,
 		opID: opID,
 		op:   rec,
 	})
+
+	r.activeMu.Lock()
+	delete(r.activeOps, opID)
+	r.activeMu.Unlock()
 }
 
 func (r *Recorder) enqueue(item writeItem) bool {
@@ -755,13 +758,21 @@ func (r *Recorder) ListOperations(ctx context.Context, q OperationsQuery) (Opera
 	if r == nil || r.noop || r.store == nil || !r.store.Available() {
 		return OperationsPage{}, ErrStoreUnavailable
 	}
-	instID, _, _ := r.identity()
+	// Snapshot activeOps BEFORE flushing so any operation that leaves activeOps
+	// before this snapshot already has its terminal upsert queued for Flush.
 	r.activeMu.RLock()
 	activeCopy := make(map[string]*OperationTracker, len(r.activeOps))
 	for k, v := range r.activeOps {
 		activeCopy[k] = v
 	}
 	r.activeMu.RUnlock()
+	if err := r.Flush(ctx); err != nil && ctx.Err() != nil {
+		return OperationsPage{}, ctx.Err()
+	}
+	if !r.store.Available() {
+		return OperationsPage{}, ErrStoreUnavailable
+	}
+	instID, _, _ := r.identity()
 	return r.store.ListOperations(ctx, q, instID, activeCopy)
 }
 
@@ -770,10 +781,18 @@ func (r *Recorder) GetOperation(ctx context.Context, operationID string) (Operat
 	if r == nil || r.noop || r.store == nil || !r.store.Available() {
 		return OperationDetail{}, ErrStoreUnavailable
 	}
-	instID, _, _ := r.identity()
+	// Snapshot activeOps BEFORE flushing so if active is nil, any terminal upsert
+	// enqueued before Finish deleted opID is already in r.queue and drained by Flush.
 	r.activeMu.RLock()
 	active := r.activeOps[operationID]
 	r.activeMu.RUnlock()
+	if err := r.Flush(ctx); err != nil && ctx.Err() != nil {
+		return OperationDetail{}, ctx.Err()
+	}
+	if !r.store.Available() {
+		return OperationDetail{}, ErrStoreUnavailable
+	}
+	instID, _, _ := r.identity()
 	return r.store.GetOperation(ctx, operationID, instID, active)
 }
 

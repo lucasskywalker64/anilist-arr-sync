@@ -84,9 +84,14 @@ type systemMetrics struct {
 	ivSyncFailed      int64
 }
 
-func newSystemMetrics(maxRoutes int) *systemMetrics {
+func newSystemMetrics(maxRoutes int, intervalStart time.Time) *systemMetrics {
 	if maxRoutes <= 0 {
 		maxRoutes = DefaultMaxTrackedRoutes
+	}
+	if intervalStart.IsZero() {
+		intervalStart = time.Now().UTC()
+	} else {
+		intervalStart = intervalStart.UTC()
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -95,7 +100,7 @@ func newSystemMetrics(maxRoutes int) *systemMetrics {
 		routes:               make(map[string]*routeBucket),
 		schedulerTasks:       make(map[string]*SchedulerTaskMetrics),
 		notifications:        make(map[string]*notificationBucket),
-		intervalStart:        time.Now().UTC(),
+		intervalStart:        intervalStart,
 		lastRuntimeAlloc:     ms.TotalAlloc,
 		lastRuntimeNumGC:     ms.NumGC,
 		lastRuntimeGCPauseNs: ms.PauseTotalNs,

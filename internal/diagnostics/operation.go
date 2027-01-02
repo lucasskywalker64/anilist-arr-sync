@@ -110,10 +110,17 @@ func (o *OperationTracker) SetDryRun(dryRun bool) {
 	o.mu.Unlock()
 }
 
+func (o *OperationTracker) now() time.Time {
+	if o != nil && o.recorder != nil && o.recorder.nowFn != nil {
+		return o.recorder.nowFn()
+	}
+	return time.Now()
+}
+
 func (o *OperationTracker) appendEvent(ev OperationEvent) {
 	ev.Sequence = o.nextSeq.Add(1)
 	if ev.Timestamp == "" {
-		ev.Timestamp = formatTimestamp(time.Now())
+		ev.Timestamp = formatTimestamp(o.now())
 	}
 	o.mu.Lock()
 	if len(o.events) < 256 {
@@ -510,7 +517,7 @@ func (o *OperationTracker) Finish(outcome, reasonCode string) {
 		return
 	}
 	o.finished = true
-	now := time.Now()
+	now := o.now()
 	o.finishedAt = now.UTC()
 	o.durationMs = max(now.Sub(o.startMono).Milliseconds(), 0)
 	if outcome == "" {
@@ -661,7 +668,7 @@ func (o *OperationTracker) liveDetail() OperationDetail {
 		Version:            o.version,
 		Commit:             o.commit,
 		StartedAt:          formatTimestamp(o.startedAt),
-		DurationMs:         max(time.Since(o.startMono).Milliseconds(), 0),
+		DurationMs:         max(o.now().Sub(o.startMono).Milliseconds(), 0),
 		Outcome:            o.outcome,
 		ReasonCode:         o.reasonCode,
 		HistoryPersistence: o.historyPersistence,

@@ -253,7 +253,10 @@ func (o *Orchestrator) Sync(ctx context.Context, trigger TriggerType) (*SyncRepo
 	if err := o.acquireSync(ctx, trigger); err != nil {
 		return nil, err
 	}
-	diagnostics.OperationFromContext(ctx).RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
+	if op := diagnostics.OperationFromContext(ctx); op != nil {
+		o.activeOpID.Store(op.ID())
+		op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
+	}
 	return o.runSync(ctx, trigger, false)
 }
 
@@ -278,7 +281,10 @@ func (o *Orchestrator) startSync(ctx context.Context, trigger TriggerType, dryRu
 	if err := o.acquireSync(ctx, trigger); err != nil {
 		return nil, err
 	}
-	diagnostics.OperationFromContext(ctx).RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
+	if op := diagnostics.OperationFromContext(ctx); op != nil {
+		o.activeOpID.Store(op.ID())
+		op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
+	}
 	result := make(chan SyncResult, 1)
 	go func() {
 		defer close(result)

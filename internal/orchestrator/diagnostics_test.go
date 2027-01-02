@@ -555,3 +555,48 @@ func TestDiagnostics_ReviewBlockedSonarrItemRecordsReviewBlocked(t *testing.T) {
 		t.Fatalf("expected skippedReviewBlocked=1 skippedTargetUnconfigured=0, got %+v", detail.Stats.Decisions)
 	}
 }
+
+func TestDiagnostics_StartSyncExposesActiveOperationIDBeforeWorkerRuns(t *testing.T) {
+	db := setupDiagTestDB(t)
+	_, rec := setupDiagnosticsRecorder(t)
+	db.SetDiagnostics(rec)
+
+	alSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`))
+	}))
+	defer alSrv.Close()
+
+	cfg := config.NewDefault()
+	cfg.AniListUsername = "active-id-user"
+	orch := New(db, cfg, anilist.NewClient(alSrv.URL), nil, nil)
+	orch.SetDiagnostics(rec)
+
+	opCtx, op := rec.StartOperation(context.Background(), diagnostics.OperationStartParams{
+		Kind:    diagnostics.OperationKindSync,
+		Trigger: string(TriggerManualWeb),
+	})
+
+	// Hold stateMu across StartSync so the worker goroutine is paused at snapshot() before
+	// executing runSync, proving startSync stored activeOpID prior to launching the worker.
+	orch.stateMu.Lock()
+	resCh, err := orch.StartSync(opCtx, TriggerManualWeb)
+	if err != nil {
+		orch.stateMu.Unlock()
+		t.Fatalf("StartSync: %v", err)
+	}
+	gotID := orch.ActiveOperationID()
+	orch.stateMu.Unlock()
+
+	if gotID != op.ID() {
+		t.Fatalf("expected ActiveOperationID() == %q immediately after StartSync, got %q", op.ID(), gotID)
+	}
+
+	res := <-resCh
+	if res.Err != nil {
+		t.Fatalf("sync err: %v", res.Err)
+	}
+	if afterID := orch.ActiveOperationID(); afterID != "" {
+		t.Fatalf("expected ActiveOperationID() cleared after sync completion, got %q", afterID)
+	}
+}
