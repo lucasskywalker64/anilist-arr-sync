@@ -164,7 +164,9 @@ func TestSchedulerDiagnosticsDelayedTickRecordsNonZeroDrift(t *testing.T) {
 	defer s.Stop()
 
 	// Schedule the first sync tick 15ms out while holding s.mu for 75ms so tick handling is delayed by ~60ms.
+	// Setting initial=true ensures loop() resets the ticker back to t.interval (1h) on tick 1 so no 15ms follow-ups fire.
 	s.mu.Lock()
+	s.tasks[0].initial = true
 	s.tasks[0].status.Next = time.Now().Add(15 * time.Millisecond)
 	s.tasks[0].ticker.Reset(15 * time.Millisecond)
 	time.Sleep(75 * time.Millisecond)
@@ -181,6 +183,9 @@ func TestSchedulerDiagnosticsDelayedTickRecordsNonZeroDrift(t *testing.T) {
 	}
 	if syncMetrics.Runs < 1 {
 		t.Fatalf("expected >= 1 completed sync run, got %+v", syncMetrics)
+	}
+	if syncMetrics.OverlapSkips != 0 {
+		t.Fatalf("expected 0 overlap skips after resetting ticker to full interval, got %+v", syncMetrics)
 	}
 	if syncMetrics.LastDriftMs < 35 {
 		t.Fatalf("expected delayed tick handling to record LastDriftMs >= 35, got %+v", syncMetrics)
