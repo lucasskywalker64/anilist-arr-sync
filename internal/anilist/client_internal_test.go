@@ -170,7 +170,7 @@ func TestDefaultClientPacingAndDynamicAdaptation(t *testing.T) {
 	for _, tc := range cases {
 		h := http.Header{}
 		h.Set("X-RateLimit-Limit", tc.header)
-		c.observeRateLimitHeaders(h, http.StatusOK)
+		c.observeRateLimitHeaders(t.Context(), h, http.StatusOK)
 		want := time.Minute / time.Duration(tc.wantRPM)
 		if got := limiterInterval(c.rateLimiter); got != want {
 			t.Errorf("X-RateLimit-Limit=%s: interval = %v, want %v (%d RPM)", tc.header, got, want, tc.wantRPM)
@@ -181,7 +181,7 @@ func TestDefaultClientPacingAndDynamicAdaptation(t *testing.T) {
 	fixed := NewClient("", WithRateLimit(600))
 	h := http.Header{}
 	h.Set("X-RateLimit-Limit", "30")
-	fixed.observeRateLimitHeaders(h, http.StatusOK)
+	fixed.observeRateLimitHeaders(t.Context(), h, http.StatusOK)
 	if got := limiterInterval(fixed.rateLimiter); got != time.Minute/600 {
 		t.Fatalf("explicit WithRateLimit interval changed to %v, want %v", got, time.Minute/600)
 	}
@@ -192,7 +192,7 @@ func TestObserveRemainingZeroWithoutResetAppliesBoundedCooldown(t *testing.T) {
 	before := time.Now()
 	h := http.Header{}
 	h.Set("X-RateLimit-Remaining", "0")
-	c.observeRateLimitHeaders(h, http.StatusOK)
+	c.observeRateLimitHeaders(t.Context(), h, http.StatusOK)
 
 	c.rateLimiter.mu.Lock()
 	blockedUntil := c.rateLimiter.blockedUntil
@@ -212,7 +212,7 @@ func TestObserveRemainingZeroWithoutResetAppliesBoundedCooldown(t *testing.T) {
 	h2 := http.Header{}
 	h2.Set("X-RateLimit-Remaining", "0")
 	h2.Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(-2*time.Second).Unix(), 10))
-	c2.observeRateLimitHeaders(h2, http.StatusOK)
+	c2.observeRateLimitHeaders(t.Context(), h2, http.StatusOK)
 	c2.rateLimiter.mu.Lock()
 	c2Blocked := c2.rateLimiter.blockedUntil
 	c2.rateLimiter.mu.Unlock()

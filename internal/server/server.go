@@ -17,11 +17,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
@@ -73,6 +75,8 @@ type Server struct {
 	prepareBackupSettings  func(current, next config.Config) (func(), error)
 	prepareLoggingSettings func(current, next config.Config) (func(), error)
 	logManager             *logging.Manager
+	diag                   *diagnostics.Recorder
+	inFlightReviewPreps    atomic.Int64
 
 	httpServer  *http.Server
 	httpsServer *http.Server
@@ -125,6 +129,45 @@ func (s *Server) SetLoggingSettingsPreparation(prepare func(current, next config
 // SetLogManager attaches the runtime logging manager for Events, Log Files, and HTTP server error logs.
 func (s *Server) SetLogManager(mgr *logging.Manager) {
 	s.logManager = mgr
+	if mgr != nil && s.diag == nil {
+		s.diag = mgr.Diagnostics()
+	}
+}
+
+// SetDiagnostics attaches a diagnostics recorder directly (primarily for tests).
+func (s *Server) SetDiagnostics(rec *diagnostics.Recorder) {
+	s.diag = rec
+}
+
+func (s *Server) diagnosticsRecorder() *diagnostics.Recorder {
+	if s == nil {
+		return nil
+	}
+	if s.diag != nil {
+		return s.diag
+	}
+	if s.logManager != nil {
+		return s.logManager.Diagnostics()
+	}
+	return nil
+}
+
+// ProbeDiagnostics returns live HTTP session counts and active background server work.
+func (s *Server) ProbeDiagnostics() diagnostics.ServerProbeResult {
+	activeSync := false
+	activeOpID := ""
+	if s.orch != nil {
+		activeSync = s.orch.IsSyncing()
+		activeOpID = s.orch.ActiveOperationID()
+	}
+	return diagnostics.ServerProbeResult{
+		ActiveSessions: s.sessions.ActiveLen(),
+		ActiveWork: diagnostics.ActiveWorkSnapshot{
+			ActiveSync:                 activeSync,
+			ActiveSyncOperationID:      activeOpID,
+			InFlightReviewPreparations: int(s.inFlightReviewPreps.Load()),
+		},
+	}
 }
 
 // NewServer creates a new Server instance.
@@ -352,13 +395,25 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 
-	var h http.Handler = mux
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pattern := mux.Handler(r)
+		switch {
+		case pattern == "" || (pattern == "/" && (strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/logfile" || strings.HasPrefix(r.URL.Path, "/logfile/"))):
+			setRoutePattern(r.Context(), diagnostics.RouteUnmatched)
+		case pattern == "/":
+			setRoutePattern(r.Context(), diagnostics.RouteSPA)
+		default:
+			setRoutePattern(r.Context(), pattern)
+		}
+		mux.ServeHTTP(w, r)
+	})
 
 	// Subpath prefix routing if cleanURLBase is specified
 	if s.cleanURLBase != "" {
 		subMux := http.NewServeMux()
-		subMux.Handle(s.cleanURLBase+"/", http.StripPrefix(s.cleanURLBase, mux))
+		subMux.Handle(s.cleanURLBase+"/", http.StripPrefix(s.cleanURLBase, h))
 		subMux.HandleFunc(s.cleanURLBase, func(w http.ResponseWriter, r *http.Request) {
+			setRoutePattern(r.Context(), diagnostics.RouteSPA)
 			http.Redirect(w, r, s.cleanURLBase+"/", http.StatusMovedPermanently)
 		})
 		h = subMux
@@ -553,6 +608,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/logs/events", s.handleClearLogEvents)
 	mux.HandleFunc("GET /api/v1/logs/files", s.handleListLogFiles)
 	mux.HandleFunc("GET /logfile/{filename}", s.handleServeLogFile)
+
+	mux.HandleFunc("GET /api/v1/diagnostics/operations", s.handleDiagnosticsOperations)
+	mux.HandleFunc("GET /api/v1/diagnostics/operations/{operationId}", s.handleDiagnosticsOperationDetail)
+	mux.HandleFunc("GET /api/v1/diagnostics/snapshot", s.handleDiagnosticsSnapshot)
+	mux.HandleFunc("GET /api/v1/diagnostics/history", s.handleDiagnosticsHistory)
 
 	// Web SPA and static assets
 	mux.HandleFunc("/", s.handleSPA)

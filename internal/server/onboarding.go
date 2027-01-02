@@ -231,6 +231,7 @@ func (s *Server) handleGetServarrOptions(w http.ResponseWriter, r *http.Request)
 		now.Sub(slot.cached.fetchedAt) < servarrOptionsCacheTTL {
 		cachedOptions := slot.cached.options
 		s.servarrOptionsMu.Unlock()
+		s.diagnosticsRecorder().RecordServerCache("servarrOptions", "hit")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(cachedOptions)
 		return
@@ -238,6 +239,11 @@ func (s *Server) handleGetServarrOptions(w http.ResponseWriter, r *http.Request)
 	slot.nextSeq++
 	reqSeq := slot.nextSeq
 	s.servarrOptionsMu.Unlock()
+	if refresh {
+		s.diagnosticsRecorder().RecordServerCache("servarrOptions", "refresh")
+	} else {
+		s.diagnosticsRecorder().RecordServerCache("servarrOptions", "miss")
+	}
 
 	options, err := s.fetchServarrOptions(r.Context(), app, baseURL, key)
 	if err != nil {

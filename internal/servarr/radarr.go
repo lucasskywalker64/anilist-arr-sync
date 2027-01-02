@@ -62,7 +62,7 @@ func (c *RadarrClient) LookupMovieMetadata(ctx context.Context, tmdbID int) (*Mo
 		return nil, err
 	}
 	var movie Movie
-	_, err = c.do(req, &movie)
+	_, err = c.doNamed(req, "lookup_metadata", &movie)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +91,7 @@ func (c *RadarrClient) LookupMovieByTMDBID(ctx context.Context, tmdbID int) (*Mo
 	}
 
 	var movies []Movie
-	_, err = c.do(req, &movies)
+	_, err = c.doNamed(req, "lookup_movie", &movies)
 	if err != nil {
 		return nil, fmt.Errorf("lookup library movie tmdb id %d: %w", tmdbID, err)
 	}
@@ -114,7 +114,7 @@ func (c *RadarrClient) GetAllMovies(ctx context.Context) ([]Movie, error) {
 	}
 
 	var movies []Movie
-	_, err = c.do(req, &movies)
+	_, err = c.doNamed(req, "list_movies", &movies)
 	if err != nil {
 		return nil, fmt.Errorf("list radarr movies: %w", err)
 	}
@@ -130,7 +130,7 @@ func (c *RadarrClient) AddMovie(ctx context.Context, req AddMovieRequest) (*Movi
 	}
 
 	var created Movie
-	_, err = c.do(httpReq, &created)
+	_, err = c.doNamed(httpReq, "add_movie", &created)
 	if err != nil {
 		return nil, fmt.Errorf("add movie %q (tmdb %d): %w", req.Title, req.TMDBID, err)
 	}
@@ -149,7 +149,7 @@ func (c *RadarrClient) SearchMovies(ctx context.Context, movieIDs ...int) (*Comm
 		"movieIds": movieIDs,
 	}
 
-	return c.ExecuteCommand(ctx, payload)
+	return c.executeCommandNamed(ctx, "search_movies", payload)
 }
 
 // GetMovieByID retrieves a movie by its internal Radarr ID.
@@ -161,7 +161,7 @@ func (c *RadarrClient) GetMovieByID(ctx context.Context, id int) (*Movie, error)
 	}
 
 	var movie Movie
-	_, err = c.do(req, &movie)
+	_, err = c.doNamed(req, "get_movie", &movie)
 	if err != nil {
 		return nil, fmt.Errorf("get movie %d: %w", id, err)
 	}
@@ -181,7 +181,7 @@ func (c *RadarrClient) UpdateMovie(ctx context.Context, movie *Movie) (*Movie, e
 	}
 
 	var updated Movie
-	_, err = c.do(req, &updated)
+	_, err = c.doNamed(req, "update_movie", &updated)
 	if err != nil {
 		return nil, fmt.Errorf("update movie %d: %w", movie.ID, err)
 	}
@@ -198,7 +198,7 @@ func (c *RadarrClient) DeleteMovieFile(ctx context.Context, movieFileID int) (bo
 		return false, err
 	}
 
-	_, err = c.do(req, nil)
+	_, err = c.doNamed(req, "delete_movie_file", nil)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return false, nil

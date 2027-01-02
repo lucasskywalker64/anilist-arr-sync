@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/storage"
 )
@@ -19,16 +20,40 @@ const csrfCookieName = "anilist_sync_csrf"
 
 type contextKey string
 
-const userContextKey = contextKey("user")
+const (
+	userContextKey         = contextKey("user")
+	routePatternContextKey = contextKey("route_pattern")
+)
+
+type routePatternHolder struct {
+	pattern string
+}
+
+func setRoutePattern(ctx context.Context, pattern string) {
+	if h, ok := ctx.Value(routePatternContextKey).(*routePatternHolder); ok && h != nil && h.pattern == "" {
+		h.pattern = pattern
+	}
+}
+
+func isDiagnosticsPath(path string) bool {
+	return path == "/api/v1/diagnostics" || strings.HasPrefix(path, "/api/v1/diagnostics/")
+}
 
 type statusResponseWriter struct {
 	http.ResponseWriter
-	status int
+	status       int
+	bytesWritten int64
 }
 
 func (w *statusResponseWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.bytesWritten += int64(n)
+	return n, err
 }
 
 func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
@@ -45,8 +70,22 @@ func clientIPString(ip net.IP) string {
 func (s *Server) requestLoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		requestID := diagnostics.NewID()
+		holder := &routePatternHolder{}
+		ctx := diagnostics.WithRequestID(r.Context(), requestID)
+		ctx = context.WithValue(ctx, routePatternContextKey, holder)
+		r = r.WithContext(ctx)
+
+		w.Header().Set("X-Request-Id", requestID)
 		sw := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
+
+		duration := time.Since(start)
+		routeLabel := holder.pattern
+		if routeLabel == "" {
+			routeLabel = diagnostics.RouteUnmatched
+		}
+		s.diagnosticsRecorder().RecordHTTPRequest(routeLabel, sw.status, duration, sw.bytesWritten)
 
 		path := r.URL.Path
 		cleanBase := s.getCleanURLBase()
@@ -64,11 +103,40 @@ func (s *Server) requestLoggingMiddleware(next http.Handler) http.Handler {
 				"method", r.Method,
 				"path", logging.RedactPath(r.URL.Path),
 				"status", sw.status,
-				"durationMs", time.Since(start).Milliseconds(),
+				"durationMs", duration.Milliseconds(),
 				"clientIp", clientIPString(s.getClientIP(r)),
 			)
 		}
 	})
+}
+
+func (s *Server) validateFormsSession(r *http.Request) (string, bool) {
+	if s.sessions == nil {
+		return "", false
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return "", false
+	}
+	return s.sessions.Validate(cookie.Value)
+}
+
+func (s *Server) validateBasicCredentials(r *http.Request) (string, bool) {
+	if s.db == nil {
+		return "", false
+	}
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return "", false
+	}
+	var storedHash string
+	err := s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
+		return q.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE username = ?;", user).Scan(&storedHash)
+	})
+	if err == nil && CheckPassword(pass, storedHash) {
+		return user, true
+	}
+	return "", false
 }
 
 // authMiddleware handles user authentication across Forms, Basic, and Local LAN bypass.
@@ -89,12 +157,69 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		logger := logging.Component("server")
 		safePath := logging.RedactPath(path)
+		diagRec := s.diagnosticsRecorder()
+
+		// Strict operator-credential enforcement for /api/v1/diagnostics/*:
+		// Always accept valid X-Api-Key; when auth is enabled, also accept only the configured
+		// interactive method (Forms session cookie or Basic credentials). Never allow anonymous
+		// or trusted-LAN bypass access.
+		if isDiagnosticsPath(path) {
+			w.Header().Set("Cache-Control", "no-store")
+			reqAPIKey := r.Header.Get("X-Api-Key")
+			apiKey := s.getAPIKey()
+			if reqAPIKey != "" && apiKey != "" && subtle.ConstantTimeCompare([]byte(reqAPIKey), []byte(apiKey)) == 1 {
+				diagRec.RecordAuth(diagnostics.AuthMethodAPIKey)
+				logger.Log(r.Context(), logging.LevelTrace, "diagnostics auth allowed via api key", "path", safePath)
+				ctx := context.WithValue(r.Context(), userContextKey, "apikey_user")
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+
+			authRequired := s.getAuthRequired()
+			authMethod := s.getAuthMethod()
+			if authRequired != "Disabled" {
+				if authMethod == "Forms" {
+					if username, ok := s.validateFormsSession(r); ok {
+						diagRec.RecordAuth(diagnostics.AuthMethodForms)
+						logger.Log(r.Context(), logging.LevelTrace, "diagnostics auth allowed via session cookie", "path", safePath)
+						ctx := context.WithValue(r.Context(), userContextKey, username)
+						next.ServeHTTP(w, r.WithContext(ctx))
+						return
+					}
+				}
+				if authMethod == "Basic" {
+					if user, ok := s.validateBasicCredentials(r); ok {
+						diagRec.RecordAuth(diagnostics.AuthMethodBasic)
+						logger.Log(r.Context(), logging.LevelTrace, "diagnostics auth allowed via basic auth", "path", safePath)
+						ctx := context.WithValue(r.Context(), userContextKey, user)
+						next.ServeHTTP(w, r.WithContext(ctx))
+						return
+					}
+				}
+			}
+
+			diagRec.RecordAuth(diagnostics.AuthMethodFailed)
+			setRoutePattern(r.Context(), diagnostics.RouteEarlyRejectAuth)
+			clientIP := s.getClientIP(r)
+			logger.Warn("diagnostics authentication failed", "clientIp", clientIPString(clientIP), "path", safePath)
+			if authRequired != "Disabled" && authMethod == "Basic" {
+				w.Header().Set("WWW-Authenticate", `Basic realm="AniList-Arr-Sync"`)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":         "unauthorized",
+				"setupRequired": s.isSetupRequired(r.Context()),
+			})
+			return
+		}
 
 		// 1. API Key authentication via X-Api-Key header
 		reqAPIKey := r.Header.Get("X-Api-Key")
 		apiKey := s.getAPIKey()
 		if reqAPIKey != "" && apiKey != "" {
 			if subtle.ConstantTimeCompare([]byte(reqAPIKey), []byte(apiKey)) == 1 {
+				diagRec.RecordAuth(diagnostics.AuthMethodAPIKey)
 				logger.Log(r.Context(), logging.LevelTrace, "auth allowed via api key", "path", safePath)
 				ctx := context.WithValue(r.Context(), userContextKey, "apikey_user")
 				next.ServeHTTP(w, r.WithContext(ctx))
@@ -104,6 +229,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// 2. Auth disabled globally
 		if s.getAuthRequired() == "Disabled" {
+			diagRec.RecordAuth(diagnostics.AuthMethodAnonymous)
 			logger.Log(r.Context(), logging.LevelTrace, "auth disabled globally", "path", safePath)
 			ctx := context.WithValue(r.Context(), userContextKey, "anonymous")
 			next.ServeHTTP(w, r.WithContext(ctx))
@@ -127,6 +253,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				"local", local,
 			)
 			if local {
+				diagRec.RecordAuth(diagnostics.AuthMethodLocalBypass)
 				ctx := context.WithValue(r.Context(), userContextKey, "local_user")
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -135,32 +262,26 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// 4. Forms session cookie authentication
 		if s.getAuthMethod() == "Forms" {
-			cookie, err := r.Cookie(sessionCookieName)
-			if err == nil && cookie.Value != "" {
-				if username, ok := s.sessions.Validate(cookie.Value); ok {
-					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via session cookie", "path", safePath)
-					ctx := context.WithValue(r.Context(), userContextKey, username)
-					next.ServeHTTP(w, r.WithContext(ctx))
-					return
-				}
+			if username, ok := s.validateFormsSession(r); ok {
+				diagRec.RecordAuth(diagnostics.AuthMethodForms)
+				logger.Log(r.Context(), logging.LevelTrace, "auth allowed via session cookie", "path", safePath)
+				ctx := context.WithValue(r.Context(), userContextKey, username)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
 			}
 		}
 
 		// 5. Basic HTTP popup authentication
 		if s.getAuthMethod() == "Basic" {
-			user, pass, ok := r.BasicAuth()
-			if ok && s.db != nil {
-				var storedHash string
-				err := s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
-					return q.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE username = ?;", user).Scan(&storedHash)
-				})
-				if err == nil && CheckPassword(pass, storedHash) {
-					logger.Log(r.Context(), logging.LevelTrace, "auth allowed via basic auth", "path", safePath)
-					ctx := context.WithValue(r.Context(), userContextKey, user)
-					next.ServeHTTP(w, r.WithContext(ctx))
-					return
-				}
+			if user, ok := s.validateBasicCredentials(r); ok {
+				diagRec.RecordAuth(diagnostics.AuthMethodBasic)
+				logger.Log(r.Context(), logging.LevelTrace, "auth allowed via basic auth", "path", safePath)
+				ctx := context.WithValue(r.Context(), userContextKey, user)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
 			}
+			diagRec.RecordAuth(diagnostics.AuthMethodFailed)
+			setRoutePattern(r.Context(), diagnostics.RouteEarlyRejectAuth)
 			logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", safePath)
 			w.Header().Set("WWW-Authenticate", `Basic realm="AniList-Arr-Sync"`)
 			w.Header().Set("Content-Type", "application/json")
@@ -172,6 +293,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		diagRec.RecordAuth(diagnostics.AuthMethodFailed)
+		setRoutePattern(r.Context(), diagnostics.RouteEarlyRejectAuth)
 		logger.Warn("authentication failed", "clientIp", clientIPString(clientIP), "path", safePath)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -227,6 +350,8 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		s.diagnosticsRecorder().RecordCSRFRejection()
+		setRoutePattern(r.Context(), diagnostics.RouteEarlyRejectCSRF)
 		s.writeJSONError(w, http.StatusUnauthorized, "missing or invalid X-Api-Key or X-CSRF-Token header")
 	})
 }
@@ -241,6 +366,7 @@ func (s *Server) writeJSONError(w http.ResponseWriter, status int, msg string) {
 func (s *Server) allowedHostsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isHostAllowed(r.Host, s.getAllowedHosts()) {
+			setRoutePattern(r.Context(), diagnostics.RouteEarlyRejectHost)
 			s.writeJSONError(w, http.StatusBadRequest, "invalid host header")
 			return
 		}

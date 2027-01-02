@@ -57,6 +57,7 @@ type EventPage struct {
 type EventStore struct {
 	mu       sync.Mutex
 	db       *sql.DB
+	path     string
 	maxRows  int
 	rowCount int
 	closed   bool
@@ -138,9 +139,31 @@ func OpenEventStore(path string, maxRows, _ int) (*EventStore, error) {
 
 	return &EventStore{
 		db:       db,
+		path:     path,
 		maxRows:  maxRows,
 		rowCount: existing,
 	}, nil
+}
+
+// DB returns the underlying logs.db connection handle for co-located tables.
+func (s *EventStore) DB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	return s.db
+}
+
+// Path returns the configured logs.db file path or URI.
+func (s *EventStore) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
 }
 
 // Handler returns a slog.Handler that records Info+ events synchronously into logs.db.

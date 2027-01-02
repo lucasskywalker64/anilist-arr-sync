@@ -19,6 +19,7 @@ import (
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/anilist"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/fribb"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/notification"
@@ -39,6 +40,7 @@ type appRuntime struct {
 	scheduler   *scheduler.Scheduler
 	loader      *fribb.Loader
 	client      *http.Client
+	logMgr      *logging.Manager
 	ownedLogMgr *logging.Manager
 	prevDefault *slog.Logger
 	ctx         context.Context
@@ -163,15 +165,27 @@ func bootstrapWithLogging(ctx context.Context, o options, paths runtimePaths, se
 	srv.SetListenerOverrides(portOverride, bindOverride)
 	srv.SetVersion(version)
 	srv.SetBuildCommit(commit)
-	srv.SetNotifier(notification.NewDispatcher(notification.NewStore(db), client))
+	notifier := notification.NewDispatcher(notification.NewStore(db), client)
+	srv.SetNotifier(notifier)
 	if !cfg.SyncConfigured() {
 		logging.Component("runtime").Warn("scheduled sync idle: configure AniList and a Servarr URL/API key")
 	}
 	scheduled := scheduler.New(*cfg, orch, backups, srv.AutomaticUpdate)
 	srv.SetScheduler(scheduled)
+	if diagRec := logMgr.Diagnostics(); diagRec != nil {
+		diagRec.SetBuildIdentity(srv.InstanceID(), version, commit)
+		diagRec.SetStorageProbe(db.ProbeDiagnostics)
+		diagRec.SetServerProbe(srv.ProbeDiagnostics)
+		diagRec.SetBackupProbe(backups.ProbeDiagnostics)
+		db.SetDiagnostics(diagRec)
+		orch.SetDiagnostics(diagRec)
+		backups.SetDiagnostics(diagRec)
+		notifier.SetDiagnostics(diagRec)
+		scheduled.SetDiagnostics(diagRec)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	r := &appRuntime{cfg: cfg, listenerCfg: listenerCfg, db: db, server: srv, orch: orch, scheduler: scheduled,
-		loader: fribb.NewLoader(db, fribb.WithHTTPClient(client)), client: client, ownedLogMgr: ownedLogMgr, prevDefault: prevDefault, ctx: ctx, cancel: cancel}
+		loader: fribb.NewLoader(db, fribb.WithHTTPClient(client)), client: client, logMgr: logMgr, ownedLogMgr: ownedLogMgr, prevDefault: prevDefault, ctx: ctx, cancel: cancel}
 	scheduled.SetSyncPreparation(r.ensureSyncMappings)
 	srv.SetSyncPreparation(r.ensureSyncMappings)
 	exe, err := os.Executable()
@@ -204,20 +218,66 @@ func bootstrapWithLogging(ctx context.Context, o options, paths runtimePaths, se
 }
 
 func (r *appRuntime) refreshMappings(ctx context.Context) error {
-	if _, err := r.loader.Sync(ctx); err != nil {
-		meta, cachedErr := r.loader.GetMeta(ctx)
-		if cachedErr != nil || meta.EntryCount == 0 {
+	start := time.Now()
+	op := diagnostics.OperationFromContext(ctx)
+	res, err := r.loader.Sync(ctx)
+	if err != nil {
+		if errors.Is(err, fribb.ErrSyncInProgress) {
 			return err
 		}
+		meta, cachedErr := r.loader.GetMeta(ctx)
+		if cachedErr != nil || meta.EntryCount == 0 {
+			dur := time.Since(start)
+			op.RecordMappingOutcome(diagnostics.MappingUnavailable, 0, 0, 0, dur)
+			op.RecordPhase("prepare_mappings", diagnostics.OutcomeFailed, diagnostics.ReasonMappingUnavailable, dur, nil)
+			return err
+		}
+		dur := time.Since(start)
+		var cacheAge time.Duration
+		if !meta.LastCheckedAt.IsZero() {
+			cacheAge = time.Since(meta.LastCheckedAt)
+		}
+		op.RecordMappingOutcome(diagnostics.MappingFallback, cacheAge, 0, meta.EntryCount, dur)
+		op.RecordPhase("prepare_mappings", diagnostics.OutcomeSuccess, diagnostics.ReasonMappingFallback, dur, map[string]int64{
+			"cachedEntries":   int64(meta.EntryCount),
+			"cacheAgeSeconds": max(int64(cacheAge.Seconds()), 0),
+		})
 		logging.Component("fribb").Warn("Fribb refresh failed, using cached mappings", "err", err, "cachedEntries", meta.EntryCount)
+		return nil
+	}
+	dur := time.Since(start)
+	if res != nil && res.NotModified {
+		op.RecordPhase("prepare_mappings", diagnostics.OutcomeSuccess, diagnostics.ReasonMappingNotModified, dur, map[string]int64{
+			"cachedEntries": int64(res.EntryCount),
+		})
+	} else {
+		entries := int64(0)
+		if res != nil {
+			entries = int64(res.EntryCount)
+		}
+		op.RecordPhase("prepare_mappings", diagnostics.OutcomeSuccess, diagnostics.ReasonMappingRefreshed, dur, map[string]int64{
+			"entries": entries,
+		})
 	}
 	return nil
 }
 
 func (r *appRuntime) ensureSyncMappings(ctx context.Context) error {
+	start := time.Now()
+	op := diagnostics.OperationFromContext(ctx)
 	for {
 		meta, err := r.loader.GetMeta(ctx)
 		if err == nil && meta.EntryCount > 0 {
+			dur := time.Since(start)
+			var cacheAge time.Duration
+			if !meta.LastCheckedAt.IsZero() {
+				cacheAge = time.Since(meta.LastCheckedAt)
+			}
+			op.RecordMappingOutcome(diagnostics.MappingReused, cacheAge, 0, meta.EntryCount, dur)
+			op.RecordPhase("prepare_mappings", diagnostics.OutcomeSuccess, diagnostics.ReasonMappingReused, dur, map[string]int64{
+				"cachedEntries":   int64(meta.EntryCount),
+				"cacheAgeSeconds": max(int64(cacheAge.Seconds()), 0),
+			})
 			return nil
 		}
 		if err := r.refreshMappings(ctx); !errors.Is(err, fribb.ErrSyncInProgress) {
@@ -228,6 +288,9 @@ func (r *appRuntime) ensureSyncMappings(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			dur := time.Since(start)
+			op.RecordMappingOutcome(diagnostics.MappingUnavailable, 0, 0, 0, dur)
+			op.RecordPhase("prepare_mappings", diagnostics.OutcomeFailed, diagnostics.ReasonContextCanceled, dur, nil)
 			return ctx.Err()
 		case <-timer.C:
 		}
@@ -235,21 +298,36 @@ func (r *appRuntime) ensureSyncMappings(ctx context.Context) error {
 }
 
 func (r *appRuntime) syncOnce(ctx context.Context, out io.Writer) error {
+	var diagRec *diagnostics.Recorder
+	if r.logMgr != nil {
+		diagRec = r.logMgr.Diagnostics()
+	}
+	opCtx, op := diagRec.StartOperation(ctx, diagnostics.OperationStartParams{
+		Kind:    diagnostics.OperationKindSync,
+		Trigger: string(orchestrator.TriggerCLI),
+		DryRun:  r.cfg.DryRunMode,
+	})
 	if !r.cfg.SyncConfigured() {
+		op.RecordPhase("admission", diagnostics.OutcomeFailed, diagnostics.ReasonNotConfigured, 0, nil)
+		op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonNotConfigured)
 		return errors.New("sync requires an AniList username and a Servarr URL/API key")
 	}
-	if err := r.refreshMappings(ctx); err != nil {
-		_, writeErr := fmt.Fprintf(out, "FAILED: could not prepare mappings: %v\n", err)
+	if err := r.refreshMappings(opCtx); err != nil {
+		op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonMappingUnavailable)
+		_, writeErr := fmt.Fprintf(out, "FAILED: could not prepare mappings (operationId=%s): %v\n", op.ID(), err)
 		return errors.Join(fmt.Errorf("fribb mappings: %w", err), writeErr)
 	}
-	report, err := r.orch.Sync(ctx, orchestrator.TriggerCLI)
+	op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
+	report, err := r.orch.Sync(opCtx, orchestrator.TriggerCLI)
 	if report != nil {
-		_, writeErr := fmt.Fprintf(out, "%s: scanned=%d addedRadarr=%d monitoredSonarr=%d queuedReview=%d errors=%d\n",
-			report.Status, report.ItemsScanned, report.AddedRadarr, report.MonitoredSonarr, report.QueuedReview, len(report.Errors))
+		_, writeErr := fmt.Fprintf(out, "%s: scanned=%d addedRadarr=%d monitoredSonarr=%d queuedReview=%d errors=%d operationId=%s\n",
+			report.Status, report.ItemsScanned, report.AddedRadarr, report.MonitoredSonarr, report.QueuedReview, len(report.Errors), op.ID())
 		err = errors.Join(err, writeErr)
 		if report.Status != orchestrator.SyncStatusSuccess {
 			err = errors.Join(err, fmt.Errorf("sync %s: %s", report.Status, strings.Join(report.Errors, "; ")))
 		}
+	} else if err != nil {
+		op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonInternalError)
 	}
 	return err
 }
@@ -287,6 +365,17 @@ func (r *appRuntime) shutdown(ctx context.Context) error {
 	r.workers.Wait()
 	notificationErr := r.server.Notifier().Close(ctx)
 	r.client.CloseIdleConnections()
+	// Flush the final partial system rollup bucket and queued diagnostic events while r.db
+	// and logs.db are still open so appDb gauges are captured before pools drain.
+	if r.logMgr != nil {
+		if diagRec := r.logMgr.Diagnostics(); diagRec != nil {
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = diagRec.FlushShutdown(flushCtx)
+			flushCancel()
+		}
+	}
+	drainErr := r.db.Drain(ctx)
+	closeDBErr := r.db.Close()
 	var logErr error
 	if r.ownedLogMgr != nil {
 		if r.prevDefault != nil {
@@ -294,7 +383,7 @@ func (r *appRuntime) shutdown(ctx context.Context) error {
 		}
 		logErr = r.ownedLogMgr.Close()
 	}
-	return errors.Join(shutdownErr, notificationErr, r.db.Drain(ctx), r.db.Close(), logErr)
+	return errors.Join(shutdownErr, notificationErr, drainErr, closeDBErr, logErr)
 }
 
 func (r *appRuntime) browserURL() string {

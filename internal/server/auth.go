@@ -235,11 +235,28 @@ func (s *SessionStore) CleanExpired() {
 	s.cleanupExpiredLocked()
 }
 
-// Len returns the count of active sessions.
+// Len returns the count of sessions currently in the map.
 func (s *SessionStore) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.sessions)
+}
+
+// ActiveLen returns the count of non-expired active sessions.
+func (s *SessionStore) ActiveLen() int {
+	if s == nil {
+		return 0
+	}
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	active := 0
+	for _, sess := range s.sessions {
+		if !now.After(sess.expiresAt) {
+			active++
+		}
+	}
+	return active
 }
 
 // Create generates a cryptographically random session token and stores the session.

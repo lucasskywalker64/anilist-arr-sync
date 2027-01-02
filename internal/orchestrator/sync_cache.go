@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
 )
 
@@ -68,9 +69,12 @@ func (c *syncCache) putSeries(s *servarr.Series) {
 	c.seriesByTVDB[s.TVDBID] = *cloneSeries(*s)
 }
 
-func (c *syncCache) invalidateEpisodes(seriesID int) {
+func (c *syncCache) invalidateEpisodes(ctx context.Context, seriesID int) {
 	if c == nil || seriesID <= 0 {
 		return
+	}
+	if _, existed := c.episodesBySeries[seriesID]; existed {
+		diagnostics.OperationFromContext(ctx).RecordSyncCache("episodesBySeries", "invalidation")
 	}
 	delete(c.episodesBySeries, seriesID)
 }
@@ -82,7 +86,7 @@ func (c *syncCache) putMovie(m *servarr.Movie) {
 	c.moviesByTMDB[m.TMDBID] = *cloneMovie(*m)
 }
 
-func (c *syncCache) clearMovieFile(tmdbID int) {
+func (c *syncCache) clearMovieFile(ctx context.Context, tmdbID int) {
 	if c == nil || tmdbID <= 0 {
 		return
 	}
@@ -90,6 +94,7 @@ func (c *syncCache) clearMovieFile(tmdbID int) {
 		m.HasFile = false
 		m.MovieFileID = 0
 		c.moviesByTMDB[tmdbID] = m
+		diagnostics.OperationFromContext(ctx).RecordSyncCache("moviesByTMDB", "invalidation")
 	}
 }
 
@@ -101,20 +106,27 @@ func (o *Orchestrator) lookupLocalSeries(ctx context.Context, tvdbID int) (serie
 		s, lookupErr := o.sonarr.LookupSeriesByTVDBID(ctx, tvdbID)
 		return s, false, lookupErr
 	}
+	op := diagnostics.OperationFromContext(ctx)
 	if !o.cache.sonarrLoaded {
+		op.RecordSyncCache("seriesByTVDB", "miss")
 		all, listErr := o.sonarr.GetAllSeries(ctx)
 		o.cache.sonarrLoaded = true
 		if listErr != nil {
 			o.cache.sonarrErr = listErr
+			op.RecordDecision(diagnostics.ReasonSharedLibraryFailed)
 			return nil, false, listErr
 		}
+		op.SetLibraryLoaded("sonarr", len(all))
 		for _, s := range all {
 			if s.TVDBID > 0 {
 				o.cache.seriesByTVDB[s.TVDBID] = *cloneSeries(s)
 			}
 		}
+	} else {
+		op.RecordSyncCache("seriesByTVDB", "hit")
 	}
 	if o.cache.sonarrErr != nil {
+		op.RecordDecision(diagnostics.ReasonSharedLibraryFailed)
 		return nil, true, o.cache.sonarrErr
 	}
 	if s, ok := o.cache.seriesByTVDB[tvdbID]; ok {
@@ -131,20 +143,27 @@ func (o *Orchestrator) lookupLocalMovie(ctx context.Context, tmdbID int) (movie 
 		m, lookupErr := o.radarr.LookupMovieByTMDBID(ctx, tmdbID)
 		return m, false, lookupErr
 	}
+	op := diagnostics.OperationFromContext(ctx)
 	if !o.cache.radarrLoaded {
+		op.RecordSyncCache("moviesByTMDB", "miss")
 		all, listErr := o.radarr.GetAllMovies(ctx)
 		o.cache.radarrLoaded = true
 		if listErr != nil {
 			o.cache.radarrErr = listErr
+			op.RecordDecision(diagnostics.ReasonSharedLibraryFailed)
 			return nil, false, listErr
 		}
+		op.SetLibraryLoaded("radarr", len(all))
 		for _, m := range all {
 			if m.TMDBID > 0 {
 				o.cache.moviesByTMDB[m.TMDBID] = *cloneMovie(m)
 			}
 		}
+	} else {
+		op.RecordSyncCache("moviesByTMDB", "hit")
 	}
 	if o.cache.radarrErr != nil {
+		op.RecordDecision(diagnostics.ReasonSharedLibraryFailed)
 		return nil, true, o.cache.radarrErr
 	}
 	if m, ok := o.cache.moviesByTMDB[tmdbID]; ok {
@@ -154,13 +173,16 @@ func (o *Orchestrator) lookupLocalMovie(ctx context.Context, tmdbID int) (movie 
 }
 
 func (o *Orchestrator) lookupSeriesMetadata(ctx context.Context, tvdbID int) (*servarr.Series, error) {
+	op := diagnostics.OperationFromContext(ctx)
 	if o.cache != nil {
 		if cached, ok := o.cache.seriesMetadata[tvdbID]; ok {
+			op.RecordSyncCache("seriesMetadata", "hit")
 			if cached.series != nil {
 				return cloneSeries(*cached.series), cached.err
 			}
 			return nil, cached.err
 		}
+		op.RecordSyncCache("seriesMetadata", "miss")
 	}
 	series, err := o.sonarr.LookupSeriesMetadata(ctx, tvdbID)
 	if o.cache != nil {
@@ -174,10 +196,13 @@ func (o *Orchestrator) lookupSeriesMetadata(ctx context.Context, tvdbID int) (*s
 }
 
 func (o *Orchestrator) getEpisodes(ctx context.Context, seriesID int) ([]servarr.Episode, error) {
+	op := diagnostics.OperationFromContext(ctx)
 	if o.cache != nil {
 		if cached, ok := o.cache.episodesBySeries[seriesID]; ok {
+			op.RecordSyncCache("episodesBySeries", "hit")
 			return slices.Clone(cached), nil
 		}
+		op.RecordSyncCache("episodesBySeries", "miss")
 	}
 	episodes, err := o.sonarr.GetEpisodes(ctx, seriesID)
 	if err != nil {
@@ -198,15 +223,18 @@ func (o *Orchestrator) updateSonarrSeries(ctx context.Context, series *servarr.S
 		series = updated
 	}
 	o.cache.putSeries(series)
-	o.cache.invalidateEpisodes(series.ID)
+	o.cache.invalidateEpisodes(ctx, series.ID)
 	return series, nil
 }
 
 func (o *Orchestrator) getTags(ctx context.Context, client *servarr.Client) ([]servarr.Tag, error) {
+	op := diagnostics.OperationFromContext(ctx)
 	if o.cache != nil {
 		if tags, ok := o.cache.tagsByService[client]; ok {
+			op.RecordSyncCache("tagsByService", "hit")
 			return slices.Clone(tags), nil
 		}
+		op.RecordSyncCache("tagsByService", "miss")
 	}
 	tags, err := client.GetTags(ctx)
 	if err != nil {

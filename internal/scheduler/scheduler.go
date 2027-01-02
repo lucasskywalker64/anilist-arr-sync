@@ -9,6 +9,7 @@ import (
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 )
@@ -41,31 +42,72 @@ type task struct {
 type Scheduler struct {
 	mu     sync.Mutex
 	tasks  [3]task
+	dryRun bool
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 	wake   chan struct{}
 
 	prepareSync func(context.Context) error
+	diagMu      sync.RWMutex
+	diag        *diagnostics.Recorder
+}
+
+// SetDiagnostics attaches a diagnostics recorder for scheduler metrics and scheduled sync Operations.
+func (s *Scheduler) SetDiagnostics(rec *diagnostics.Recorder) {
+	if s == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.diag = rec
+	s.diagMu.Unlock()
+}
+
+func (s *Scheduler) diagnosticsRecorder() *diagnostics.Recorder {
+	if s == nil {
+		return nil
+	}
+	s.diagMu.RLock()
+	rec := s.diag
+	s.diagMu.RUnlock()
+	return rec
 }
 
 // New constructs an idle scheduler. cfg must have passed config.Validate.
 // A nil dependency disables its task. Update checking is supplied by the updater.
 func New(cfg config.Config, orch *orchestrator.Orchestrator, backups *backup.Engine, checkUpdates func(context.Context) error) *Scheduler {
-	s := &Scheduler{wake: make(chan struct{}, 1)}
+	s := &Scheduler{wake: make(chan struct{}, 1), dryRun: cfg.DryRunMode}
 	if orch != nil {
 		s.tasks[0] = task{
 			name: "sync", interval: syncInterval(cfg),
 			run: func(ctx context.Context) error {
+				s.mu.Lock()
+				dryRun := s.dryRun
+				s.mu.Unlock()
+
+				opCtx, op := s.diagnosticsRecorder().StartOperation(ctx, diagnostics.OperationStartParams{
+					Kind:    diagnostics.OperationKindSync,
+					Trigger: string(orchestrator.TriggerScheduled),
+					DryRun:  dryRun,
+				})
 				if s.prepareSync != nil {
-					if err := s.prepareSync(ctx); err != nil {
+					if err := s.prepareSync(opCtx); err != nil {
+						op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonMappingUnavailable)
 						return err
 					}
 				}
-				result, err := orch.StartSync(ctx, orchestrator.TriggerScheduled)
+				result, err := orch.StartSync(opCtx, orchestrator.TriggerScheduled)
 				if err != nil {
+					if errors.Is(err, orchestrator.ErrSyncInProgress) {
+						op.RecordPhase("admission", diagnostics.OutcomeSkipped, diagnostics.ReasonSyncInProgress, 0, nil)
+						op.Finish(diagnostics.OutcomeSkipped, diagnostics.ReasonSyncInProgress)
+					} else {
+						op.RecordPhase("admission", diagnostics.OutcomeFailed, diagnostics.ReasonContextCanceled, 0, nil)
+						op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonContextCanceled)
+					}
 					return err
 				}
+				op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
 				s.mu.Lock()
 				s.tasks[0].status.Last = time.Now()
 				s.mu.Unlock()
@@ -110,6 +152,7 @@ func (s *Scheduler) SetSyncPreparation(prepare func(context.Context) error) {
 func (s *Scheduler) UpdateConfig(cfg config.Config) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dryRun = cfg.DryRunMode
 	intervals := [3]time.Duration{
 		syncInterval(cfg),
 		time.Duration(cfg.BackupInterval) * 24 * time.Hour,
@@ -244,6 +287,11 @@ func (s *Scheduler) loop(ctx context.Context) {
 			s.mu.Unlock()
 			continue
 		}
+		scheduledNext := t.status.Next
+		var drift time.Duration
+		if !scheduledNext.IsZero() && tick.After(scheduledNext) {
+			drift = tick.Sub(scheduledNext)
+		}
 		t.status.Next = tick.Add(t.interval)
 		if t.initial {
 			t.status.Next = time.Now().Add(t.interval)
@@ -251,29 +299,48 @@ func (s *Scheduler) loop(ctx context.Context) {
 			t.initial = false
 		}
 		if t.running {
-			logging.Component("scheduler").Warn("skipping scheduled tick: task already in progress", "task", t.name)
+			dryRun := s.dryRun
+			taskName := t.name
 			s.mu.Unlock()
+			logging.Component("scheduler").Warn("skipping scheduled tick: task already in progress", "task", taskName)
+			rec := s.diagnosticsRecorder()
+			rec.RecordSchedulerTask(taskName, 0, drift, false, true)
+			if index == 0 && rec.Enabled() {
+				_, op := rec.StartOperation(ctx, diagnostics.OperationStartParams{
+					Kind:    diagnostics.OperationKindSync,
+					Trigger: string(orchestrator.TriggerScheduled),
+					DryRun:  dryRun,
+				})
+				op.RecordPhase("admission", diagnostics.OutcomeSkipped, diagnostics.ReasonScheduledOverlap, 0, nil)
+				op.Finish(diagnostics.OutcomeSkipped, diagnostics.ReasonScheduledOverlap)
+			}
 			continue
 		}
 		t.running = true
 		workers.Add(1)
 		s.mu.Unlock()
-		go func() {
+		go func(taskDrift time.Duration) {
 			defer workers.Done()
+			runStart := time.Now()
 			if index != 0 {
 				s.mu.Lock()
-				t.status.Last = time.Now()
+				t.status.Last = runStart
 				s.mu.Unlock()
 			}
 			err := t.run(ctx)
+			runDur := time.Since(runStart)
 			if errors.Is(err, orchestrator.ErrSyncInProgress) {
 				logging.Component("scheduler").Warn("skipping sync tick", "task", t.name, "err", err)
+				s.diagnosticsRecorder().RecordSchedulerTask(t.name, runDur, taskDrift, false, true)
 			} else if err != nil && ctx.Err() == nil {
 				logging.Component("scheduler").Error("scheduled task failed", "task", t.name, "err", err)
+				s.diagnosticsRecorder().RecordSchedulerTask(t.name, runDur, taskDrift, true, false)
+			} else if ctx.Err() == nil {
+				s.diagnosticsRecorder().RecordSchedulerTask(t.name, runDur, taskDrift, false, false)
 			}
 			s.mu.Lock()
 			t.running = false
 			s.mu.Unlock()
-		}()
+		}(drift)
 	}
 }

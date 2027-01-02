@@ -19,6 +19,7 @@ import (
 
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/backup"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/config"
+	"github.com/lucasskywalker64/anilist-arr-sync/internal/diagnostics"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/logging"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/orchestrator"
 	"github.com/lucasskywalker64/anilist-arr-sync/internal/servarr"
@@ -949,35 +950,68 @@ func parseQualityProfileOverridesJSON(v any) (config.CountryQualityProfiles, err
 	return parsed, nil
 }
 
+func (s *Server) writeSyncStartError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	body := map[string]string{"error": msg}
+	if reqID := diagnostics.RequestIDFromContext(r.Context()); reqID != "" {
+		body["requestId"] = reqID
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
 // handleStartSync triggers a manual sync run in the background.
 func (s *Server) handleStartSync(w http.ResponseWriter, r *http.Request) {
 	dryRun := r.URL.Query().Get("dryRun") == "true"
+	effectiveDryRun := dryRun || s.Config().DryRunMode
+	reqID := diagnostics.RequestIDFromContext(r.Context())
+
+	opCtx, op := s.diagnosticsRecorder().StartOperation(r.Context(), diagnostics.OperationStartParams{
+		Kind:      diagnostics.OperationKindSync,
+		Trigger:   string(orchestrator.TriggerManualWeb),
+		DryRun:    effectiveDryRun,
+		RequestID: reqID,
+	})
+
 	if s.orch == nil {
-		s.writeJSONError(w, http.StatusBadRequest, "orchestrator not configured")
+		op.RecordPhase("admission", diagnostics.OutcomeFailed, diagnostics.ReasonNotConfigured, 0, nil)
+		op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonNotConfigured)
+		s.writeSyncStartError(w, r, http.StatusBadRequest, "orchestrator not configured")
 		return
 	}
 	if s.prepareSync != nil {
-		if err := s.prepareSync(r.Context()); err != nil {
+		if err := s.prepareSync(opCtx); err != nil {
+			op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonMappingUnavailable)
 			status := classifyUpstreamStatus(err, http.StatusInternalServerError)
-			s.writeFriendlyPrefixedError(w, status, "could not prepare mappings for the sync", err, false)
+			s.logBoundaryError(status, "could not prepare mappings for the sync", err, false, "operationId", op.ID(), "requestId", reqID)
+			msg := formatPrefixedPublicError("could not prepare mappings for the sync", "could not prepare mappings for the sync. Check logs for details.", err)
+			s.writeSyncStartError(w, r, status, msg)
 			return
 		}
 	}
 	s.workMu.Lock()
 	defer s.workMu.Unlock()
 	if s.stopping {
-		s.writeJSONError(w, http.StatusServiceUnavailable, "server is stopping")
+		op.RecordPhase("admission", diagnostics.OutcomeFailed, diagnostics.ReasonServerStopping, 0, nil)
+		op.Finish(diagnostics.OutcomeFailed, diagnostics.ReasonServerStopping)
+		s.writeSyncStartError(w, r, http.StatusServiceUnavailable, "server is stopping")
 		return
 	}
 	start := s.orch.StartSync
 	if dryRun {
 		start = s.orch.StartDryRun
 	}
-	result, err := start(s.workCtx, orchestrator.TriggerManualWeb)
+	// Copy only correlation fields onto the server-owned context so HTTP disconnect
+	// after acceptance does not cancel the background sync or lose Operation tracking.
+	bgCtx := diagnostics.CopyCorrelation(s.workCtx, opCtx)
+	result, err := start(bgCtx, orchestrator.TriggerManualWeb)
 	if err != nil {
-		s.writeJSONError(w, http.StatusConflict, err.Error())
+		op.RecordPhase("admission", diagnostics.OutcomeSkipped, diagnostics.ReasonSyncInProgress, 0, nil)
+		op.Finish(diagnostics.OutcomeSkipped, diagnostics.ReasonSyncInProgress)
+		s.writeSyncStartError(w, r, http.StatusConflict, err.Error())
 		return
 	}
+	op.RecordPhase("admission", diagnostics.OutcomeSuccess, "", 0, nil)
 
 	s.work.Add(1)
 	go func() {
@@ -995,8 +1029,9 @@ func (s *Server) handleStartSync(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":  "started",
-		"trigger": orchestrator.TriggerManualWeb,
+		"status":      "started",
+		"trigger":     orchestrator.TriggerManualWeb,
+		"operationId": op.ID(),
 	})
 }
 
@@ -1071,6 +1106,10 @@ func newerSyncReport(current, candidate *orchestrator.SyncReport) *orchestrator.
 // handleGetSyncStatus returns orchestrator progress and active sync state.
 func (s *Server) handleGetSyncStatus(w http.ResponseWriter, r *http.Request) {
 	running, lastReport := s.syncSnapshot()
+	activeOpID := ""
+	if running && s.orch != nil {
+		activeOpID = s.orch.ActiveOperationID()
+	}
 
 	if s.db != nil {
 		_ = s.db.Read(r.Context(), func(ctx context.Context, q storage.Querier) error {
@@ -1082,12 +1121,17 @@ func (s *Server) handleGetSyncStatus(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"running":    running,
 		"lastReport": lastReport,
-	})
+	}
+	if activeOpID != "" {
+		resp["operationId"] = activeOpID
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // SummaryResponse is the flat overview payload returned by GET /api/v1/summary

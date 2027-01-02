@@ -33,3 +33,11 @@ A user-defined mapping from an AniList title to a specific TVDB or TMDB target, 
 **Country Profile Override**:
 A user-defined rule mapping an AniList country of origin to a specific Sonarr or Radarr quality profile, applied when adding new entries.
 _Avoid_: Country Override, Quality Profile Override
+
+**Operation**:
+A correlated execution attempt identified by an opaque `operationId` created before prerequisite preparation and tracked through admission, phases, dependency calls, per-run efficiency stats, and independent history persistence for a **Sync Run**.
+_Avoid_: Trace, Job Run
+
+**Diagnostics**:
+The local observability subsystem in `logs.db` and in-memory counters that records **Operation** timelines, live system/storage/HTTP/runtime statistics, and durable 15-minute system rollup buckets exposed through authenticated, allowlist-redacted read-only endpoints under `/api/v1/diagnostics`.
+_Avoid_: Telemetry, Metrics Dump
